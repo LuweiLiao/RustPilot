@@ -1,6 +1,6 @@
 [package]
 name = "rustpilot-cuav-x7plus"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -13,6 +13,8 @@ embassy-stm32 = { version = "0.6.0", features = ["stm32h743bi", "time-driver-tim
 embassy-sync = "0.8.0"
 embassy-time = { version = "0.5.2", features = ["tick-hz-1_000_000"] }
 embassy-usb = "0.6.0"
+embedded-can = "0.4"
+embedded-io-async = "0.7"
 heapless = "0.8"
 static_cell = "2.1"
 
@@ -24,7 +26,10 @@ rp-estimator = { path = "../../crates/rp-estimator" }
 rp-flight-core = { path = "../../crates/rp-flight-core" }
 rp-logger = { path = "../../crates/rp-logger" }
 rp-math = { path = "../../crates/rp-math" }
+rp-pal = { path = "../../crates/rp-pal" }
 rp-params = { path = "../../crates/rp-params" }
+rp-protocols = { path = "../../crates/rp-protocols" }
+rp-scripting = { path = "../../crates/rp-scripting" }
 rp-vehicles = { path = "../../crates/rp-vehicles" }
 
 [profile.release]
