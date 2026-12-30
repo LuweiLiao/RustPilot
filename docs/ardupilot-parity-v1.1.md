@@ -19,6 +19,7 @@
 - 增加分层失控仲裁，支持遥控链路、地面站链路、GPS、EKF、地形、围栏、电池、碰撞和急停，带触发去抖与恢复滞回。
 - 增加 `MultiLaneEskf`，每条 lane 独立运行 ESKF，并按健康度和新息比选择活动 lane。
 - 增加固定容量 Terrain 网格、地形跟随、BendyRuler 风格避障、精确降落和降落伞部署状态机，并提供 `DISTANCE_SENSOR`、`OBSTACLE_DISTANCE`、`LANDING_TARGET`、`TERRAIN_DATA` 解码。
+- 增加 ADS-B 交通目标跟踪、近距威胁等级判断和固定容量相机触发调度器。
 
 ### MAVLink 外部控制
 
