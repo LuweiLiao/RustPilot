@@ -1,7 +1,25 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! RustPilot 核心安全状态机：Type-State 解锁门禁、Failsafe 仲裁与控制权仲裁器。
+//! RustPilot 核心安全状态机：Type-State 解锁门禁、Failsafe 仲裁、控制权仲裁器、任务/围栏与全机型飞行模式管理器。
+
+pub mod mission;
+pub mod modes;
+pub mod nav;
+
+pub use mission::{
+    point_in_polygon, FenceBreach, GeoFenceChecker, GeoFenceConfig, MissionItem, MissionStore,
+    RallyPoint, RallyStore, MAV_CMD_DO_JUMP, MAV_CMD_DO_SET_SERVO, MAV_CMD_DO_VTOL_TRANSITION,
+    MAV_CMD_NAV_LAND, MAV_CMD_NAV_LOITER_TIME, MAV_CMD_NAV_LOITER_TURNS, MAV_CMD_NAV_LOITER_UNLIM,
+    MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_CMD_NAV_TAKEOFF, MAV_CMD_NAV_WAYPOINT, MAV_FRAME_GLOBAL,
+    MAV_FRAME_GLOBAL_RELATIVE_ALT, MAV_FRAME_LOCAL_NED, MAX_FENCE_VERTICES,
+};
+pub use modes::{FlightModeManager, HomePosition, RtlPhase};
+pub use nav::{
+    L1Config, L1Controller, LandingDetector, MulticopterNavConfig, MulticopterNavController,
+    TecsConfig, TecsController, TecsOutput, VtolBlend, VtolPhase, VtolTransitionConfig,
+    VtolTransitionManager,
+};
 
 use core::marker::PhantomData;
 use rp_bus::{ActuatorCommand, BatteryStatus, RcInput, TimestampUs, VehicleState};

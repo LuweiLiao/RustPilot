@@ -4,6 +4,21 @@
 //! RustPilot 全机型统一控制管线：
 //! `Guidance / Transition -> InnerLoopController -> ControlWrench -> ControlAllocator -> 16-ch Actuators`
 
+pub mod allocators;
+pub mod autotune;
+pub mod filters;
+
+pub use allocators::{
+    AntennaTrackerAllocator, DriveMode, DynamicAllocator, FixedWingAllocator,
+    HelicopterSwashplateAllocator, HexaXAllocator, OctoXAllocator, RoverBoatAllocator,
+    Submarine6DofAllocator, VtolQuadPlaneAllocator, VtolTiltrotorAllocator,
+};
+pub use autotune::{
+    AutoTuneConfig, AutoTuneController, AutoTuneGains, AutoTuneOutput, AutoTuneState,
+    TunedAxisGains,
+};
+pub use filters::{BiquadNotch, FftPeakTracker, HarmonicNotchBank, FFT_SIZE};
+
 use rp_bus::{ImuFiltered, VehicleState};
 use rp_math::{clamp_f32, wrap_pi, EulerRpy};
 use rp_params::CoreParams;

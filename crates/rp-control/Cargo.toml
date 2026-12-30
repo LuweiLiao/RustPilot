@@ -9,6 +9,7 @@ libm.workspace = true
 rp-bus.workspace = true
 rp-math.workspace = true
 rp-params.workspace = true
+rp-vehicles.workspace = true
 
 [lints]
 workspace = true

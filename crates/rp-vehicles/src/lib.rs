@@ -37,6 +37,36 @@ impl VehicleClass {
             Self::AntennaTracker => 5,  // MAV_TYPE_ANTENNA_TRACKER
         }
     }
+
+    /// 由 ArduPilot `FRAME_CLASS`（及 RustPilot 全载具扩展编号）映射为载具类别。
+    ///
+    /// 映射规范：
+    /// - `1` = Quad，`2` = Hexa，`3` = Octo，`4` = OctaQuad，`5` = Y6 -> `QuadCopter`（多旋翼类别）
+    /// - `6` / `11` / `13` = Heli / HeliDual / HeliQuad -> `Helicopter`
+    /// - `7` = Tri / Tilt-Tricopter -> `TiltTricopter`
+    /// - `10` / `20` = Fixed-Wing Plane -> `FixedWing`
+    /// - `21` = VTOL Tiltrotor -> `VtolTiltrotor`
+    /// - `22` = VTOL QuadPlane -> `VtolQuadPlane`
+    /// - `30` = Ground Rover -> `Rover`
+    /// - `31` = Surface Boat -> `Boat`
+    /// - `40` = Submarine -> `Submarine`
+    /// - `50` = Antenna Tracker -> `AntennaTracker`
+    /// - 其他未定义值回退为 `QuadCopter`
+    pub const fn from_frame_class(frame_class: u8) -> VehicleClass {
+        match frame_class {
+            1..=5 => Self::QuadCopter,
+            6 | 11 | 13 => Self::Helicopter,
+            7 => Self::TiltTricopter,
+            10 | 20 => Self::FixedWing,
+            21 => Self::VtolTiltrotor,
+            22 => Self::VtolQuadPlane,
+            30 => Self::Rover,
+            31 => Self::Boat,
+            40 => Self::Submarine,
+            50 => Self::AntennaTracker,
+            _ => Self::QuadCopter,
+        }
+    }
 }
 
 /// 统一内部飞行意图模式（通过映射表对齐各机型 ArduPilot `custom_mode` 编号）
@@ -119,6 +149,69 @@ pub const fn to_ardupilot_custom_mode(class: VehicleClass, mode: FlightMode) -> 
     }
 }
 
+/// 将 ArduPilot `custom_mode` 整数编号反向映射为统一内部 `FlightMode`
+pub const fn from_ardupilot_custom_mode(
+    class: VehicleClass,
+    custom_mode: u32,
+) -> Option<FlightMode> {
+    match class {
+        VehicleClass::QuadCopter | VehicleClass::TiltTricopter | VehicleClass::Helicopter => {
+            match custom_mode {
+                0 => Some(FlightMode::Stabilize),
+                1 => Some(FlightMode::Acro),
+                2 => Some(FlightMode::AltHold),
+                3 => Some(FlightMode::Auto),
+                4 => Some(FlightMode::Guided),
+                5 => Some(FlightMode::Loiter),
+                6 => Some(FlightMode::Rtl),
+                9 => Some(FlightMode::Land),
+                _ => None,
+            }
+        }
+        VehicleClass::FixedWing | VehicleClass::VtolTiltrotor | VehicleClass::VtolQuadPlane => {
+            match custom_mode {
+                0 => Some(FlightMode::Manual),
+                2 => Some(FlightMode::Stabilize),
+                4 => Some(FlightMode::Acro),
+                5 => Some(FlightMode::Fbwa),
+                7 => Some(FlightMode::Cruise),
+                10 => Some(FlightMode::Auto),
+                11 => Some(FlightMode::Rtl),
+                12 => Some(FlightMode::Loiter),
+                15 => Some(FlightMode::Guided),
+                17 => Some(FlightMode::QStabilize),
+                18 => Some(FlightMode::QHover),
+                19 => Some(FlightMode::QLoiter),
+                20 => Some(FlightMode::Land),
+                21 => Some(FlightMode::QRtl),
+                _ => None,
+            }
+        }
+        VehicleClass::Rover | VehicleClass::Boat => match custom_mode {
+            0 => Some(FlightMode::Manual),
+            1 => Some(FlightMode::Acro),
+            10 => Some(FlightMode::Auto),
+            11 => Some(FlightMode::Rtl),
+            15 => Some(FlightMode::Guided),
+            _ => None,
+        },
+        VehicleClass::Submarine => match custom_mode {
+            0 => Some(FlightMode::Stabilize),
+            1 => Some(FlightMode::Acro),
+            2 => Some(FlightMode::AltHold),
+            3 => Some(FlightMode::Auto),
+            4 => Some(FlightMode::Guided),
+            19 => Some(FlightMode::Manual),
+            _ => None,
+        },
+        VehicleClass::AntennaTracker => match custom_mode {
+            0 => Some(FlightMode::Manual),
+            10 => Some(FlightMode::Auto),
+            _ => None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +223,58 @@ mod tests {
         assert_eq!(to_ardupilot_custom_mode(VehicleClass::VtolTiltrotor, FlightMode::QHover), 18);
         assert_eq!(to_ardupilot_custom_mode(VehicleClass::VtolTiltrotor, FlightMode::QRtl), 21);
         assert_eq!(to_ardupilot_custom_mode(VehicleClass::FixedWing, FlightMode::Fbwa), 5);
+    }
+
+    #[test]
+    fn from_ardupilot_custom_mode_roundtrips_all_classes() {
+        assert_eq!(
+            from_ardupilot_custom_mode(VehicleClass::QuadCopter, 5),
+            Some(FlightMode::Loiter)
+        );
+        assert_eq!(
+            from_ardupilot_custom_mode(VehicleClass::QuadCopter, 9),
+            Some(FlightMode::Land)
+        );
+        assert_eq!(
+            from_ardupilot_custom_mode(VehicleClass::VtolQuadPlane, 18),
+            Some(FlightMode::QHover)
+        );
+        assert_eq!(
+            from_ardupilot_custom_mode(VehicleClass::VtolTiltrotor, 21),
+            Some(FlightMode::QRtl)
+        );
+        assert_eq!(
+            from_ardupilot_custom_mode(VehicleClass::FixedWing, 5),
+            Some(FlightMode::Fbwa)
+        );
+        assert_eq!(
+            from_ardupilot_custom_mode(VehicleClass::Submarine, 19),
+            Some(FlightMode::Manual)
+        );
+        assert_eq!(
+            from_ardupilot_custom_mode(VehicleClass::Rover, 11),
+            Some(FlightMode::Rtl)
+        );
+        assert_eq!(
+            from_ardupilot_custom_mode(VehicleClass::AntennaTracker, 10),
+            Some(FlightMode::Auto)
+        );
+        assert_eq!(from_ardupilot_custom_mode(VehicleClass::QuadCopter, 99), None);
+    }
+
+    #[test]
+    fn frame_class_maps_to_expected_vehicle_class() {
+        assert_eq!(VehicleClass::from_frame_class(1), VehicleClass::QuadCopter);
+        assert_eq!(VehicleClass::from_frame_class(2), VehicleClass::QuadCopter);
+        assert_eq!(VehicleClass::from_frame_class(6), VehicleClass::Helicopter);
+        assert_eq!(VehicleClass::from_frame_class(7), VehicleClass::TiltTricopter);
+        assert_eq!(VehicleClass::from_frame_class(10), VehicleClass::FixedWing);
+        assert_eq!(VehicleClass::from_frame_class(21), VehicleClass::VtolTiltrotor);
+        assert_eq!(VehicleClass::from_frame_class(22), VehicleClass::VtolQuadPlane);
+        assert_eq!(VehicleClass::from_frame_class(30), VehicleClass::Rover);
+        assert_eq!(VehicleClass::from_frame_class(31), VehicleClass::Boat);
+        assert_eq!(VehicleClass::from_frame_class(40), VehicleClass::Submarine);
+        assert_eq!(VehicleClass::from_frame_class(50), VehicleClass::AntennaTracker);
+        assert_eq!(VehicleClass::from_frame_class(255), VehicleClass::QuadCopter);
     }
 }

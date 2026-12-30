@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libm.workspace = true
 rp-bus.workspace = true
+rp-control.workspace = true
 rp-math.workspace = true
 rp-params.workspace = true
+rp-vehicles.workspace = true
 
 [lints]
 workspace = true
