@@ -40,7 +40,7 @@ use heapless::String;
 
 use rp_bus::{ActuatorCommand, BatteryStatus, ImuFiltered, ImuSample, RcInput, TimestampUs, VehicleState};
 use rp_control::{
-    ActuatorFeedback, AllocationStatus, AttitudeRateSetpoint, CascadedPidController,
+    ActuatorFeedback, AllocationStatus, AttitudeControlMode, AttitudeRateSetpoint, CascadedPidController,
     ControlAllocator, DynamicAllocator, FftPeakTracker, HarmonicNotchBank, InnerLoopController,
 };
 use rp_drivers::ext_sensors::dshot::{encode_frame, throttle_from_normalized, DShotRate};
@@ -878,6 +878,16 @@ static BARO_ZERO_REQ: AtomicBool = AtomicBool::new(false);
 static MODE_CMD_SIGNAL: Signal<CriticalSectionRawMutex, FlightMode> = Signal::new();
 static HOME_CMD_SIGNAL: Signal<CriticalSectionRawMutex, (i32, i32, f32)> = Signal::new();
 static GUIDED_TARGET_SIGNAL: Signal<CriticalSectionRawMutex, [f32; 3]> = Signal::new();
+
+#[derive(Copy, Clone, Debug)]
+pub struct GuidedAttitudeCommand {
+    pub target_att: Quat<BodyFrd, WorldNed>,
+    pub collective_thrust: f32,
+    pub attitude_mode: AttitudeControlMode,
+}
+
+static GUIDED_ATTITUDE_SIGNAL: Signal<CriticalSectionRawMutex, GuidedAttitudeCommand> =
+    Signal::new();
 static CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, CalCommand> = Signal::new();
 static MOTOR_TEST_SIGNAL: Signal<CriticalSectionRawMutex, MotorTestCmd> = Signal::new();
 static CAL_EVENT_CH: Channel<CriticalSectionRawMutex, CalEvent, 8> = Channel::new();
@@ -1023,6 +1033,11 @@ pub fn request_set_home(lat_e7: i32, lon_e7: i32, alt_m: f32) {
 #[inline]
 pub fn request_guided_target_ned(target_ned: [f32; 3]) {
     GUIDED_TARGET_SIGNAL.signal(target_ned);
+}
+
+#[inline]
+pub fn request_guided_attitude(command: GuidedAttitudeCommand) {
+    GUIDED_ATTITUDE_SIGNAL.signal(command);
 }
 
 #[inline]
@@ -2040,6 +2055,14 @@ pub async fn p2_eskf_fusion_task(
         }
         if let Some(target_ned) = GUIDED_TARGET_SIGNAL.try_take() {
             dtcm.mode_mgr.set_guided_target_ned(target_ned);
+        }
+        if let Some(command) = GUIDED_ATTITUDE_SIGNAL.try_take() {
+            dtcm.mode_mgr.set_guided_attitude(
+                command.target_att,
+                command.collective_thrust,
+                command.attitude_mode,
+            );
+            let _ = dtcm.mode_mgr.set_mode(FlightMode::GuidedNoGps, &state);
         }
         if let Some(req_mode) = MODE_CMD_SIGNAL.try_take() {
             let prev = dtcm.mode_mgr.mode();

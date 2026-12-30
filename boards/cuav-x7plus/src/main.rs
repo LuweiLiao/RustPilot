@@ -107,6 +107,7 @@ use rp_ap_compat::{
     MAV_STATE_ACTIVE,
     MAV_STATE_CALIBRATING, MAV_STATE_STANDBY,
 };
+use rp_ap_compat::{decode_common_inbound, CommonInbound};
 use rp_bus::TimestampUs;
 use rp_drivers::ms5611::Ms5611Prom;
 use rp_drivers::{icm20689, icm42688p, rm3100, SensorRotation};
@@ -116,6 +117,8 @@ use rp_flight_core::{
 };
 use rp_logger::BlackboxStore;
 use rp_params::{devid, CoreParams, ExtendedParams};
+use rp_math::{BodyFrd, Quat, WorldNed};
+use rp_control::AttitudeControlMode;
 use rp_vehicles::{from_ardupilot_custom_mode, to_ardupilot_custom_mode, FlightMode};
 
 use dshot_dma::{DShotMode, X7DShotOutputs};
@@ -1624,7 +1627,11 @@ async fn telem1_mavlink_task(
                             }
                             let mut frame_copy = [0u8; 280];
                             frame_copy[..expect].copy_from_slice(&acc[..expect]);
-                            if let Some(parsed) = decode_gcs_mavlink_v2(&frame_copy[..expect]) {
+                            if let Some(common) = decode_common_inbound(&frame_copy[..expect]) {
+                                TELEM1_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                                handle_common_offboard_frame(common).await;
+                                resync_next_stx(&mut acc, &mut acc_len, expect);
+                            } else if let Some(parsed) = decode_gcs_mavlink_v2(&frame_copy[..expect]) {
                                 TELEM1_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
                                 handle_gcs_frame(
                                     parsed,
@@ -2597,7 +2604,11 @@ async fn usb_mavlink_task(
                                 }
                                 let mut frame_copy = [0u8; 280];
                                 frame_copy[..expect].copy_from_slice(&acc[..expect]);
-                                if let Some(parsed) = decode_gcs_mavlink_v2(&frame_copy[..expect]) {
+                                if let Some(common) = decode_common_inbound(&frame_copy[..expect]) {
+                                    USB_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                                    handle_common_offboard_frame(common).await;
+                                    resync_next_stx(&mut acc, &mut acc_len, expect);
+                                } else if let Some(parsed) = decode_gcs_mavlink_v2(&frame_copy[..expect]) {
                                     USB_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
                                     handle_gcs_frame(
                                         parsed,
@@ -2620,6 +2631,80 @@ async fn usb_mavlink_task(
 
         select(tx_fut, rx_fut).await;
         rt_loop::set_usb_connected_hint(false);
+    }
+}
+
+async fn handle_common_offboard_frame(common: CommonInbound) {
+    let snap = rt_loop::read_snapshot();
+    match common {
+        CommonInbound::SetAttitudeTarget(target) => {
+            if target.target_system != 0 && target.target_system != active_sys_id() {
+                return;
+            }
+            let quat = Quat::<BodyFrd, WorldNed>::from_wxyz_normalized(
+                target.q[0], target.q[1], target.q[2], target.q[3],
+            );
+            let mode = if target.type_mask & 0x80 != 0 {
+                AttitudeControlMode::RateOnly
+            } else {
+                AttitudeControlMode::GeometricSo3
+            };
+            rt_loop::request_guided_attitude(rt_loop::GuidedAttitudeCommand {
+                target_att: quat,
+                collective_thrust: target.thrust.clamp(0.0, 1.0),
+                attitude_mode: mode,
+            });
+        }
+        CommonInbound::SetPositionTargetLocalNed(target) => {
+            if target.target_system != 0 && target.target_system != active_sys_id() {
+                return;
+            }
+            let target_ned = if target.type_mask & 0x0007 == 0 {
+                target.position_ned
+            } else {
+                [
+                    snap.pos_ned[0] + target.velocity_ned[0] * 0.1,
+                    snap.pos_ned[1] + target.velocity_ned[1] * 0.1,
+                    snap.pos_ned[2] + target.velocity_ned[2] * 0.1,
+                ]
+            };
+            rt_loop::request_guided_target_ned(target_ned);
+            rt_loop::request_mode_switch(FlightMode::Guided);
+        }
+        CommonInbound::SetPositionTargetGlobalInt(target) => {
+            if target.target_system != 0 && target.target_system != active_sys_id() {
+                return;
+            }
+            let home_lat = snap.home_lat_e7 as f64 * 1e-7;
+            let home_lon = snap.home_lon_e7 as f64 * 1e-7;
+            let earth_radius = 6_378_137.0f64;
+            let lat = target.latitude_e7 as f64 * 1e-7;
+            let lon = target.longitude_e7 as f64 * 1e-7;
+            let north = (lat - home_lat).to_radians() * earth_radius;
+            let east = (lon - home_lon).to_radians()
+                * earth_radius
+                * libm::cosf(home_lat.to_radians() as f32) as f64;
+            let rel_alt = if matches!(target.coordinate_frame, 3 | 6 | 11) {
+                target.altitude_m
+            } else {
+                target.altitude_m - snap.home_alt_mm as f32 * 0.001
+            };
+            rt_loop::request_guided_target_ned([north as f32, east as f32, -rel_alt]);
+            rt_loop::request_mode_switch(FlightMode::Guided);
+        }
+        CommonInbound::CommandInt(command) => {
+            if command.target_system != 0 && command.target_system != active_sys_id() {
+                return;
+            }
+            if command.command == MAV_CMD_NAV_RETURN_TO_LAUNCH {
+                rt_loop::request_mode_switch(FlightMode::Rtl);
+            } else if command.command == MAV_CMD_NAV_LAND {
+                rt_loop::request_mode_switch(FlightMode::Land);
+            }
+        }
+        CommonInbound::MissionRequest(_)
+        | CommonInbound::MissionSetCurrent(_)
+        | CommonInbound::MissionItemLegacy(_) => {}
     }
 }
 
