@@ -2698,7 +2698,20 @@ async fn handle_service_frame(service: ServiceInbound) {
                 valid: msg.position_valid != 0 || distance > 0.0,
             });
         }
-        ServiceInbound::TerrainData(_) | ServiceInbound::AdsbVehicle(_) => {}
+        ServiceInbound::TerrainData(_) => {}
+        ServiceInbound::AdsbVehicle(msg) => {
+            rt_loop::request_adsb_target(rp_flight_core::TrafficTarget {
+                icao: msg.icao,
+                lat_e7: msg.latitude_e7,
+                lon_e7: msg.longitude_e7,
+                altitude_m: msg.altitude_m,
+                heading_rad: msg.heading_rad,
+                horizontal_speed_mps: msg.horizontal_speed_mps,
+                vertical_speed_mps: msg.vertical_speed_mps,
+                age_s: 0.0,
+                valid: true,
+            });
+        }
     }
 }
 

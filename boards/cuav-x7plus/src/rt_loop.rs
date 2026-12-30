@@ -57,7 +57,7 @@ use rp_estimator::{
 use rp_flight_core::{
     Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, MissionItem,
     MotorTestController, MotorTestRejectReason, MotorTestRequest, SafetyOutputStage,
-    LandingTargetObservation,
+    LandingTargetObservation, TrafficTarget,
 };
 use rp_math::{BodyFrd, EulerRpy, Meters, Mps, Mps2, Quat, RadPerSec, Vec3, WorldNed};
 use rp_params::CoreParams;
@@ -892,6 +892,7 @@ static GUIDED_ATTITUDE_SIGNAL: Signal<CriticalSectionRawMutex, GuidedAttitudeCom
 static OBSTACLE_SECTOR_SIGNAL: Signal<CriticalSectionRawMutex, (usize, f32)> = Signal::new();
 static LANDING_TARGET_SIGNAL: Signal<CriticalSectionRawMutex, LandingTargetObservation> =
     Signal::new();
+static ADSB_SIGNAL: Signal<CriticalSectionRawMutex, TrafficTarget> = Signal::new();
 static CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, CalCommand> = Signal::new();
 static MOTOR_TEST_SIGNAL: Signal<CriticalSectionRawMutex, MotorTestCmd> = Signal::new();
 static CAL_EVENT_CH: Channel<CriticalSectionRawMutex, CalEvent, 8> = Channel::new();
@@ -1052,6 +1053,11 @@ pub fn request_obstacle_sector(sector: usize, distance_m: f32) {
 #[inline]
 pub fn request_landing_target(observation: LandingTargetObservation) {
     LANDING_TARGET_SIGNAL.signal(observation);
+}
+
+#[inline]
+pub fn request_adsb_target(target: TrafficTarget) {
+    ADSB_SIGNAL.signal(target);
 }
 
 #[inline]
@@ -2083,6 +2089,9 @@ pub async fn p2_eskf_fusion_task(
         }
         if let Some(observation) = LANDING_TARGET_SIGNAL.try_take() {
             dtcm.mode_mgr.update_landing_target(observation);
+        }
+        if let Some(target) = ADSB_SIGNAL.try_take() {
+            dtcm.mode_mgr.update_adsb_target(target);
         }
         if let Some(req_mode) = MODE_CMD_SIGNAL.try_take() {
             let prev = dtcm.mode_mgr.mode();
