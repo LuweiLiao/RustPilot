@@ -5,6 +5,7 @@
 
 pub mod mission;
 pub mod modes;
+pub mod motor_test;
 pub mod nav;
 
 pub use mission::{
@@ -15,6 +16,12 @@ pub use mission::{
     MAV_FRAME_GLOBAL_RELATIVE_ALT, MAV_FRAME_LOCAL_NED, MAX_FENCE_VERTICES,
 };
 pub use modes::{FlightModeManager, HomePosition, RtlPhase};
+pub use motor_test::{
+    MotorTestController, MotorTestRejectReason, MotorTestRequest, MotorTestThrottleType,
+    MAV_CMD_DO_MOTOR_TEST, MAX_MOTOR_CHANNELS, MOTOR_TEST_MAX_PWM_US, MOTOR_TEST_MAX_TIMEOUT_S,
+    MOTOR_TEST_MIN_PWM_US, MOTOR_TEST_ORDER_BOARD, MOTOR_TEST_ORDER_DEFAULT,
+    MOTOR_TEST_ORDER_SEQUENCE, MOTOR_TEST_SERVO_NEUTRAL_US,
+};
 pub use nav::{
     L1Config, L1Controller, LandingDetector, MulticopterNavConfig, MulticopterNavController,
     TecsConfig, TecsController, TecsOutput, VtolBlend, VtolPhase, VtolTransitionConfig,

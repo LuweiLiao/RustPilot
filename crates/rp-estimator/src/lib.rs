@@ -7,9 +7,15 @@
 //! - [`voter::MultiImuVoter`]：三冗余 IMU 故障检测、TMR 投票隔离与无扰切换；
 //! - [`eskf::EskfCore`]：纯 `no_std` 零堆分配 15 态误差状态卡尔曼滤波器（含延迟观测环与 Joseph 稳定更新）。
 
+pub mod calibration;
 pub mod eskf;
 pub mod voter;
 
+pub use calibration::{
+    AccelCalResult, AccelCalibrator, AccelFace, CalError, GyroCalStatus, GyroCalibrator,
+    MagCalProgress, MagCalResult, MagCalibrator, SensorCalibrationData, MAG_CAL_MAX_SAMPLES,
+    STANDARD_GRAVITY_MPS2,
+};
 pub use eskf::{
     DelayBuffer, DelayedStateSnapshot, EskfConfig, EskfCore, EskfFusionStats, FusionStatus,
     STATE_DIM,
