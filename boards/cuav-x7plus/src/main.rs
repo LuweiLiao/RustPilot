@@ -766,6 +766,8 @@ async fn fram_and_spi2_mag_task(
             if let Ok(rep) = fram_dev.save_params(&new_params) {
                 FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
             }
+            let ext = *SHARED_EXT_PARAMS.lock().await;
+            let _ = fram_dev.save_extended_params(&ext);
         } else {
             match select(FRAM_SAVE_SIGNAL.wait(), Timer::after_millis(20)).await {
                 Either::First(new_params) => {
@@ -773,6 +775,8 @@ async fn fram_and_spi2_mag_task(
                     if let Ok(rep) = fram_dev.save_params(&new_params) {
                         FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
                     }
+                    let ext = *SHARED_EXT_PARAMS.lock().await;
+                    let _ = fram_dev.save_extended_params(&ext);
                 }
                 Either::Second(()) => {
                     if let Some(cs_rm) = spi2_rm3100_cs.as_mut() {
@@ -2891,6 +2895,8 @@ async fn handle_gcs_frame(
                     }
                 } else if let Ok(ext_idx) = SHARED_EXT_PARAMS.lock().await.set_ap_by_name(name, value) {
                     let combined_idx = CoreParams::param_count() + ext_idx;
+                    let current_core = *SHARED_PARAMS.lock().await;
+                    FRAM_SAVE_SIGNAL.signal(current_core);
                     match sink {
                         MavLinkSink::Usb => PENDING_PARAM_IDX.store(combined_idx as u16, Ordering::Relaxed),
                         MavLinkSink::Telem1 => TELEM1_PARAM_IDX.store(combined_idx as u16, Ordering::Relaxed),
@@ -4011,6 +4017,9 @@ async fn main(spawner: Spawner) {
         Err(_) => "DEFAULTS",
     };
     *SHARED_PARAMS.lock().await = boot_params;
+    let mut boot_ext_params = ExtendedParams::default();
+    let _ = fram_dev.load_extended_params(&mut boot_ext_params);
+    *SHARED_EXT_PARAMS.lock().await = boot_ext_params;
 
     // 8. 依据加载参数初始化安全开关、蜂鸣器与 ADC1 五路电源监测
     safety_buzzer::set_safety_engaged(boot_params.brd_safety_deflt);
@@ -4216,6 +4225,8 @@ async fn main(spawner: Spawner) {
     *SHARED_PARAMS.lock().await = boot_params;
     let fram_saved_ok = if let Ok(rep) = fram_dev.save_params(&boot_params) {
         FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+        let ext = *SHARED_EXT_PARAMS.lock().await;
+        let _ = fram_dev.save_extended_params(&ext);
         true
     } else {
         false

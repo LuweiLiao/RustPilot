@@ -15,9 +15,9 @@ use embassy_stm32::mode::Blocking;
 use embassy_stm32::spi::mode::Master;
 use embassy_stm32::spi::{Error as SpiError, Spi};
 use rp_params::journal::{
-    ByteStorage, JournalError, LoadReport, ParamStorage, SaveReport, SlotPair,
+    ByteStorage, ExtendedParamStorage, JournalError, LoadReport, ParamStorage, SaveReport, SlotPair,
 };
-use rp_params::CoreParams;
+use rp_params::{CoreParams, ExtendedParams};
 
 /// `FM25V02A` 总容量：32 KiB (32,768 字节)
 pub const FRAM_CAPACITY_BYTES: usize = 32 * 1024;
@@ -76,6 +76,10 @@ impl<'d> Fram32k<'d> {
     /// 构造适配 32 KiB FRAM 的 A/B 双槽参数持久化引擎（Slot A = 0..16K, Slot B = 16K..32K）
     pub const fn param_storage() -> ParamStorage {
         ParamStorage::for_fram_32k()
+    }
+
+    pub const fn extended_param_storage() -> ExtendedParamStorage {
+        ExtendedParamStorage::for_fram_32k()
     }
 
     /// 读取 9 字节 JEDEC 器件 ID（`RDID = 0x9F`）
@@ -216,6 +220,20 @@ impl<'d> Fram32k<'d> {
         params: &CoreParams,
     ) -> Result<SaveReport, JournalError<FramError>> {
         Self::param_storage().save(self, params)
+    }
+
+    pub fn load_extended_params(
+        &mut self,
+        params: &mut ExtendedParams,
+    ) -> Result<LoadReport, JournalError<FramError>> {
+        Self::extended_param_storage().load(self, params)
+    }
+
+    pub fn save_extended_params(
+        &mut self,
+        params: &ExtendedParams,
+    ) -> Result<SaveReport, JournalError<FramError>> {
+        Self::extended_param_storage().save(self, params)
     }
 
     /// 便捷方法：检查 FRAM A/B 两槽当前 CRC32 与序列号状态（用于启动诊断日志）

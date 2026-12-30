@@ -20,7 +20,7 @@
 //!   下次启动 `load` 自动无缝回退到另一张完整有效的槽。
 //! - 全程使用 ≤ 32 字节栈缓冲区流式读写与流式 CRC32 计算，严禁大栈数组或堆分配。
 
-use crate::{crc32_ieee_update, CoreParams};
+use crate::{crc32_ieee_update, CoreParams, ExtendedParams, EXTENDED_PARAM_COUNT};
 
 /// 槽位帧魔数 `"RPP1"` (RustPilot Params v1)
 pub const SLOT_MAGIC: [u8; 4] = *b"RPP1";
@@ -39,6 +39,17 @@ pub const RECORD_LEN: usize = RECORD_NAME_LEN + 4;
 
 /// 帧尾 IEEE CRC32 字节数
 pub const CRC_LEN: usize = 4;
+
+/// 扩展参数使用每个 16 KiB 核心槽的后 8 KiB，记录 `(index:u16, value:f32)`。
+pub const EXTENDED_SLOT_A_OFFSET: usize = 8192;
+pub const EXTENDED_SLOT_B_OFFSET: usize = 24_576;
+pub const EXTENDED_SLOT_SIZE: usize = 8192;
+pub const EXTENDED_HEADER_LEN: usize = 12;
+pub const EXTENDED_RECORD_LEN: usize = 6;
+pub const EXTENDED_MAGIC: [u8; 4] = *b"RPE1";
+pub const EXTENDED_SCHEMA_VERSION: u16 = 1;
+pub const EXTENDED_FRAME_LEN: usize =
+    EXTENDED_HEADER_LEN + EXTENDED_PARAM_COUNT * EXTENDED_RECORD_LEN + CRC_LEN;
 
 /// 通用默认 A/B 槽位布局（每槽 8 KiB，共 16 KiB，可容纳 408 条参数）
 pub const DEFAULT_SLOT_A_OFFSET: usize = 0;
@@ -136,9 +147,177 @@ pub struct ParamStorage {
     slot_size: usize,
 }
 
+/// 扩展参数的紧凑 A/B 日志。参数名来自固件内置目录，FRAM 只保存索引和值。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExtendedParamStorage {
+    slot_a_offset: usize,
+    slot_b_offset: usize,
+    slot_size: usize,
+}
+
+impl Default for ExtendedParamStorage {
+    fn default() -> Self {
+        Self::for_fram_32k()
+    }
+}
+
+impl ExtendedParamStorage {
+    pub const fn for_fram_32k() -> Self {
+        Self {
+            slot_a_offset: EXTENDED_SLOT_A_OFFSET,
+            slot_b_offset: EXTENDED_SLOT_B_OFFSET,
+            slot_size: EXTENDED_SLOT_SIZE,
+        }
+    }
+
+    pub fn save<S: ByteStorage>(
+        &self,
+        store: &mut S,
+        params: &ExtendedParams,
+    ) -> Result<SaveReport, JournalError<S::Error>> {
+        if EXTENDED_FRAME_LEN > self.slot_size {
+            return Err(JournalError::SlotTooSmall);
+        }
+        let a = self.validate_slot(store, SlotId::A)?;
+        let b = self.validate_slot(store, SlotId::B)?;
+        let (slot, seq) = match (a, b) {
+            (Some(a), Some(b)) if a.seq >= b.seq => (SlotId::B, a.seq.wrapping_add(1)),
+            (Some(_a), Some(b)) => (SlotId::A, b.seq.wrapping_add(1)),
+            (Some(a), None) => (SlotId::B, a.seq.wrapping_add(1)),
+            (None, Some(b)) => (SlotId::A, b.seq.wrapping_add(1)),
+            (None, None) => (SlotId::A, 1),
+        };
+        let mut header = [0u8; EXTENDED_HEADER_LEN];
+        header[0..4].copy_from_slice(&EXTENDED_MAGIC);
+        header[4..6].copy_from_slice(&EXTENDED_SCHEMA_VERSION.to_le_bytes());
+        header[6..10].copy_from_slice(&seq.to_le_bytes());
+        header[10..12].copy_from_slice(&(EXTENDED_PARAM_COUNT as u16).to_le_bytes());
+        let mut cursor = self.offset(slot);
+        store
+            .write(cursor, &header)
+            .map_err(JournalError::Storage)?;
+        cursor += EXTENDED_HEADER_LEN;
+        let mut crc = crc32_ieee_update(0xFFFF_FFFF, &header);
+        let mut record = [0u8; EXTENDED_RECORD_LEN];
+        for index in 0..EXTENDED_PARAM_COUNT {
+            record[0..2].copy_from_slice(&(index as u16).to_le_bytes());
+            let value = params.get_ap_by_index(index).map(|(_, v)| v).unwrap_or(0.0);
+            record[2..6].copy_from_slice(&value.to_le_bytes());
+            store
+                .write(cursor, &record)
+                .map_err(JournalError::Storage)?;
+            cursor += EXTENDED_RECORD_LEN;
+            crc = crc32_ieee_update(crc, &record);
+        }
+        store
+            .write(cursor, &(!crc).to_le_bytes())
+            .map_err(JournalError::Storage)?;
+        Ok(SaveReport {
+            slot,
+            seq,
+            bytes_written: EXTENDED_FRAME_LEN,
+        })
+    }
+
+    pub fn load<S: ByteStorage>(
+        &self,
+        store: &mut S,
+        params: &mut ExtendedParams,
+    ) -> Result<LoadReport, JournalError<S::Error>> {
+        let a = self.validate_slot(store, SlotId::A)?;
+        let b = self.validate_slot(store, SlotId::B)?;
+        let winner = match (a, b) {
+            (Some(a), Some(b)) if a.seq >= b.seq => a,
+            (Some(_), Some(b)) => b,
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return Err(JournalError::NoValidSlot),
+        };
+        let mut loaded = ExtendedParams::default();
+        let mut cursor = self.offset(winner.slot) + EXTENDED_HEADER_LEN;
+        let mut record = [0u8; EXTENDED_RECORD_LEN];
+        let mut applied = 0u16;
+        for _ in 0..winner.record_count {
+            store
+                .read(cursor, &mut record)
+                .map_err(JournalError::Storage)?;
+            cursor += EXTENDED_RECORD_LEN;
+            let index = u16::from_le_bytes([record[0], record[1]]) as usize;
+            let value = f32::from_le_bytes([record[2], record[3], record[4], record[5]]);
+            if loaded.set_ap_by_index(index, value).is_ok() {
+                applied = applied.saturating_add(1);
+            }
+        }
+        *params = loaded;
+        Ok(LoadReport {
+            slot: winner.slot,
+            seq: winner.seq,
+            record_count: winner.record_count,
+            applied,
+            ignored: winner.record_count.saturating_sub(applied),
+        })
+    }
+
+    #[inline]
+    const fn offset(&self, slot: SlotId) -> usize {
+        match slot {
+            SlotId::A => self.slot_a_offset,
+            SlotId::B => self.slot_b_offset,
+        }
+    }
+
+    fn validate_slot<S: ByteStorage>(
+        &self,
+        store: &mut S,
+        slot: SlotId,
+    ) -> Result<Option<SlotSummary>, JournalError<S::Error>> {
+        let mut header = [0u8; EXTENDED_HEADER_LEN];
+        store
+            .read(self.offset(slot), &mut header)
+            .map_err(JournalError::Storage)?;
+        if header[0..4] != EXTENDED_MAGIC
+            || u16::from_le_bytes([header[4], header[5]]) != EXTENDED_SCHEMA_VERSION
+        {
+            return Ok(None);
+        }
+        let count = u16::from_le_bytes([header[10], header[11]]) as usize;
+        let frame_len = EXTENDED_HEADER_LEN + count * EXTENDED_RECORD_LEN + CRC_LEN;
+        if count != EXTENDED_PARAM_COUNT || frame_len > self.slot_size {
+            return Ok(None);
+        }
+        let mut crc = crc32_ieee_update(0xFFFF_FFFF, &header);
+        let mut record = [0u8; EXTENDED_RECORD_LEN];
+        let mut cursor = self.offset(slot) + EXTENDED_HEADER_LEN;
+        for _ in 0..count {
+            store
+                .read(cursor, &mut record)
+                .map_err(JournalError::Storage)?;
+            cursor += EXTENDED_RECORD_LEN;
+            crc = crc32_ieee_update(crc, &record);
+        }
+        let mut tail = [0u8; CRC_LEN];
+        store
+            .read(cursor, &mut tail)
+            .map_err(JournalError::Storage)?;
+        if u32::from_le_bytes(tail) != !crc {
+            return Ok(None);
+        }
+        Ok(Some(SlotSummary {
+            slot,
+            schema_version: EXTENDED_SCHEMA_VERSION,
+            seq: u32::from_le_bytes([header[6], header[7], header[8], header[9]]),
+            record_count: count as u16,
+        }))
+    }
+}
+
 impl Default for ParamStorage {
     fn default() -> Self {
-        Self::new(DEFAULT_SLOT_A_OFFSET, DEFAULT_SLOT_B_OFFSET, DEFAULT_SLOT_SIZE)
+        Self::new(
+            DEFAULT_SLOT_A_OFFSET,
+            DEFAULT_SLOT_B_OFFSET,
+            DEFAULT_SLOT_SIZE,
+        )
     }
 }
 
@@ -287,7 +466,9 @@ impl ParamStorage {
         let mut cursor = self.slot_offset(winner.slot) + HEADER_LEN;
         let mut rec = [0u8; RECORD_LEN];
         for _ in 0..winner.record_count {
-            store.read(cursor, &mut rec).map_err(JournalError::Storage)?;
+            store
+                .read(cursor, &mut rec)
+                .map_err(JournalError::Storage)?;
             cursor += RECORD_LEN;
 
             let name_raw = &rec[..RECORD_NAME_LEN];
@@ -361,7 +542,9 @@ impl ParamStorage {
         let mut cursor = base + HEADER_LEN;
         let mut rec = [0u8; RECORD_LEN];
         for _ in 0..count {
-            store.read(cursor, &mut rec).map_err(JournalError::Storage)?;
+            store
+                .read(cursor, &mut rec)
+                .map_err(JournalError::Storage)?;
             cursor += RECORD_LEN;
             crc_state = crc32_ieee_update(crc_state, &rec);
         }
@@ -438,7 +621,9 @@ mod tests {
         }
 
         fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), Self::Error> {
-            let end = offset.checked_add(data.len()).ok_or(MemError::OutOfBounds)?;
+            let end = offset
+                .checked_add(data.len())
+                .ok_or(MemError::OutOfBounds)?;
             if end > N {
                 return Err(MemError::OutOfBounds);
             }
@@ -764,5 +949,23 @@ mod tests {
         assert!((final_params.batt_volt_mult - 18.25).abs() < 1e-4);
         assert!(final_params.brd_safety_deflt);
         assert_eq!(final_params.mot_pwm_type, 6);
+    }
+
+    #[test]
+    fn extended_fram_log_roundtrip_uses_compact_index_records() {
+        let storage = ExtendedParamStorage::for_fram_32k();
+        let mut fram = MemStorage::<32_768>::new(0xFF);
+        let mut params = ExtendedParams::default();
+        params.set_ap_by_name("ctl_bw", 100.0).unwrap();
+        let save = storage.save(&mut fram, &params).unwrap();
+        assert_eq!(save.slot, SlotId::A);
+        assert_eq!(save.seq, 1);
+        assert_eq!(save.bytes_written, EXTENDED_FRAME_LEN);
+
+        let mut loaded = ExtendedParams::default();
+        let report = storage.load(&mut fram, &mut loaded).unwrap();
+        assert_eq!(report.applied, EXTENDED_PARAM_COUNT as u16);
+        let index = ExtendedParams::<768>::find_index("ctl_bw").unwrap();
+        assert!((loaded.get_ap_by_index(index).unwrap().1 - 100.0).abs() < 1e-6);
     }
 }
