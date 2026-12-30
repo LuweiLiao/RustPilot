@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "renode-sim", allow(dead_code, unused_imports, unused_variables))]
+
 //! CUAV X7+ 双速率硬抢占实时控制与估计引擎（v0.5 High-Rate Dual-Loop）：
 //!
 //! ## ARM Cortex-M7 NVIC 硬件分级抢占表（STM32H743 4-bit: `P0` 最高 .. `P15` 最低）
@@ -70,15 +72,35 @@ use crate::safety_buzzer::{self, TonePattern};
 // 双速率实时调度常量与 NVIC 中断优先级表
 // ============================================================================
 
-/// P1 硬实时内环频率：4 kHz（周期 250 μs）
+/// P1 硬实时内环频率：真机 4 kHz（250 μs），Renode STM32H743 联合仿真 200 Hz（5000 μs）
+#[cfg(not(feature = "renode-sim"))]
 pub const P1_PERIOD_US: u64 = 250;
+#[cfg(not(feature = "renode-sim"))]
 pub const P1_FREQ_HZ: f32 = 4_000.0;
+#[cfg(not(feature = "renode-sim"))]
 pub const P1_DT_S: f32 = 0.000_25;
 
-/// P1 → P2 抽取比：`4000 Hz / 8 = 500 Hz`（周期 2000 μs）
+/// P1 → P2 抽取比：真机 `4000 Hz / 8 = 500 Hz`（2000 μs）
+#[cfg(not(feature = "renode-sim"))]
 pub const P2_DECIM_DIV: u8 = 8;
+#[cfg(not(feature = "renode-sim"))]
 pub const P2_FREQ_HZ: f32 = 500.0;
+#[cfg(not(feature = "renode-sim"))]
 pub const P2_DT_S: f32 = 0.002;
+
+#[cfg(feature = "renode-sim")]
+pub const P1_PERIOD_US: u64 = 5_000;
+#[cfg(feature = "renode-sim")]
+pub const P1_FREQ_HZ: f32 = 200.0;
+#[cfg(feature = "renode-sim")]
+pub const P1_DT_S: f32 = 0.005;
+
+#[cfg(feature = "renode-sim")]
+pub const P2_DECIM_DIV: u8 = 2;
+#[cfg(feature = "renode-sim")]
+pub const P2_FREQ_HZ: f32 = 100.0;
+#[cfg(feature = "renode-sim")]
+pub const P2_DT_S: f32 = 0.010;
 
 pub const PRIO_TIME_AND_DMA: Priority = Priority::P0;
 pub const PRIO_P1_FAST_LOOP: Priority = Priority::P1;
@@ -362,6 +384,7 @@ impl<'d> X7OutputStage<'d> {
 // P1 ↔ P2 无锁共享数据结构与快照通道
 // ============================================================================
 
+#[cfg(not(feature = "renode-sim"))]
 pub struct RtSensors {
     pub spi4: Spi<'static, Async, Master>,
     pub cs_icm42688: Output<'static>,
@@ -378,6 +401,15 @@ pub struct RtSensors {
     pub spi6: Spi<'static, Async, Master>,
     pub cs_icm20689_2: Output<'static>,
     pub icm20689_2_ok: bool,
+}
+
+#[cfg(feature = "renode-sim")]
+pub struct RtSensors {
+    pub spi4: Spi<'static, Blocking, Master>,
+    pub cs_icm42688: Output<'static>,
+    pub cs_ms5611_imu: Output<'static>,
+    pub icm42688_ok: bool,
+    pub baro_ok: bool,
 }
 
 /// P1 (4 kHz) → P2 (500 Hz) 每 8 拍累积惯导数据包
@@ -855,6 +887,7 @@ static P2_PARAM_SIGNAL: Signal<CriticalSectionRawMutex, CoreParams> = Signal::ne
 static BARO_ZERO_REQ: AtomicBool = AtomicBool::new(false);
 static MODE_CMD_SIGNAL: Signal<CriticalSectionRawMutex, FlightMode> = Signal::new();
 static HOME_CMD_SIGNAL: Signal<CriticalSectionRawMutex, (i32, i32, f32)> = Signal::new();
+static GUIDED_TARGET_SIGNAL: Signal<CriticalSectionRawMutex, [f32; 3]> = Signal::new();
 static CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, CalCommand> = Signal::new();
 static MOTOR_TEST_SIGNAL: Signal<CriticalSectionRawMutex, MotorTestCmd> = Signal::new();
 static CAL_EVENT_CH: Channel<CriticalSectionRawMutex, CalEvent, 8> = Channel::new();
@@ -995,6 +1028,11 @@ pub fn request_mode_switch(mode: FlightMode) {
 #[inline]
 pub fn request_set_home(lat_e7: i32, lon_e7: i32, alt_m: f32) {
     HOME_CMD_SIGNAL.signal((lat_e7, lon_e7, alt_m));
+}
+
+#[inline]
+pub fn request_guided_target_ned(target_ned: [f32; 3]) {
+    GUIDED_TARGET_SIGNAL.signal(target_ned);
 }
 
 #[inline]
@@ -1170,7 +1208,10 @@ pub async fn p1_fast_control_task(
     if sensors.baro_ok {
         axi.spi4_baro_tx[0] = CMD_CONVERT_D1_4096;
         sensors.cs_ms5611_imu.set_low();
+        #[cfg(not(feature = "renode-sim"))]
         let _ = sensors.spi4.write(&axi.spi4_baro_tx[..1]).await;
+        #[cfg(feature = "renode-sim")]
+        let _ = sensors.spi4.blocking_write(&axi.spi4_baro_tx[..1]);
         sensors.cs_ms5611_imu.set_high();
     }
 
@@ -1268,58 +1309,77 @@ pub async fn p1_fast_control_task(
             }
         }
 
-        // 2. 三总线并行硬件 SPI DMA 采集（SPI4 DMA1 + SPI1 DMA1 + SPI6 BDMA/SRAM4）
-        //    等待 DMA 期间 TIM7 自动让出 CPU，使 P2 稀疏 ESKF 零停顿并行推进！
-        let icm42688_ok = sensors.icm42688_ok;
-        let icm20689_1_ok = sensors.icm20689_1_ok;
-        let icm20689_2_ok = sensors.icm20689_2_ok;
+        // 2. SPI 采集（真机：三总线并行 DMA；Renode STM32H743 联合仿真：硬件 SPI4 同步传输）
+        #[cfg(not(feature = "renode-sim"))]
+        let (ok4, ok1, ok6) = {
+            let icm42688_ok = sensors.icm42688_ok;
+            let icm20689_1_ok = sensors.icm20689_1_ok;
+            let icm20689_2_ok = sensors.icm20689_2_ok;
 
-        let spi4_fut = async {
-            if icm42688_ok {
+            let spi4_fut = async {
+                if icm42688_ok {
+                    sensors.cs_icm42688.set_low();
+                    let ok = sensors
+                        .spi4
+                        .transfer(&mut axi.spi4_rx[..15], &axi.spi4_tx[..15])
+                        .await
+                        .is_ok();
+                    sensors.cs_icm42688.set_high();
+                    ok
+                } else {
+                    false
+                }
+            };
+            let spi1_fut = async {
+                if icm20689_1_ok {
+                    sensors.cs_icm20689_1.set_low();
+                    let ok = sensors
+                        .spi1
+                        .transfer(&mut axi.spi1_rx[..15], &axi.spi1_tx[..15])
+                        .await
+                        .is_ok();
+                    sensors.cs_icm20689_1.set_high();
+                    ok
+                } else {
+                    false
+                }
+            };
+            let spi6_fut = async {
+                if icm20689_2_ok {
+                    sensors.cs_icm20689_2.set_low();
+                    let ok = sensors
+                        .spi6
+                        .transfer(&mut sram4.rx[..15], &sram4.tx[..15])
+                        .await
+                        .is_ok();
+                    sensors.cs_icm20689_2.set_high();
+                    ok
+                } else {
+                    false
+                }
+            };
+
+            join3(spi4_fut, spi1_fut, spi6_fut).await
+        };
+
+        #[cfg(feature = "renode-sim")]
+        let (ok4, ok1, ok6) = {
+            let ok4 = if sensors.icm42688_ok {
                 sensors.cs_icm42688.set_low();
                 let ok = sensors
                     .spi4
-                    .transfer(&mut axi.spi4_rx[..15], &axi.spi4_tx[..15])
-                    .await
+                    .blocking_transfer(&mut axi.spi4_rx[..15], &axi.spi4_tx[..15])
                     .is_ok();
                 sensors.cs_icm42688.set_high();
                 ok
             } else {
                 false
-            }
-        };
-        let spi1_fut = async {
-            if icm20689_1_ok {
-                sensors.cs_icm20689_1.set_low();
-                let ok = sensors
-                    .spi1
-                    .transfer(&mut axi.spi1_rx[..15], &axi.spi1_tx[..15])
-                    .await
-                    .is_ok();
-                sensors.cs_icm20689_1.set_high();
-                ok
-            } else {
-                false
-            }
-        };
-        let spi6_fut = async {
-            if icm20689_2_ok {
-                sensors.cs_icm20689_2.set_low();
-                let ok = sensors
-                    .spi6
-                    .transfer(&mut sram4.rx[..15], &sram4.tx[..15])
-                    .await
-                    .is_ok();
-                sensors.cs_icm20689_2.set_high();
-                ok
-            } else {
-                false
-            }
+            };
+            (ok4, false, false)
         };
 
-        let (ok4, ok1, ok6) = join3(spi4_fut, spi1_fut, spi6_fut).await;
-
-        // 100 Hz 错峰（每 40 拍 = 10 ms）：借用 SPI4 DMA 读 4B MS5611（仅 ~2.5 μs）
+        // MS5611 气压采样（真机 100 Hz 错峰每 40 拍；Renode 200 Hz 下每 10 拍 = 10 Hz 完整 D1/D2）
+        #[cfg(not(feature = "renode-sim"))]
         if sensors.baro_ok {
             let phase = loop_count % 80;
             if phase == 40 {
@@ -1362,7 +1422,49 @@ pub async fn p1_fast_control_task(
             }
         }
 
+        #[cfg(feature = "renode-sim")]
+        if sensors.baro_ok {
+            let phase = loop_count % 20;
+            if phase == 10 {
+                axi.spi4_baro_tx = [CMD_ADC_READ, 0, 0, 0];
+                sensors.cs_ms5611_imu.set_low();
+                let _ = sensors
+                    .spi4
+                    .blocking_transfer(&mut axi.spi4_baro_rx[..4], &axi.spi4_baro_tx[..4]);
+                sensors.cs_ms5611_imu.set_high();
+                pending_baro_d1 = ms5611::parse_adc_24(&[
+                    axi.spi4_baro_rx[1],
+                    axi.spi4_baro_rx[2],
+                    axi.spi4_baro_rx[3],
+                ]);
+                axi.spi4_baro_tx[0] = CMD_CONVERT_D2_4096;
+                sensors.cs_ms5611_imu.set_low();
+                let _ = sensors.spi4.blocking_write(&axi.spi4_baro_tx[..1]);
+                sensors.cs_ms5611_imu.set_high();
+            } else if phase == 0 {
+                axi.spi4_baro_tx = [CMD_ADC_READ, 0, 0, 0];
+                sensors.cs_ms5611_imu.set_low();
+                let _ = sensors
+                    .spi4
+                    .blocking_transfer(&mut axi.spi4_baro_rx[..4], &axi.spi4_baro_tx[..4]);
+                sensors.cs_ms5611_imu.set_high();
+                let d2 = ms5611::parse_adc_24(&[
+                    axi.spi4_baro_rx[1],
+                    axi.spi4_baro_rx[2],
+                    axi.spi4_baro_rx[3],
+                ]);
+                axi.spi4_baro_tx[0] = CMD_CONVERT_D1_4096;
+                sensors.cs_ms5611_imu.set_low();
+                let _ = sensors.spi4.blocking_write(&axi.spi4_baro_tx[..1]);
+                sensors.cs_ms5611_imu.set_high();
+                if pending_baro_d1 > 0 && d2 > 0 {
+                    pending_baro_pair = Some((pending_baro_d1, d2));
+                }
+            }
+        }
+
         // 兼容早期批次 SPI1 RM3100（50 Hz = 每 80 拍）
+        #[cfg(not(feature = "renode-sim"))]
         if sensors.rm3100_ok && loop_count % 80 == 20 {
             if let Some(cs_rm) = sensors.cs_rm3100.as_mut() {
                 axi.spi1_mag_tx[0] = rm3100::REG_STATUS | 0x80;
@@ -1756,7 +1858,7 @@ pub async fn p1_fast_control_task(
             sum_accel = [0.0; 3];
             decim_cnt = 0;
 
-            if loop_count.is_multiple_of(4000) {
+            if loop_count.is_multiple_of(P1_FREQ_HZ as u32) {
                 win_max_jitter_us = 0;
                 win_max_cpu_us = 0;
                 win_max_wall_us = 0;
@@ -1788,9 +1890,10 @@ pub async fn p2_eskf_fusion_task(
     mode_mgr_init.fence.config.max_alt_m = params.fence_alt_max_m;
 
     // P2 ESKF + FFT + 导航/围栏/任务全部驻留 480 MHz 零等待 DTCM (0x2000_0000)
+    let fft_hi_hz = (P2_FREQ_HZ * 0.44).min(220.0);
     let dtcm = init_p2_dtcm(P2DtcmState {
         eskf: EskfCore::new(EskfConfig::default()),
-        fft_tracker: FftPeakTracker::new(P2_FREQ_HZ, 25.0, 220.0),
+        fft_tracker: FftPeakTracker::new(P2_FREQ_HZ, 20.0, fft_hi_hz),
         mode_mgr: mode_mgr_init,
         failsafe: FailsafeArbiter::default(),
     });
@@ -1945,6 +2048,9 @@ pub async fn p2_eskf_fusion_task(
             dtcm.mode_mgr.set_home_from_state(&state, lat_e7, lon_e7, alt_m);
             push_status_event(6, "EKF3 IMU0 origin set");
         }
+        if let Some(target_ned) = GUIDED_TARGET_SIGNAL.try_take() {
+            dtcm.mode_mgr.set_guided_target_ned(target_ned);
+        }
         if let Some(req_mode) = MODE_CMD_SIGNAL.try_take() {
             let prev = dtcm.mode_mgr.mode();
             if dtcm.mode_mgr.set_mode(req_mode, &state) {
@@ -2029,8 +2135,9 @@ pub async fn p2_eskf_fusion_task(
         let EulerRpy { roll, pitch, yaw } = state.att_b2n.to_euler();
         let alt_m = dtcm.eskf.altitude_m();
 
-        // 8. 100 Hz 发布遥测快照（500 / 5 = 100 Hz）
-        if p2_count.is_multiple_of(5) {
+        // 8. 发布遥测快照（真机 100 Hz，Renode 50 Hz）
+        let snap_div = if cfg!(feature = "renode-sim") { 2 } else { 5 };
+        if p2_count.is_multiple_of(snap_div) {
             publish_snapshot(RtSnapshot {
                 timestamp_us: pkt.timestamp_us,
                 roll_rad: roll,
@@ -2124,10 +2231,11 @@ pub async fn p2_eskf_fusion_task(
         }
 
         // 10. 1 Hz 投递诊断记录给 UART7 并复位 P2 统计窗
-        if p2_count.is_multiple_of(500) {
+        let diag_div = P2_FREQ_HZ as u32;
+        if p2_count.is_multiple_of(diag_div) {
             let rad2deg = 180.0 / core::f32::consts::PI;
             let _ = try_push_diag(DiagRecord {
-                uptime_s: p2_count / 500,
+                uptime_s: p2_count / diag_div,
                 p1_loops: pkt.p1_loop_count,
                 p2_loops: p2_count,
                 roll_deg: roll * rad2deg,

@@ -1,0 +1,50 @@
+// CUAV X7+ (STM32H743 Rev V) Virtual MCU Platform for Renode Co-Simulation
+//
+// Maps the real STM32H743 Cortex-M7 memory layout (2M Flash, 128K DTCM, 512K AXI SRAM, 64K SRAM4),
+// aligns timer/UART clocks to the renode-sim 64 MHz HSI clock tree, and attaches the live
+// ArduPilot JSON (UDP 9002) sensor & PWM hardware bridge on SPI4 + PA15/PG10 + TIM5 + USART1.
+
+using "platforms/cpus/stm32h743.repl"
+
+// Align STM32H7 timers and UARTs to 64 MHz HSI clock (exact 1:1 virtual microsecond timing with embassy-stm32)
+timer2:
+    frequency: 64000000
+
+timer4:
+    frequency: 64000000
+
+timer5:
+    frequency: 64000000
+
+timer6:
+    frequency: 64000000
+
+timer7:
+    frequency: 64000000
+
+usart1:
+    frequency: 64000000
+
+usart2:
+    frequency: 64000000
+
+uart7:
+    frequency: 64000000
+
+// Virtual SPI4 sensor hub (ICM-42688-P on PA15 + MS5611 on PG10) + TIM5 PWM readback + USART1 UBX GPS
+hilBridge: Sensors.RustPilotSilBridge @ spi4
+    physicsHost: "127.0.0.1"
+    physicsPort: 9002
+    simRateHz: 200
+    homeLatDeg: 31.2304
+    homeLonDeg: 121.4737
+    homeAltM: 10.0
+
+gpioPortA:
+    15 -> hilBridge@0
+
+gpioPortG:
+    10 -> hilBridge@1
+
+// Stateful STM32H743 PWR peripheral (replaces read-only Tag at 0x58024800 for embassy-stm32 RCC/PWR init)
+pwr: Sensors.RustPilotStm32H7Pwr @ sysbus 0x58024800

@@ -1,8 +1,12 @@
 [package]
 name = "rustpilot-cuav-x7plus"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+renode-sim = []
 
 [dependencies]
 cortex-m = { version = "0.7.10", features = ["inline-asm", "critical-section-single-core"] }

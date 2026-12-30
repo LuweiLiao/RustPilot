@@ -1,0 +1,41 @@
+# RustPilot CUAV X7+ (STM32H743 Cortex-M7) + ArduPilot JSON 6-DOF Co-Simulation
+#
+# Usage:
+#   1. Start the 6-DOF physics server (or Gazebo ardupilot_gazebo on UDP 9002):
+#        cargo run --release -p rp-sim -- --physics-server 127.0.0.1:9002
+#   2. Build the real STM32H743 ARM Cortex-M7 firmware with `--features renode-sim`:
+#        cd boards/cuav-x7plus && cargo build --release --features renode-sim
+#   3. Run Renode from repository root:
+#        renode --disable-xwt sim/renode/cuav_x7plus_cosim.resc
+#   4. Connect Mission Planner / QGC / MAVProxy to TCP 127.0.0.1:5760!
+
+$elf?=@boards/cuav-x7plus/target/thumbv7em-none-eabihf/release/rustpilot-cuav-x7plus
+$mav_port?=5760
+
+# Compile and register the C# virtual SPI4/TIM5/USART1 <-> ArduPilot JSON UDP 9002 bridge
+include @sim/renode/RustPilotSilBridge.cs
+
+mach create "cuav-x7plus-stm32h743"
+machine LoadPlatformDescription @sim/renode/cuav_x7plus_stm32h743.repl
+
+# Expose STM32H743 USART2 (TELEM1) as raw binary TCP MAVLink port (5760, emitConfigBytes=false!)
+emulation CreateServerSocketTerminal $mav_port "mavlink" false
+connector Connect sysbus.usart2 mavlink
+
+# Log UART7 debug console output cleanly to Renode log; quiet STM32H7 USART reserved ICR bit warnings
+logLevel 3 sysbus.usart1
+logLevel 3 sysbus.usart2
+logLevel 1 sysbus.uart7
+sysbus.uart7 CreateFileBackend @/tmp/rustpilot_renode_uart7.log true
+
+# Load the real compiled ARM thumbv7em-none-eabihf ELF (0x08020000, preserves CUAV X7+ memory.x!)
+cpu VectorTableOffset 0x08020000
+sysbus LoadELF $elf
+
+echo "=== RustPilot STM32H743 Virtual MCU Co-Simulation Starting ==="
+echo "  ELF:          $elf"
+echo "  MAVLink TCP:  127.0.0.1:$mav_port (USART2 TELEM1 -> Mission Planner)"
+echo "  Physics UDP:  127.0.0.1:9002 (ArduPilot SIM_JSON magic=18458)"
+echo "  Debug UART7:  /tmp/rustpilot_renode_uart7.log"
+
+start

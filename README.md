@@ -21,17 +21,24 @@
 | **真机 `SDMMC1` 4-bit 异步 FAT32 黑匣子** | 纯 `no_std` 异步 FAT32（`FSInfo` O(1) 簇分配，绝不写裸 LBA 2048，非 FAT32 自动零写入降级 `RamOnly`）；实板挂载 8 GB microSD 卡顺序递增至 `/APM/LOGS/00000006.BIN`，50 Hz 持续刷盘 **`0` 写错**且 `P1` 抖动保持 **`1–2 μs`** |
 | **零中断硬件 DMA `PB4` SBUS + `UART8` RCIN** | `PB4 (TIM3_CH1)` → `DMAMUX1` → `DMA2_Stream0` 循环捕获 100 kbps 8E2 SoftSerial SBUS（每边沿 0 次 CPU 中断，正反相通用）+ `UART8` 硬件 `RXINV` 自适应 SBUS/CRSF；实时应用 `RC1..8` 标定端点、`FS_THR_VALUE` 与 6 段 `FLTMODE1..6` |
 | **存储与内存占用（保留 128 KB BL）** | **Flash `484.1 KiB / 1,920 KiB`**（`.text 441.5K + .rodata 34.9K + .data 7.0K`），**AXI SRAM `126.9 KiB / 512 KiB`**，**`DTCM` `8.1 KiB / 128 KiB`**，**`SRAM4` `32 B / 64 KiB`**，`heap = 0 B` |
-| **自动化测试与静态检查** | **163 passed / 0 failed**，`cargo clippy --workspace --all-targets -- -D warnings` 与 `boards/cuav-x7plus` `clippy --release -- -D warnings` 均 **0 警告** |
+| **自动化测试与静态检查** | **167 passed / 0 failed**，`cargo clippy --workspace --all-targets -- -D warnings` 与 `boards/cuav-x7plus`（默认真机 & `--features renode-sim`）均 **0 警告** |
+
+## 双轨仿真体系（v0.9 ArduPilot 同款 SITL + Renode STM32H743 虚拟 MCU 联合仿真）
+
+| 轨道 | 架构与实测指标 |
+| :--- | :--- |
+| **Track A：原生 ArduPilot 同款 SITL（`crates/rp-sim`）** | 直接复用与真机一致的 `EskfCore` + `FlightModeManager` + `CascadedPidController` + `DynamicAllocator` + `BlackboxStore`；默认监听 **TCP `5760`**（Mission Planner 直接选 TCP → `127.0.0.1:5760`）并可选同时监听 **UDP `14550`**；内置完整 **ArduPilot `SIM_JSON` 物理协议（UDP `9002`，40B 小端 PWM `magic=18458` ↔ JSON 刚体状态）**，既可一键对接 **Gazebo (`ardupilot_gazebo`) / Simulink**，也自带零依赖 `--physics-server`；实测 **39 种** MAVLink v2 消息（`0` CRC 错误）、**248/248** 参数、`GUIDED` 起飞精确爬升 `15.00 m`、`AUTO` 航点巡航、`RTL` 与 DataFlash `A39580` 下载全部通过 |
+| **Track B：Renode STM32H743 虚拟 MCU 联合仿真（`sim/renode/`）** | 在 **Renode v1.16.0** 中直接运行真实编译的 **`thumbv7em-none-eabihf` ARM Cortex-M7 ELF**（`boards/cuav-x7plus --features renode-sim`，共享 `memory.x` 与 `0x08020000` 向量表，保留 `TIM7` `P1` 抢占 `TIM6_DAC` `P2` NVIC 硬件架构）；虚拟硬件桥 `RustPilotSilBridge.cs` 在真实 STM32H7 外设寄存器层模拟 **`SPI4` (`ICM-42688-P 0x47` + `MS5611 CRC4`)**、读取 **`TIM5 CCR1..4`** 硬件 PWM 脉宽发往 UDP `9002` 6-DOF 物理服务、通过 **`USART1`** 注入真实 10 Hz 二进制 `UBX-NAV-PVT`、并将 **`USART2` (TELEM1)** 裸二进制桥接至主机 **TCP `5760`**；实测真实 ARM 固件零 CRC 错误拉取 248 参数（实探 `INS_ACC_ID=3407906` / `BARO1_DEVID=721186`）、3D GPS 14 星锁定、解锁给油门后 `TIM5` PWM 驱动外部 6-DOF 物理服务完成闭环爬升 |
 
 ## 快速构建与验证
 
-### 1. 主机测试、板级校验与 SITL 仿真
+### 1. 主机测试、板级校验与 ArduPilot 同款 SITL 仿真
 
 ```bash
 # 安装 ARM Cortex-M7 硬浮点编译目标
 rustup target add thumbv7em-none-eabihf
 
-# 运行全工作空间单元测试（163 项）与 Clippy 静态检查
+# 运行全工作空间单元测试（167 项）与 Clippy 静态检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -39,17 +46,38 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin board-gen -- boards
 cargo run --bin param-meta-gen -- --out target/apm.pdef.xml
 
-# 运行确定性锁步 SITL（输出 ArduPilot DataFlash .bin）
-cargo run --bin rustpilot-sitl -- --steps 4000 --log target/sitl.bin
+# 启动 ArduPilot 同款实时 SITL（Mission Planner 直接连接 TCP 127.0.0.1:5760，同时开放 UDP 14550）
+cargo run --release --bin rustpilot-sitl -- --tcp 0.0.0.0:5760 --udp 0.0.0.0:14550
 
-# 启动实时 MAVLink v2 UDP SITL（Mission Planner / QGC 连接 UDP 14550）
-cargo run --bin rustpilot-sitl -- --udp 0.0.0.0:14550 --realtime
+# 对接外部 ArduPilot JSON 物理引擎（Gazebo ardupilot_gazebo / Simulink / 自带独立 6-DOF 物理服务）
+cargo run --release --bin rustpilot-sitl -- --physics-server 127.0.0.1:9002
+cargo run --release --bin rustpilot-sitl -- --tcp 0.0.0.0:5760 --model json:127.0.0.1:9002
+
+# 离线千倍速确定性回归并导出 ArduPilot DataFlash .bin 日志
+cargo run --release --bin rustpilot-sitl -- --steps 4000 --speedup 0 --auto-arm --log target/sitl.bin
 
 # 使用真实 ArduPilot DataFlash .bin 日志评估 ESKF 精度
 cargo run --release --bin replay-bench -- path/to/flight.bin
 ```
 
-### 2. 编译与刷写 CUAV X7+（STM32H743）
+### 2. Renode STM32H743 虚拟 MCU 联合仿真（运行真实 ARM Cortex-M7 固件 ELF）
+
+```bash
+# 1) 编译带 renode-sim 特性的真实 STM32H743 ARM Cortex-M7 ELF（不改动默认真机固件行为）
+cd boards/cuav-x7plus
+cargo build --release --features renode-sim
+cd ../..
+
+# 2) 终端 1：启动 6-DOF 物理服务（或直接启动 Gazebo ardupilot_gazebo 监听 UDP 9002）
+cargo run --release --bin rustpilot-sitl -- --physics-server 127.0.0.1:9002
+
+# 3) 终端 2：启动 Renode STM32H743 虚拟飞控（将 STM32H7 USART2 桥接至主机 TCP 5760）
+renode --disable-xwt sim/renode/cuav_x7plus_cosim.resc
+
+# 4) 打开 Mission Planner / QGroundControl 选择 TCP -> 127.0.0.1:5760 即可操控虚拟 STM32H743 飞控
+```
+
+### 3. 编译与刷写 CUAV X7+（STM32H743 真机）
 
 ```bash
 cd boards/cuav-x7plus

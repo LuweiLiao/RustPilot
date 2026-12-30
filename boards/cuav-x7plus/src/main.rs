@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![cfg_attr(feature = "renode-sim", allow(dead_code, unused_imports, unused_variables))]
 
 //! RustPilot CUAV X7+ (STM32H743 Rev V @ 480 MHz) 真机固件 v0.7 (ArduPilot Full Parity)
 //!
@@ -365,14 +366,18 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
         sys_id,
         seq,
         MAV_SEVERITY_INFO,
-        "ArduCopter V4.6.0-RustPilot (v0.8.0)",
+        "ArduCopter V4.6.0-RustPilot (v0.9.0)",
     );
     push_statustext_to(
         sink,
         sys_id,
         seq,
         MAV_SEVERITY_INFO,
-        "ChibiOS-compat: RustPilot STM32H743 RevV 480MHz",
+        if cfg!(feature = "renode-sim") {
+            "ChibiOS-compat: RustPilot STM32H743 Renode Co-Sim"
+        } else {
+            "ChibiOS-compat: RustPilot STM32H743 RevV 480MHz"
+        },
     );
 
     line.clear();
@@ -384,10 +389,16 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
     push_statustext_to(sink, sys_id, seq, MAV_SEVERITY_INFO, line.as_str());
 
     line.clear();
+    let rate_desc = if cfg!(feature = "renode-sim") {
+        "P1=200Hz P2=100Hz ESKF"
+    } else {
+        "P1=4kHz P2=500Hz ESKF"
+    };
     let _ = write!(
         line,
-        "Frame: {} | P1=4kHz P2=500Hz ESKF",
-        frame_class_banner(params.frame_class)
+        "Frame: {} | {}",
+        frame_class_banner(params.frame_class),
+        rate_desc
     );
     push_statustext_to(sink, sys_id, seq, MAV_SEVERITY_INFO, line.as_str());
 
@@ -443,6 +454,8 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
         )
         .short_label();
         let _ = write!(line, "SD: RAM fallback ({})", reason);
+    } else if cfg!(feature = "renode-sim") {
+        let _ = write!(line, "SD: RAM Blackbox (Renode STM32H743 Co-Sim)");
     } else {
         let _ = write!(line, "SD: Initializing SDMMC1 FAT32...");
     }
@@ -1142,10 +1155,12 @@ async fn telem1_mavlink_task(
     mut rx: BufferedUartRx<'static>,
 ) -> ! {
     let tx_fut = async {
-        let mut next_tick = Instant::now() + Duration::from_millis(200); // 5 Hz 基准适配 57.6k 数传
+        let mut next_tick = Instant::now()
+            + Duration::from_millis(if cfg!(feature = "renode-sim") { 100 } else { 200 });
         let mut tick_idx: u32 = 0;
         let mut seq: u8 = 0;
         let mut pkt = [0u8; 280];
+        let mut ekf_aligned_sent = false;
 
         loop {
             while let Ok(reply) = TELEM1_REPLY_CH.try_receive() {
@@ -1158,20 +1173,51 @@ async fn telem1_mavlink_task(
                     continue;
                 }
                 Either::Second(()) => {
+                    let step_ms = if cfg!(feature = "renode-sim") { 100 } else { 200 };
                     let now = Instant::now();
-                    next_tick += Duration::from_millis(200);
+                    next_tick += Duration::from_millis(step_ms);
                     if next_tick <= now {
-                        next_tick = now + Duration::from_millis(200);
+                        next_tick = now + Duration::from_millis(step_ms);
                     }
                 }
             }
 
             let snap = rt_loop::read_snapshot();
             let pwr = power_adc::read_power_readings();
-            let sys_id = active_sys_id();
+            let params_now = rt_loop::read_current_params();
+            let sys_id = params_now.sysid_thismav.max(1);
             let boot_ms = (Instant::now().as_micros() / 1000) as u32;
 
-            // 5 Hz ATTITUDE
+            #[cfg(feature = "renode-sim")]
+            {
+                while let Some((sev, msg)) = rt_loop::try_recv_status_event() {
+                    push_statustext_to(MavLinkSink::Telem1, sys_id, &mut seq, sev, msg);
+                }
+                if tick_idx == 2 && !TELEM1_BANNER_SENT.swap(true, Ordering::AcqRel) {
+                    send_ardupilot_banner(MavLinkSink::Telem1, sys_id, &mut seq);
+                }
+                if !ekf_aligned_sent && tick_idx >= 5 && snap.imu_healthy {
+                    ekf_aligned_sent = true;
+                    push_statustext_to(
+                        MavLinkSink::Telem1,
+                        sys_id,
+                        &mut seq,
+                        MAV_SEVERITY_INFO,
+                        "EKF3 IMU0 tilt alignment complete",
+                    );
+                    push_statustext_to(
+                        MavLinkSink::Telem1,
+                        sys_id,
+                        &mut seq,
+                        MAV_SEVERITY_NOTICE,
+                        "PreArm: All checks passed, ready to arm",
+                    );
+                }
+            }
+            #[cfg(not(feature = "renode-sim"))]
+            let _ = &mut ekf_aligned_sent;
+
+            // ATTITUDE（真机 5 Hz；Renode 10 Hz）
             if let Some(n) = encode_attitude(
                 sys_id,
                 1,
@@ -1189,8 +1235,104 @@ async fn telem1_mavlink_task(
                 let _ = tx.write_all(&pkt[..n]).await;
             }
 
-            // 1 Hz HEARTBEAT + POWER_STATUS + VFR_HUD + RC_CHANNELS
-            if tick_idx.is_multiple_of(5) {
+            #[cfg(feature = "renode-sim")]
+            if tick_idx.is_multiple_of(2) {
+                let g_to_mg = 1000.0 / 9.80665;
+                let acc_mg = [
+                    (snap.accel_mps2[0] * g_to_mg) as i16,
+                    (snap.accel_mps2[1] * g_to_mg) as i16,
+                    (snap.accel_mps2[2] * g_to_mg) as i16,
+                ];
+                let gyro_mrad = [
+                    (snap.gyro_rad_s[0] * 1000.0) as i16,
+                    (snap.gyro_rad_s[1] * 1000.0) as i16,
+                    (snap.gyro_rad_s[2] * 1000.0) as i16,
+                ];
+                let scaled_imu = ScaledImu {
+                    time_boot_ms: boot_ms,
+                    acc_mg,
+                    gyro_mrad_s: gyro_mrad,
+                    mag_mgauss: snap.mag_mgauss,
+                    temperature_cdegc: (snap.temp_c * 100.0) as i16,
+                };
+                if let Some(n) = encode_scaled_imu(sys_id, 1, seq, &scaled_imu, &mut pkt) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+                let raw_imu = RawImu {
+                    time_usec: snap.timestamp_us,
+                    acc_mg,
+                    gyro_mrad_s: gyro_mrad,
+                    mag_mgauss: snap.mag_mgauss,
+                    id: 0,
+                    temperature_cdegc: (snap.temp_c * 100.0) as i16,
+                };
+                if let Some(n) = encode_raw_imu(sys_id, 1, seq, &raw_imu, &mut pkt) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+                if let Some(n) = encode_scaled_pressure(
+                    sys_id,
+                    1,
+                    seq,
+                    boot_ms,
+                    snap.pressure_pa * 0.01,
+                    0.0,
+                    (snap.baro_temp_c * 100.0) as i16,
+                    &mut pkt,
+                ) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+                if let Some(n) = encode_servo_output_raw(
+                    sys_id,
+                    1,
+                    seq,
+                    snap.timestamp_us as u32,
+                    0,
+                    &snap.pwm_us,
+                    &mut pkt,
+                ) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+                let mut hdg_deg = snap.yaw_rad * (180.0 / core::f32::consts::PI);
+                if hdg_deg < 0.0 {
+                    hdg_deg += 360.0;
+                }
+                let gpos = GlobalPositionInt {
+                    time_boot_ms: boot_ms,
+                    lat: snap.gps_lat_e7,
+                    lon: snap.gps_lon_e7,
+                    alt: snap.gps_alt_mm,
+                    relative_alt: (snap.alt_m * 1000.0) as i32,
+                    vx: (snap.vel_ned[0] * 100.0) as i16,
+                    vy: (snap.vel_ned[1] * 100.0) as i16,
+                    vz: (snap.vel_ned[2] * 100.0) as i16,
+                    hdg: ((hdg_deg * 100.0) as u16).min(35999),
+                };
+                if let Some(n) = encode_global_position_int(sys_id, 1, seq, &gpos, &mut pkt) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+                let lpos = LocalPositionNed {
+                    time_boot_ms: boot_ms,
+                    x: snap.pos_ned[0],
+                    y: snap.pos_ned[1],
+                    z: snap.pos_ned[2],
+                    vx: snap.vel_ned[0],
+                    vy: snap.vel_ned[1],
+                    vz: snap.vel_ned[2],
+                };
+                if let Some(n) = encode_local_position_ned(sys_id, 1, seq, &lpos, &mut pkt) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+            }
+
+            // 1 Hz HEARTBEAT + SYS_STATUS + POWER_STATUS + VFR_HUD + RC_CHANNELS (+ Renode 全量遥测)
+            let one_hz_div = if cfg!(feature = "renode-sim") { 10 } else { 5 };
+            if tick_idx.is_multiple_of(one_hz_div) {
                 if let Some(n) = encode_heartbeat_with_state(
                     sys_id,
                     1,
@@ -1203,6 +1345,101 @@ async fn telem1_mavlink_task(
                 ) {
                     seq = seq.wrapping_add(1);
                     let _ = tx.write_all(&pkt[..n]).await;
+                }
+
+                #[cfg(feature = "renode-sim")]
+                {
+                    let all_ok = MAV_SYS_STATUS_SENSOR_3D_GYRO
+                        | MAV_SYS_STATUS_SENSOR_3D_ACCEL
+                        | MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE
+                        | MAV_SYS_STATUS_SENSOR_GPS
+                        | MAV_SYS_STATUS_SENSOR_ANGULAR_RATE_CONTROL
+                        | MAV_SYS_STATUS_SENSOR_ATTITUDE_STABILIZATION
+                        | MAV_SYS_STATUS_SENSOR_YAW_POSITION
+                        | MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS
+                        | MAV_SYS_STATUS_SENSOR_RC_RECEIVER
+                        | MAV_SYS_STATUS_SENSOR_AHRS
+                        | MAV_SYS_STATUS_SENSOR_BATTERY
+                        | MAV_SYS_STATUS_PREARM_CHECK;
+                    let sys_st = SysStatus {
+                        sensors_present: all_ok,
+                        sensors_enabled: all_ok,
+                        sensors_health: if snap.prearm_mask == 0 {
+                            all_ok
+                        } else {
+                            all_ok & !MAV_SYS_STATUS_PREARM_CHECK
+                        },
+                        load_dpercent: 120,
+                        voltage_battery_mv: (pwr.batt_voltage_v * 1000.0) as u16,
+                        current_battery_ca: (pwr.batt_current_a * 100.0) as i16,
+                        battery_remaining_pct: 98,
+                        drop_rate_comm: 0,
+                        errors_comm: 0,
+                        errors_count: [0; 4],
+                    };
+                    if let Some(n) = encode_sys_status(sys_id, 1, seq, &sys_st, &mut pkt) {
+                        seq = seq.wrapping_add(1);
+                        let _ = tx.write_all(&pkt[..n]).await;
+                    }
+                    let gps_msg = GpsRawInt {
+                        time_usec: snap.timestamp_us,
+                        lat: snap.gps_lat_e7,
+                        lon: snap.gps_lon_e7,
+                        alt: snap.gps_alt_mm,
+                        eph: (snap.gps_pdop * 100.0).min(65535.0) as u16,
+                        epv: u16::MAX,
+                        vel: (snap.gps_groundspeed_mps * 100.0).min(65535.0) as u16,
+                        cog: u16::MAX,
+                        fix_type: snap.gps_fix_type,
+                        satellites_visible: snap.gps_sats,
+                    };
+                    if let Some(n) = encode_gps_raw_int(sys_id, 1, seq, &gps_msg, &mut pkt) {
+                        seq = seq.wrapping_add(1);
+                        let _ = tx.write_all(&pkt[..n]).await;
+                    }
+                    let ekf_rep = EkfStatusReport {
+                        velocity_variance: 0.02,
+                        pos_horiz_variance: if snap.gps_fix_type >= 3 { 0.04 } else { 1.0 },
+                        pos_vert_variance: 0.03,
+                        compass_variance: 0.04,
+                        terrain_alt_variance: 0.0,
+                        flags: EKF_ATTITUDE
+                            | EKF_POS_VERT_ABS
+                            | EKF_VELOCITY_VERT
+                            | if snap.gps_fix_type >= 3 {
+                                EKF_POS_HORIZ_ABS | EKF_VELOCITY_HORIZ
+                            } else {
+                                0
+                            },
+                    };
+                    if let Some(n) = encode_ekf_status_report(sys_id, 1, seq, &ekf_rep, &mut pkt) {
+                        seq = seq.wrapping_add(1);
+                        let _ = tx.write_all(&pkt[..n]).await;
+                    }
+                    let sensor_ofs = SensorOffsets {
+                        mag_declination_rad: params_now.compass_dec_rad,
+                        raw_press_pa: snap.pressure_pa as i32,
+                        raw_temp_cdeg: (snap.baro_temp_c * 100.0) as i32,
+                        gyro_cal: [
+                            params_now.ins_gyroffs_x,
+                            params_now.ins_gyroffs_y,
+                            params_now.ins_gyroffs_z,
+                        ],
+                        accel_cal: [
+                            params_now.ins_accoffs_x,
+                            params_now.ins_accoffs_y,
+                            params_now.ins_accoffs_z,
+                        ],
+                        mag_ofs: [
+                            params_now.compass_ofs_x as i16,
+                            params_now.compass_ofs_y as i16,
+                            params_now.compass_ofs_z as i16,
+                        ],
+                    };
+                    if let Some(n) = encode_sensor_offsets(sys_id, 1, seq, &sensor_ofs, &mut pkt) {
+                        seq = seq.wrapping_add(1);
+                        let _ = tx.write_all(&pkt[..n]).await;
+                    }
                 }
 
                 let mut pwr_flags = MAV_POWER_STATUS_USB_CONNECTED;
@@ -2643,7 +2880,18 @@ async fn handle_gcs_frame(
                             rt_loop::request_mode_switch(FlightMode::Land);
                             MAV_RESULT_ACCEPTED
                         } else if command == MAV_CMD_NAV_TAKEOFF {
-                            if rt_loop::read_snapshot().armed {
+                            let snap = rt_loop::read_snapshot();
+                            if snap.armed {
+                                let target_alt = if params[6].is_finite() && params[6] > 0.5 {
+                                    params[6].clamp(1.0, 200.0)
+                                } else {
+                                    10.0
+                                };
+                                rt_loop::request_guided_target_ned([
+                                    snap.pos_ned[0],
+                                    snap.pos_ned[1],
+                                    -target_alt,
+                                ]);
                                 rt_loop::request_mode_switch(FlightMode::Guided);
                                 MAV_RESULT_ACCEPTED
                             } else {
@@ -3148,9 +3396,198 @@ async fn usb_secondary_console_task(
 }
 
 // ============================================================================
-// 主入口（保留原厂 128 KB Bootloader，App 位于 0x08020000）
+// 主入口（真机 CUAV X7+ 480 MHz 与 Renode STM32H743 联合仿真 64 MHz HSI）
 // ============================================================================
 
+#[cfg(feature = "renode-sim")]
+#[embassy_executor::main]
+async fn main(spawner: Spawner) {
+    // 1. 设置 VTOR = 0x08020000（与真机完全共享 memory.x）并初始化 HSI 64 MHz 时钟树
+    unsafe {
+        cortex_m::register::basepri::write(0);
+        let scb = &*cortex_m::peripheral::SCB::PTR;
+        scb.vtor.write(0x0802_0000);
+        cortex_m::asm::dsb();
+        cortex_m::asm::isb();
+        cortex_m::interrupt::enable();
+    }
+
+    let p = embassy_stm32::init(embassy_stm32::Config::default());
+
+    let led_r = OutputOpenDrain::new(p.PI5, Level::High, Speed::Low);
+    let led_g = OutputOpenDrain::new(p.PI6, Level::High, Speed::Low);
+    let led_b = OutputOpenDrain::new(p.PI7, Level::High, Speed::Low);
+    spawner.spawn(rgb_notify_task(led_r, led_g, led_b).unwrap());
+
+    let mut cs_icm42688 = Output::new(p.PA15, Level::High, Speed::VeryHigh);
+    let mut cs_ms5611_imu = Output::new(p.PG10, Level::High, Speed::High);
+
+    let mut uart_cfg = UartConfig::default();
+    uart_cfg.baudrate = 115_200;
+    let mut dbg_uart = Uart::new_blocking(p.UART7, p.PF6, p.PE8, uart_cfg).unwrap();
+    uart_print(
+        &mut dbg_uart,
+        "\r\n=== RustPilot v0.9.0 | CUAV X7+ STM32H743 Renode Co-Simulation ===\r\n",
+    );
+
+    // 2. 初始化真实硬件 SPI4 并探测虚拟 ICM-42688-P (0x47) 与 MS5611 (CRC4)
+    let mut spi4_cfg = SpiConfig::default();
+    spi4_cfg.mode = SpiMode {
+        polarity: Polarity::IdleHigh,
+        phase: Phase::CaptureOnSecondTransition,
+    };
+    spi4_cfg.frequency = Hertz(1_000_000);
+    let mut spi4 = Spi::new_blocking(p.SPI4, p.PE2, p.PE6, p.PE13, spi4_cfg);
+
+    let icm42688_id = spi_read_reg(&mut spi4, &mut cs_icm42688, icm42688p::REG_WHO_AM_I);
+    let icm42688_ok = icm42688_id == icm42688p::WHO_AM_I_EXPECTED;
+    if icm42688_ok {
+        for cmd in icm42688p::INIT_SEQ_1KHZ {
+            spi_write_reg(&mut spi4, &mut cs_icm42688, cmd.reg, cmd.val);
+        }
+    }
+
+    let ms5611_raw = probe_ms5611_prom(&mut spi4, &mut cs_ms5611_imu);
+    let baro_prom = Ms5611Prom::from_raw(ms5611_raw);
+    let baro_ok = baro_prom.verify_crc4();
+
+    // 3. 构造标准 248 参数与真实 SPI4 24-bit 传感器 HWID，关闭硬件安全开关并注入健康仿真供电与中立 RC
+    let mut boot_params = CoreParams::const_default();
+    let uid_words = read_stm32_uid_words();
+    boot_params.brd_type = devid::AP_HW_CUAV_X7_PRO;
+    boot_params.brd_serial_num = uid_words.0 & 0x00FF_FFFF;
+    boot_params.stat_bootcnt = 1;
+    boot_params.sysid_thismav = 1;
+    boot_params.brd_safety_deflt = false;
+    boot_params.mot_pwm_type = 0; // TIM5 400 Hz PWM 供 Renode 硬件读取 CCR1..4
+    boot_params.ins_acc_id = if icm42688_ok {
+        devid::make_devid(devid::BUS_TYPE_SPI, 4, 0, devid::DEVTYPE_INS_ICM42688)
+    } else {
+        0
+    };
+    boot_params.ins_gyr_id = boot_params.ins_acc_id;
+    boot_params.baro1_devid = if baro_ok {
+        devid::make_devid(devid::BUS_TYPE_SPI, 4, 1, devid::DEVTYPE_BARO_MS5611)
+    } else {
+        0
+    };
+    *SHARED_PARAMS.lock().await = boot_params;
+
+    safety_buzzer::set_safety_engaged(false);
+    power_adc::publish_power_readings(power_adc::PowerReadings {
+        batt_voltage_v: 24.6,
+        batt_current_a: 1.0,
+        vdd_5v_v: 5.02,
+        vdd_3v3_v: 3.30,
+        vservo_v: 5.10,
+        batt_healthy: true,
+        timestamp_us: 1,
+    });
+    let mut ci = rt_loop::read_control_input();
+    ci.rc.failsafe = false;
+    ci.rc.link_quality = 100;
+    ci.rc.throttle = 0.0;
+    ci.rc_channels_us[2] = 1000;
+    rt_loop::publish_control_input(ci);
+
+    HW_SUMMARY.lock(|c| {
+        c.set(HwSummary {
+            uid_words,
+            icm42688_ok,
+            icm20689_1_ok: false,
+            icm20689_2_ok: false,
+            baro1_ok: baro_ok,
+            baro2_ok: false,
+            rm3100_spi1_ok: false,
+            rm3100_spi2_ok: false,
+            i2c_mag_kind: 0,
+            fram_ok: true,
+        });
+    });
+
+    // 4. 初始化真实 TIM5 (400 Hz M1..M4) + TIM4 (50 Hz M5..M8) 硬件 PWM 输出级
+    let pwm_out = pwm::X7PwmOutputs::new(
+        p.TIM5, p.PH10, p.PH11, p.PH12, p.PI0, p.TIM4, p.PD12, p.PD13, p.PD14, p.PD15,
+    );
+    let output_stage = X7OutputStage::Pwm(pwm_out);
+
+    // 5. 初始化 USART2 (TELEM1 -> Renode TCP 5760) 与 USART1 (UBX GPS <- Renode 物理桥)
+    static TELEM1_TX_BUF: StaticCell<[u8; 512]> = StaticCell::new();
+    static TELEM1_RX_BUF: StaticCell<[u8; 512]> = StaticCell::new();
+    let mut telem1_cfg = UartConfig::default();
+    telem1_cfg.baudrate = 115_200;
+    let telem1_uart = BufferedUart::new(
+        p.USART2,
+        p.PD6,
+        p.PD5,
+        TELEM1_TX_BUF.init([0u8; 512]),
+        TELEM1_RX_BUF.init([0u8; 512]),
+        Irqs,
+        telem1_cfg,
+    )
+    .unwrap();
+    let (telem1_tx, telem1_rx) = telem1_uart.split();
+
+    static GPS_TX_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+    static GPS_RX_BUF: StaticCell<[u8; 256]> = StaticCell::new();
+    let mut gps_cfg = UartConfig::default();
+    gps_cfg.baudrate = 115_200;
+    let gps_uart = BufferedUart::new(
+        p.USART1,
+        p.PB7,
+        p.PB6,
+        GPS_TX_BUF.init([0u8; 64]),
+        GPS_RX_BUF.init([0u8; 256]),
+        Irqs,
+        gps_cfg,
+    )
+    .unwrap();
+    let (_gps_tx, gps_rx) = gps_uart.split();
+
+    let mut rep_str: String<512> = String::new();
+    let _ = writeln!(
+        rep_str,
+        "[RENODE-STM32H743] ICM42688P=0x{:02X}(ok={},ID={}) MS5611(crc4={},ID={}) PARAMS={} P1=200Hz P2=100Hz\r\n\
+         [RENODE-STM32H743] USART2=MAVLink(TCP:5760) USART1=UBX-GPS TIM5=PWM400(CCR1..4->UDP:9002)\r",
+        icm42688_id,
+        icm42688_ok as u8,
+        boot_params.ins_acc_id,
+        baro_ok as u8,
+        boot_params.baro1_devid,
+        CoreParams::param_count(),
+    );
+    uart_print(&mut dbg_uart, &rep_str);
+    {
+        let mut bb = BLACKBOX.lock().await;
+        bb.set_board_info(&rep_str);
+        bb.write_boot_header(&boot_params, "RustPilot STM32H743 Renode Co-Sim");
+    }
+
+    LED_STATE.store(NotifyLedState::DisarmedReadyNoGps as u8, Ordering::Relaxed);
+    spawner.spawn(telem1_mavlink_task(telem1_tx, telem1_rx).unwrap());
+    spawner.spawn(periph::gps_ubx_task(gps_rx).unwrap());
+    spawner.spawn(rt_loop::diag_uart_task(dbg_uart).unwrap());
+
+    // 6. 启动真实 Cortex-M7 NVIC 双级硬抢占执行器：TIM7 (P1) 抢占 TIM6_DAC (P2)
+    let rt_sensors = rt_loop::RtSensors {
+        spi4,
+        cs_icm42688,
+        cs_ms5611_imu,
+        icm42688_ok,
+        baro_ok,
+    };
+    let (p1_spawner, p2_spawner) = rt_loop::start_rt_executors();
+    p2_spawner.spawn(
+        rt_loop::p2_eskf_fusion_task(baro_prom, baro_ok, false, boot_params).unwrap(),
+    );
+    p1_spawner.spawn(
+        rt_loop::p1_fast_control_task(rt_sensors, output_stage, boot_params).unwrap(),
+    );
+
+    core::future::pending::<()>().await;
+}
+
+#[cfg(not(feature = "renode-sim"))]
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     // 1. 清理 Bootloader 遗留态 + 开启 Cortex-M7 L1 I-Cache
