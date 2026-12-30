@@ -29,6 +29,13 @@
 - SITL 已验证四元数姿态直控、局部 NED 位置直控、全球坐标位置直控和 `COMMAND_INT` 导航命令。
 - CUAV X7+ USB/TELEM1 已把这些外部控制消息送入 P2 导航环，姿态消息直接写入四元数目标，不经过欧拉角。
 - CUAV X7+ USB/TELEM1 已接收距离传感器、障碍物距离和精确降落目标，交给 P2 的避障和降落服务。
+
+## 本轮联合仿真和真机验证记录
+
+- `llw-pc` 上使用 RustPilot v1.1.0 ARM ELF 和 Renode v1.16.0 复跑 Track B，真实 STM32H743 ELF 通过虚拟 SPI4、TIM5、USART1、USART2 与 UDP 9002 物理服务闭环。
+- Mission Planner 等价 MAVLink 测试读取到 **983 项参数**，其中 248 项核心参数和 735 项扩展目录参数均返回。随后发送 `COMMAND_LONG` 解锁和 `NAV_TAKEOFF(10 m)`，Renode 日志显示 PWM 从 `1000` 进入 `1080`，高度上升到 `10.10 m`，最终稳定在约 `10.08 m`。
+- 物理服务与 Renode 在整个测试窗口保持锁步，日志显示 `0` 姿态偏差、PWM 约 `1490..1496 us`，未出现 CRC 或通信断链。
+- 当前 Windows 主机没有检测到 CUAV X7+ 的 USB/SWD 调试器，真机刷写和真实桨上飞行因此保持未执行状态。默认固件和 Renode 固件已经完成交叉编译、Clippy 和 Release 构建验证。
 - MAVLink v2 尾零截断已经在这些新消息的解码器中补齐，缺省尾字段会恢复为零。
 
 ## 验证结果
