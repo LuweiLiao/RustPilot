@@ -25,6 +25,7 @@
 - 兼容旧版 Mission Planner 的 `MISSION_ITEM` / `MISSION_REQUEST` 浮点协议，并在 SITL 中转换到统一的 `MISSION_ITEM_INT` 内部格式。
 - `SET_ATTITUDE_TARGET` 直接进入四元数姿态目标，协议层和控制热路径都不经过欧拉角。
 - SITL 已验证四元数姿态直控、局部 NED 位置直控、全球坐标位置直控和 `COMMAND_INT` 导航命令。
+- CUAV X7+ USB/TELEM1 已把这些外部控制消息送入 P2 导航环，姿态消息直接写入四元数目标，不经过欧拉角。
 - MAVLink v2 尾零截断已经在这些新消息的解码器中补齐，缺省尾字段会恢复为零。
 
 ## 验证结果
