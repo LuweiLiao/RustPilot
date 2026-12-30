@@ -1,0 +1,76 @@
+[board]
+name = "stm32-pixhawk6x"
+arch = "stm32h753"
+topology = "single-core"
+hse_hz = 16_000_000
+
+[memory]
+itcm_kb = 64
+dtcm_kb = 128
+dma_nocache_kb = 64
+script_arena_kb = 256
+
+[clocks]
+m7_core_hz = 480_000_000
+
+[[imu]]
+id = 0
+driver = "icm42688p"
+bus = "SPI1"
+cs_pin = "PI9"
+drdy_pin = "PB2"
+dma_tx = "DMA1_CH0"
+dma_rx = "DMA1_CH1"
+rotation = "ROTATION_NONE"
+sample_rate_hz = 4000
+
+[[imu]]
+id = 1
+driver = "bmi088"
+bus = "SPI2"
+cs_pin = "PI4"
+drdy_pin = "PC13"
+dma_tx = "DMA1_CH2"
+dma_rx = "DMA1_CH3"
+rotation = "ROTATION_YAW_90"
+sample_rate_hz = 2000
+
+[[uart]]
+ap_serial_index = 0
+periph = "USB_OTG_FS"
+default_protocol = "mavlink2"
+
+[[uart]]
+ap_serial_index = 1
+periph = "USART2"
+tx_pin = "PD5"
+rx_pin = "PD6"
+dma_tx = "DMA1_CH4"
+dma_rx = "DMA1_CH5"
+default_protocol = "mavlink2"
+default_baud = 921600
+
+[[can]]
+index = 0
+periph = "FDCAN1"
+tx_pin = "PD1"
+rx_pin = "PD0"
+fd_capable = true
+
+[[pwm_group]]
+group = 0
+timer = "TIM1"
+channels = [1, 2, 3, 4]
+pins = ["PE14", "PE13", "PE11", "PE9"]
+dshot_capable = true
+
+[[pwm_group]]
+group = 1
+timer = "TIM4"
+channels = [5, 6, 7, 8]
+pins = ["PD13", "PD14", "PH6", "PH9"]
+dshot_capable = false
+
+[storage]
+param_backend = "fram_spi"
+log_backend = "sdmmc"

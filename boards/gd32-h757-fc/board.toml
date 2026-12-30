@@ -1,0 +1,83 @@
+[board]
+name = "gd32-h757-fc"
+arch = "gd32h757"
+topology = "single-core"
+hse_hz = 25_000_000
+
+[memory]
+itcm_kb = 128
+dtcm_kb = 256
+dma_nocache_kb = 64
+script_arena_kb = 256
+
+[clocks]
+m7_core_hz = 600_000_000
+
+[[imu]]
+id = 0
+driver = "icm42688p"
+bus = "SPI0"
+cs_pin = "PA4"
+drdy_pin = "PC4"
+dma_tx = "DMA0_CH0"
+dma_rx = "DMA0_CH1"
+rotation = "ROTATION_NONE"
+sample_rate_hz = 4000
+
+[[imu]]
+id = 1
+driver = "bmi088"
+bus = "SPI1"
+cs_pin = "PB12"
+drdy_pin = "PB1"
+dma_tx = "DMA0_CH2"
+dma_rx = "DMA0_CH3"
+rotation = "ROTATION_NONE"
+sample_rate_hz = 2000
+
+[[uart]]
+ap_serial_index = 0
+periph = "USBHS0"
+default_protocol = "mavlink2"
+
+[[uart]]
+ap_serial_index = 1
+periph = "USART0"
+tx_pin = "PA9"
+rx_pin = "PA10"
+dma_tx = "DMA0_CH4"
+dma_rx = "DMA0_CH5"
+default_protocol = "mavlink2"
+default_baud = 921600
+
+[[can]]
+index = 0
+periph = "CAN0"
+tx_pin = "PD1"
+rx_pin = "PD0"
+fd_capable = true
+
+[[can]]
+index = 1
+periph = "CAN1"
+tx_pin = "PB6"
+rx_pin = "PB5"
+fd_capable = true
+
+[[pwm_group]]
+group = 0
+timer = "TIMER0"
+channels = [1, 2, 3, 4]
+pins = ["PE9", "PE11", "PE13", "PE14"]
+dshot_capable = true
+
+[[pwm_group]]
+group = 1
+timer = "TIMER3"
+channels = [5, 6, 7, 8]
+pins = ["PD12", "PD13", "PD14", "PD15"]
+dshot_capable = false
+
+[storage]
+param_backend = "fram_spi"
+log_backend = "sdio0"

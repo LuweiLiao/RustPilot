@@ -1,0 +1,58 @@
+[board]
+name = "imxrt-rt1062-fc"
+arch = "imxrt1062"
+topology = "single-core"
+hse_hz = 24_000_000
+
+[memory]
+itcm_kb = 192
+dtcm_kb = 256
+dma_nocache_kb = 64
+script_arena_kb = 256
+
+[clocks]
+m7_core_hz = 600_000_000
+
+[[imu]]
+id = 0
+driver = "icm42688p"
+bus = "LPSPI4"
+cs_pin = "GPIO_B0_00"
+drdy_pin = "GPIO_B0_04"
+dma_tx = "EDMA_CH0"
+dma_rx = "EDMA_CH1"
+rotation = "ROTATION_NONE"
+sample_rate_hz = 4000
+
+[[uart]]
+ap_serial_index = 0
+periph = "USB_OTG1"
+default_protocol = "mavlink2"
+
+[[uart]]
+ap_serial_index = 1
+periph = "LPUART1"
+tx_pin = "GPIO_AD_B0_12"
+rx_pin = "GPIO_AD_B0_13"
+dma_tx = "EDMA_CH2"
+dma_rx = "EDMA_CH3"
+default_protocol = "mavlink2"
+default_baud = 921600
+
+[[can]]
+index = 0
+periph = "FLEXCAN3"
+tx_pin = "GPIO_EMC_36"
+rx_pin = "GPIO_EMC_37"
+fd_capable = true
+
+[[pwm_group]]
+group = 0
+timer = "FLEXPWM1"
+channels = [1, 2, 3, 4]
+pins = ["GPIO_SD_B0_00", "GPIO_SD_B0_01", "GPIO_EMC_25", "GPIO_EMC_26"]
+dshot_capable = true
+
+[storage]
+param_backend = "flexspi_nor_ab"
+log_backend = "usdhc1"

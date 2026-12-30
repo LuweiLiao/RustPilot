@@ -1,0 +1,11 @@
+[package]
+name = "rp-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libm.workspace = true
+
+[lints]
+workspace = true

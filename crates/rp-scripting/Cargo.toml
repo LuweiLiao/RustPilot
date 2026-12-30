@@ -1,0 +1,13 @@
+[package]
+name = "rp-scripting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rp-bus.workspace = true
+rp-params.workspace = true
+rp-vehicles.workspace = true
+
+[lints]
+workspace = true

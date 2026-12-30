@@ -1,0 +1,77 @@
+[board]
+name = "imxrt-rt1176-fc"
+arch = "imxrt1176"
+topology = "dual-core"
+hse_hz = 24_000_000
+
+[memory]
+itcm_kb = 256
+dtcm_kb = 256
+dma_nocache_kb = 128
+script_arena_kb = 512
+
+[clocks]
+m7_core_hz = 996_000_000
+m4_core_hz = 400_000_000
+
+[[imu]]
+id = 0
+driver = "icm42688p"
+bus = "LPSPI1"
+cs_pin = "GPIO_AD_29"
+drdy_pin = "GPIO_AD_30"
+dma_tx = "DMA0_CH0"
+dma_rx = "DMA0_CH1"
+rotation = "ROTATION_YAW_90"
+sample_rate_hz = 4000
+
+[[imu]]
+id = 1
+driver = "bmi088"
+bus = "LPSPI2"
+cs_pin = "GPIO_AD_18"
+drdy_pin = "GPIO_AD_19"
+dma_tx = "DMA0_CH2"
+dma_rx = "DMA0_CH3"
+rotation = "ROTATION_NONE"
+sample_rate_hz = 2000
+
+[[uart]]
+ap_serial_index = 0
+periph = "USB_OTG1"
+default_protocol = "mavlink2"
+
+[[uart]]
+ap_serial_index = 1
+periph = "LPUART1"
+tx_pin = "GPIO_AD_24"
+rx_pin = "GPIO_AD_25"
+dma_tx = "DMA0_CH4"
+dma_rx = "DMA0_CH5"
+default_protocol = "mavlink2"
+default_baud = 921600
+
+[[can]]
+index = 0
+periph = "FLEXCAN3"
+tx_pin = "GPIO_LPSR_00"
+rx_pin = "GPIO_LPSR_01"
+fd_capable = true
+
+[[pwm_group]]
+group = 0
+timer = "FLEXPWM1"
+channels = [1, 2, 3, 4]
+pins = ["GPIO_AD_00", "GPIO_AD_01", "GPIO_AD_02", "GPIO_AD_03"]
+dshot_capable = true
+
+[[pwm_group]]
+group = 1
+timer = "FLEXPWM2"
+channels = [5, 6, 7, 8]
+pins = ["GPIO_AD_04", "GPIO_AD_05", "GPIO_AD_06", "GPIO_AD_07"]
+dshot_capable = true
+
+[storage]
+param_backend = "fram_spi"
+log_backend = "usdhc1"

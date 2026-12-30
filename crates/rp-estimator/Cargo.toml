@@ -1,0 +1,13 @@
+[package]
+name = "rp-estimator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libm.workspace = true
+rp-bus.workspace = true
+rp-math.workspace = true
+
+[lints]
+workspace = true

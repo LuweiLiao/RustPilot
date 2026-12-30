@@ -1,0 +1,11 @@
+/target
+**/target/
+**/*.rs.bk
+*.bin
+*.mcap
+*.elf
+*.hex
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

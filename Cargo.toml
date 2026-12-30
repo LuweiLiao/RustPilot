@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+exclude = [
+    "boards/cuav-x7plus",
+]
+members = [
+    "crates/rp-math",
+    "crates/rp-bus",
+    "crates/rp-pal",
+    "crates/rp-params",
+    "crates/rp-estimator",
+    "crates/rp-control",
+    "crates/rp-flight-core",
+    "crates/rp-vehicles",
+    "crates/rp-ap-compat",
+    "crates/rp-protocols",
+    "crates/rp-drivers",
+    "crates/rp-logger",
+    "crates/rp-scripting",
+    "crates/rp-sim",
+    "hal/rp-hal-stm32",
+    "hal/rp-hal-imxrt",
+    "hal/rp-hal-gd32",
+    "hal/rp-hal-linux",
+    "tools/board-gen",
+    "tools/param-meta-gen",
+    "tools/replay-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["RustPilot Contributors"]
+rust-version = "1.85"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+libm = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+rp-math = { path = "crates/rp-math" }
+rp-bus = { path = "crates/rp-bus" }
+rp-pal = { path = "crates/rp-pal" }
+rp-params = { path = "crates/rp-params" }
+rp-estimator = { path = "crates/rp-estimator" }
+rp-control = { path = "crates/rp-control" }
+rp-flight-core = { path = "crates/rp-flight-core" }
+rp-vehicles = { path = "crates/rp-vehicles" }
+rp-ap-compat = { path = "crates/rp-ap-compat" }
+rp-protocols = { path = "crates/rp-protocols" }
+rp-drivers = { path = "crates/rp-drivers" }
+rp-logger = { path = "crates/rp-logger" }
+rp-scripting = { path = "crates/rp-scripting" }
+rp-sim = { path = "crates/rp-sim" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = true

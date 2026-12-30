@@ -1,0 +1,11 @@
+[package]
+name = "rp-hal-imxrt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rp-pal.workspace = true
+
+[lints]
+workspace = true

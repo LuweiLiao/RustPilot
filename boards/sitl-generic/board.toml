@@ -1,0 +1,23 @@
+[board]
+name = "sitl-generic"
+arch = "linux-x86_64"
+topology = "host-sim"
+hse_hz = 0
+
+[memory]
+itcm_kb = 0
+dtcm_kb = 0
+dma_nocache_kb = 0
+script_arena_kb = 2048
+
+[clocks]
+m7_core_hz = 0
+
+[[uart]]
+ap_serial_index = 0
+periph = "UDP_14550"
+default_protocol = "mavlink2"
+
+[storage]
+param_backend = "file_kv"
+log_backend = "file_bin"

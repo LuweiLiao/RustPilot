@@ -1,0 +1,23 @@
+[package]
+name = "rp-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustpilot-sitl"
+path = "src/main.rs"
+
+[dependencies]
+rp-ap-compat.workspace = true
+rp-bus.workspace = true
+rp-control.workspace = true
+rp-estimator.workspace = true
+rp-flight-core.workspace = true
+rp-logger.workspace = true
+rp-math.workspace = true
+rp-params.workspace = true
+rp-vehicles.workspace = true
+
+[lints]
+workspace = true

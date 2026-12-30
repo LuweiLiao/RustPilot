@@ -1,0 +1,106 @@
+[board]
+name = "cuav-x7plus"
+arch = "stm32h743ii"
+topology = "single-core"
+hse_hz = 16_000_000
+
+[memory]
+itcm_kb = 64
+dtcm_kb = 128
+dma_nocache_kb = 64
+script_arena_kb = 256
+
+[clocks]
+m7_core_hz = 480_000_000
+
+[[imu]]
+id = 0
+driver = "icm42688p"
+bus = "SPI4"
+cs_pin = "PA15"
+rotation = "ROTATION_PITCH_180_YAW_270"
+sample_rate_hz = 1000
+
+[[imu]]
+id = 1
+driver = "icm20689"
+bus = "SPI1"
+cs_pin = "PG6"
+drdy_pin = "PJ0"
+rotation = "ROTATION_NONE"
+sample_rate_hz = 1000
+
+[[imu]]
+id = 2
+driver = "icm20689"
+bus = "SPI6"
+cs_pin = "PE15"
+rotation = "ROTATION_NONE"
+sample_rate_hz = 1000
+
+[[uart]]
+ap_serial_index = 0
+periph = "USB_OTG_FS"
+default_protocol = "mavlink2"
+
+[[uart]]
+ap_serial_index = 1
+periph = "USART2"
+tx_pin = "PD5"
+rx_pin = "PD6"
+default_protocol = "mavlink2"
+default_baud = 921600
+
+[[uart]]
+ap_serial_index = 6
+periph = "UART7"
+tx_pin = "PE8"
+rx_pin = "PF6"
+default_protocol = "debug_console"
+default_baud = 115200
+
+[[can]]
+index = 0
+periph = "FDCAN1"
+tx_pin = "PH13"
+rx_pin = "PI9"
+fd_capable = true
+
+[[can]]
+index = 1
+periph = "FDCAN2"
+tx_pin = "PB13"
+rx_pin = "PB12"
+fd_capable = true
+
+[[pwm_group]]
+group = 0
+timer = "TIM5"
+channels = [1, 2, 3, 4]
+pins = ["PH10", "PH11", "PH12", "PI0"]
+dshot_capable = true
+
+[[pwm_group]]
+group = 1
+timer = "TIM4"
+channels = [5, 6, 7, 8]
+pins = ["PD12", "PD13", "PD14", "PD15"]
+dshot_capable = true
+
+[[pwm_group]]
+group = 2
+timer = "TIM1"
+channels = [9, 10, 11, 12]
+pins = ["PE9", "PE11", "PA10", "PE14"]
+dshot_capable = true
+
+[[pwm_group]]
+group = 3
+timer = "TIM12"
+channels = [13, 14]
+pins = ["PH6", "PH9"]
+dshot_capable = false
+
+[storage]
+param_backend = "fram_spi2"
+log_backend = "sdmmc1"

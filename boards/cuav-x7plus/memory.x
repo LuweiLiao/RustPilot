@@ -1,0 +1,9 @@
+MEMORY
+{
+    /* Preserve CUAV X7+ factory 128KB ArduPilot Bootloader at 0x08000000..0x08020000 */
+    FLASH : ORIGIN = 0x08020000, LENGTH = 1920K
+    /* AXI SRAM (512KB) - DMA accessible by DMA1/DMA2/USB/SDMMC */
+    RAM   : ORIGIN = 0x24000000, LENGTH = 512K
+    DTCM  : ORIGIN = 0x20000000, LENGTH = 128K
+    ITCM  : ORIGIN = 0x00000000, LENGTH = 64K
+}

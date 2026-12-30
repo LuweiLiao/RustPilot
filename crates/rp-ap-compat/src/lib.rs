@@ -1,0 +1,348 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! ArduPilot 外部生态兼容层（纯 `no_std`，零堆分配）：
+//! 1. 标准 MAVLink v2 封包/解包（含 X.25 CRC-16/MCRF4XX、CRC_EXTRA 与尾零截断）
+//! 2. 扩展 MAVLink v2 遥测/命令/文件传输（`SYS_STATUS` / `SCALED_IMU` / `SCALED_PRESSURE` /
+//!    `SERVO_OUTPUT_RAW` / `STATUSTEXT` / `COMMAND_LONG` / `COMMAND_ACK` / `FILE_TRANSFER_PROTOCOL`）
+//! 3. 纯 `no_std` MAVFTP 服务端状态机（`mavftp`）
+//! 4. 原生 ArduPilot DataFlash `.bin` 自描述黑匣子编码器（`FMT`/`PARM`/`ATT`/`IMU`/`RCOU`/`BARO`/`MAG`/`MSG`）
+
+pub mod dataflash;
+pub mod mavftp;
+pub mod mavlink_ext;
+
+use rp_params::CoreParams;
+use rp_vehicles::{to_ardupilot_custom_mode, FlightMode, VehicleClass};
+
+// 向后兼容重导出全部 DataFlash 常量与函数
+pub use dataflash::{
+    df_encode_att, df_encode_baro, df_encode_fmt, df_encode_fmt_spec, df_encode_imu, df_encode_mag,
+    df_encode_msg, df_encode_parm, df_encode_rcou, df_format_char_size, df_format_total_len,
+    DfFmtSpec, DF_HEAD1, DF_HEAD2, DF_LEN_ATT, DF_LEN_BARO, DF_LEN_FMT, DF_LEN_IMU, DF_LEN_MAG,
+    DF_LEN_MSG, DF_LEN_PARM, DF_LEN_RCOU, DF_MSG_ATT, DF_MSG_BARO, DF_MSG_FMT, DF_MSG_IMU,
+    DF_MSG_MAG, DF_MSG_MSG, DF_MSG_PARM, DF_MSG_RCOU, DF_STANDARD_FMTS,
+};
+
+// 重导出扩展 MAVLink v2 常用项
+pub use mavlink_ext::{
+    decode_command_long, decode_file_transfer_protocol, decode_mavlink_v2_frame,
+    encode_command_ack, encode_command_ack_targeted, encode_command_long,
+    encode_file_transfer_protocol, encode_scaled_imu, encode_scaled_pressure,
+    encode_servo_output_raw, encode_statustext, encode_sys_status, CommandLong,
+    FileTransferProtocol, InboundMavFrame, ParsedCommandLong, RebootAction, ScaledImu, SysStatus,
+    CRC_EXTRA_COMMAND_ACK, CRC_EXTRA_COMMAND_LONG, CRC_EXTRA_FILE_TRANSFER_PROTOCOL,
+    CRC_EXTRA_SCALED_IMU, CRC_EXTRA_SCALED_PRESSURE, CRC_EXTRA_SERVO_OUTPUT_RAW,
+    CRC_EXTRA_STATUSTEXT, CRC_EXTRA_SYS_STATUS, MAV_CMD_COMPONENT_ARM_DISARM,
+    MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, MAV_CMD_REQUEST_MESSAGE, MAV_RESULT_ACCEPTED,
+    MAV_RESULT_CANCELLED, MAV_RESULT_DENIED, MAV_RESULT_FAILED, MAV_RESULT_IN_PROGRESS,
+    MAV_RESULT_TEMPORARILY_REJECTED, MAV_RESULT_UNSUPPORTED, MAV_SEVERITY_ALERT,
+    MAV_SEVERITY_CRITICAL, MAV_SEVERITY_DEBUG, MAV_SEVERITY_EMERGENCY, MAV_SEVERITY_ERROR,
+    MAV_SEVERITY_INFO, MAV_SEVERITY_NOTICE, MAV_SEVERITY_WARNING, MAV_SYS_STATUS_PREARM_CHECK,
+    MAV_SYS_STATUS_SENSOR_3D_ACCEL, MAV_SYS_STATUS_SENSOR_3D_GYRO, MAV_SYS_STATUS_SENSOR_3D_MAG,
+    MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE, MAV_SYS_STATUS_SENSOR_AHRS,
+    MAV_SYS_STATUS_SENSOR_ANGULAR_RATE_CONTROL, MAV_SYS_STATUS_SENSOR_ATTITUDE_STABILIZATION,
+    MAV_SYS_STATUS_SENSOR_BATTERY, MAV_SYS_STATUS_SENSOR_GPS, MAV_SYS_STATUS_SENSOR_LOGGING,
+    MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS, MAV_SYS_STATUS_SENSOR_YAW_POSITION, MSG_ID_COMMAND_ACK,
+    MSG_ID_COMMAND_LONG, MSG_ID_FILE_TRANSFER_PROTOCOL, MSG_ID_SCALED_IMU, MSG_ID_SCALED_PRESSURE,
+    MSG_ID_SERVO_OUTPUT_RAW, MSG_ID_STATUSTEXT, MSG_ID_SYS_STATUS,
+};
+
+// ============================================================================
+// 1. MAVLink v2 精简纯 no_std 编解码器（严格符合 MAVLink v2 线缆规范）
+// ============================================================================
+
+pub const MAVLINK_V2_STX: u8 = 0xFD;
+pub const MAV_AUTOPILOT_ARDUPILOTMEGA: u8 = 3;
+pub const MAV_PARAM_TYPE_REAL32: u8 = 9;
+
+pub const MSG_ID_HEARTBEAT: u32 = 0;
+pub const MSG_ID_PARAM_REQUEST_LIST: u32 = 21;
+pub const MSG_ID_PARAM_VALUE: u32 = 22;
+pub const MSG_ID_PARAM_SET: u32 = 23;
+pub const MSG_ID_ATTITUDE: u32 = 30;
+
+pub const CRC_EXTRA_HEARTBEAT: u8 = 50;
+pub const CRC_EXTRA_PARAM_REQUEST_LIST: u8 = 159;
+pub const CRC_EXTRA_PARAM_VALUE: u8 = 220;
+pub const CRC_EXTRA_PARAM_SET: u8 = 168;
+pub const CRC_EXTRA_ATTITUDE: u8 = 39;
+
+/// MAVLink X.25 CRC-16/MCRF4XX 增量更新
+#[inline(always)]
+pub fn mavlink_crc_accumulate(byte: u8, mut crc: u16) -> u16 {
+    let mut tmp = byte ^ (crc as u8);
+    tmp ^= tmp << 4;
+    crc = (crc >> 8) ^ ((tmp as u16) << 8) ^ ((tmp as u16) << 3) ^ ((tmp as u16) >> 4);
+    crc
+}
+
+pub fn mavlink_crc_bytes(bytes: &[u8], crc_extra: u8) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &b in bytes {
+        crc = mavlink_crc_accumulate(b, crc);
+    }
+    mavlink_crc_accumulate(crc_extra, crc)
+}
+
+/// 将给定载荷封装为标准 MAVLink v2 字节帧（含尾零截断与 X.25 校验）
+pub fn encode_mavlink_v2(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    msg_id: u32,
+    crc_extra: u8,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    // MAVLink v2 规则：截断尾部 0x00（至少保留 1 字节）
+    let mut len = payload.len();
+    while len > 1 && payload[len - 1] == 0 {
+        len -= 1;
+    }
+    let total = 10 + len + 2;
+    if out.len() < total || len > 255 {
+        return None;
+    }
+    out[0] = MAVLINK_V2_STX;
+    out[1] = len as u8;
+    out[2] = 0; // incompat_flags
+    out[3] = 0; // compat_flags
+    out[4] = seq;
+    out[5] = sys_id;
+    out[6] = comp_id;
+    out[7] = (msg_id & 0xFF) as u8;
+    out[8] = ((msg_id >> 8) & 0xFF) as u8;
+    out[9] = ((msg_id >> 16) & 0xFF) as u8;
+    out[10..10 + len].copy_from_slice(&payload[..len]);
+
+    let crc = mavlink_crc_bytes(&out[1..10 + len], crc_extra);
+    out[10 + len] = (crc & 0xFF) as u8;
+    out[10 + len + 1] = (crc >> 8) as u8;
+    Some(total)
+}
+
+/// 编码 ArduPilot 兼容 `HEARTBEAT`（Mission Planner / QGC 首包握手核心）
+pub fn encode_heartbeat(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    vehicle: VehicleClass,
+    mode: FlightMode,
+    armed: bool,
+    out: &mut [u8],
+) -> Option<usize> {
+    let custom_mode = to_ardupilot_custom_mode(vehicle, mode);
+    let mut base_mode = 0x01u8 | 0x04 | 0x10 | 0x40; // CUSTOM | AUTO | STABILIZE | MANUAL
+    if armed {
+        base_mode |= 0x80; // MAV_MODE_FLAG_SAFETY_ARMED
+    }
+    let mut payload = [0u8; 9];
+    payload[0..4].copy_from_slice(&custom_mode.to_le_bytes());
+    payload[4] = vehicle.mav_type();
+    payload[5] = MAV_AUTOPILOT_ARDUPILOTMEGA;
+    payload[6] = base_mode;
+    payload[7] = if armed { 4 } else { 3 }; // MAV_STATE_ACTIVE / STANDBY
+    payload[8] = 3; // mavlink_version
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_HEARTBEAT,
+        CRC_EXTRA_HEARTBEAT,
+        &payload,
+        out,
+    )
+}
+
+/// 编码 `ATTITUDE`（msg_id = 30）
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attitude(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    time_boot_ms: u32,
+    roll: f32,
+    pitch: f32,
+    yaw: f32,
+    rollspeed: f32,
+    pitchspeed: f32,
+    yawspeed: f32,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 28];
+    payload[0..4].copy_from_slice(&time_boot_ms.to_le_bytes());
+    payload[4..8].copy_from_slice(&roll.to_le_bytes());
+    payload[8..12].copy_from_slice(&pitch.to_le_bytes());
+    payload[12..16].copy_from_slice(&yaw.to_le_bytes());
+    payload[16..20].copy_from_slice(&rollspeed.to_le_bytes());
+    payload[20..24].copy_from_slice(&pitchspeed.to_le_bytes());
+    payload[24..28].copy_from_slice(&yawspeed.to_le_bytes());
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_ATTITUDE,
+        CRC_EXTRA_ATTITUDE,
+        &payload,
+        out,
+    )
+}
+
+/// 编码 `PARAM_VALUE`（msg_id = 22），自动输出 ArduPilot 兼容名称与数值
+pub fn encode_param_value(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    params: &CoreParams,
+    index: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let (meta, ap_val) = params.get_ap_by_index(index)?;
+    let mut payload = [0u8; 25];
+    payload[0..4].copy_from_slice(&ap_val.to_le_bytes());
+    payload[4..6].copy_from_slice(&(CoreParams::param_count() as u16).to_le_bytes());
+    payload[6..8].copy_from_slice(&(index as u16).to_le_bytes());
+    let name_bytes = meta.ap_name.as_bytes();
+    let copy_len = name_bytes.len().min(16);
+    payload[8..8 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    payload[24] = MAV_PARAM_TYPE_REAL32;
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_PARAM_VALUE,
+        CRC_EXTRA_PARAM_VALUE,
+        &payload,
+        out,
+    )
+}
+
+/// 解析入站 MAVLink v2 关键地面站请求（PARAM_REQUEST_LIST / PARAM_SET）
+///
+/// 保持原有枚举变体稳定以向后兼容 `rp-sim` 与旧版板级入口；
+/// 如需同时解析 `COMMAND_LONG` 与 `FILE_TRANSFER_PROTOCOL`，请使用 [`decode_mavlink_v2_frame`]。
+#[derive(Copy, Clone, Debug)]
+pub enum InboundMavCommand {
+    ParamRequestList,
+    ParamSet {
+        name_buf: [u8; 16],
+        name_len: usize,
+        value: f32,
+    },
+}
+
+pub fn decode_mavlink_v2_command(frame: &[u8]) -> Option<InboundMavCommand> {
+    if frame.len() < 12 || frame[0] != MAVLINK_V2_STX {
+        return None;
+    }
+    let len = frame[1] as usize;
+    if frame.len() < 12 + len {
+        return None;
+    }
+    let msg_id = (frame[7] as u32) | ((frame[8] as u32) << 8) | ((frame[9] as u32) << 16);
+    let rx_crc = u16::from_le_bytes([frame[10 + len], frame[11 + len]]);
+    let payload = &frame[10..10 + len];
+
+    match msg_id {
+        MSG_ID_PARAM_REQUEST_LIST => {
+            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_PARAM_REQUEST_LIST) != rx_crc {
+                return None;
+            }
+            Some(InboundMavCommand::ParamRequestList)
+        }
+        MSG_ID_PARAM_SET => {
+            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_PARAM_SET) != rx_crc {
+                return None;
+            }
+            // 解码并补齐被 MAVLink v2 尾零截断的 23 字节载荷
+            let mut full = [0u8; 23];
+            let cpy = len.min(23);
+            full[..cpy].copy_from_slice(&payload[..cpy]);
+            let value = f32::from_le_bytes([full[0], full[1], full[2], full[3]]);
+            let mut name_buf = [0u8; 16];
+            name_buf.copy_from_slice(&full[6..22]);
+            let name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(16);
+            Some(InboundMavCommand::ParamSet {
+                name_buf,
+                name_len,
+                value,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_roundtrip_crc_is_valid() {
+        let mut buf = [0u8; 64];
+        let n = encode_heartbeat(
+            1,
+            1,
+            0,
+            VehicleClass::QuadCopter,
+            FlightMode::Stabilize,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf[0], MAVLINK_V2_STX);
+        let len = buf[1] as usize;
+        assert_eq!(n, 12 + len);
+        let expected_crc = mavlink_crc_bytes(&buf[1..10 + len], CRC_EXTRA_HEARTBEAT);
+        let actual_crc = u16::from_le_bytes([buf[10 + len], buf[11 + len]]);
+        assert_eq!(actual_crc, expected_crc);
+    }
+
+    #[test]
+    fn param_set_decode_handles_mavlink_v2_zero_truncation() {
+        let mut payload = [0u8; 23];
+        payload[0..4].copy_from_slice(&650.0f32.to_le_bytes());
+        payload[4] = 1; // target_system
+        payload[5] = 1; // target_component
+        payload[6..17].copy_from_slice(b"WPNAV_SPEED");
+        payload[22] = MAV_PARAM_TYPE_REAL32;
+
+        let mut frame = [0u8; 64];
+        let n = encode_mavlink_v2(
+            255,
+            0,
+            7,
+            MSG_ID_PARAM_SET,
+            CRC_EXTRA_PARAM_SET,
+            &payload,
+            &mut frame,
+        )
+        .unwrap();
+        match decode_mavlink_v2_command(&frame[..n]).unwrap() {
+            InboundMavCommand::ParamSet {
+                name_buf,
+                name_len,
+                value,
+            } => {
+                assert_eq!(&name_buf[..name_len], b"WPNAV_SPEED");
+                assert!((value - 650.0).abs() < 1e-5);
+            }
+            _ => panic!("expected ParamSet"),
+        }
+    }
+
+    #[test]
+    fn dataflash_fmt_header_matches_ardupilot_magic() {
+        let mut fmt = [0u8; 89];
+        df_encode_fmt(
+            DF_MSG_FMT,
+            89,
+            "FMT",
+            "BBnNZ",
+            "Type,Length,Name,Format,Columns",
+            &mut fmt,
+        );
+        assert_eq!(&fmt[0..3], &[0xA3, 0x95, 0x80]);
+        assert_eq!(&fmt[5..8], b"FMT");
+    }
+}
