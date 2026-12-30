@@ -19,7 +19,7 @@ use embedded_can::Id as EmbeddedCanId;
 use embedded_io_async::Read as AsyncRead;
 
 use rp_ap_compat::osd::{render_displayport_frame, OsdTelemetry};
-use rp_bus::{BatteryStatus, TimestampUs, VehicleState};
+use rp_bus::{TimestampUs, VehicleState};
 use rp_drivers::ext_sensors::{ist8310, qmc5883l};
 use rp_drivers::SensorRotation;
 use rp_pal::CanFrame;
@@ -50,6 +50,16 @@ pub static WASM_STEPS: AtomicU32 = AtomicU32::new(0);
 pub static WASM_LAST_FUEL: AtomicU32 = AtomicU32::new(0);
 pub static WASM_FAULTS: AtomicU32 = AtomicU32::new(0);
 pub static WASM_SERVO_MILLE: AtomicI32 = AtomicI32::new(0);
+pub static WASM_ACTIVE_REV: AtomicU32 = AtomicU32::new(0);
+pub static WASM_ACTIVE_BYTES: AtomicU32 = AtomicU32::new(0);
+pub static WASM_RELOAD_SIGNAL: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    u32,
+> = embassy_sync::signal::Signal::new();
+
+pub fn notify_wasm_hot_reload(revision: u32) {
+    WASM_RELOAD_SIGNAL.signal(revision);
+}
 
 // ============================================================================
 // 1. 板载 I2C3 磁罗盘（IST8310 @ 0x0E / QMC5883L @ 0x0D，50 Hz）
@@ -372,19 +382,22 @@ pub async fn osd_displayport_task(mut uart: Uart<'static, Blocking>) {
     loop {
         Timer::after_millis(100).await; // 10 Hz DisplayPort HUD
         let snap = rt_loop::read_snapshot();
+        let pwr = crate::power_adc::read_power_readings();
         let telem = OsdTelemetry {
             armed: snap.armed,
             mode_name: flight_mode_short_name(snap.mode),
-            voltage_v: 5.0,
-            current_a: 0.0,
+            voltage_v: if pwr.batt_healthy { pwr.batt_voltage_v } else { pwr.vdd_5v_v },
+            current_a: pwr.batt_current_a,
             alt_m: snap.alt_m,
-            groundspeed_mps: 0.0,
+            groundspeed_mps: snap.gps_groundspeed_mps,
             roll_deg: snap.roll_rad * rad2deg,
             pitch_deg: snap.pitch_rad * rad2deg,
             gps_sats: snap.gps_sats,
             rssi_pct: snap.rc_rssi,
             warning: if !snap.imu_healthy {
                 Some("IMU FAULT")
+            } else if crate::safety_buzzer::is_safety_engaged() {
+                Some("SAFETY ON")
             } else {
                 None
             },
@@ -405,10 +418,29 @@ pub async fn osd_displayport_task(mut uart: Uart<'static, Blocking>) {
 pub async fn script_sandbox_task() {
     let mut vm: RustPilotWasmVm<2048> = RustPilotWasmVm::new();
     let _ = vm.load_module(WASM_GIMBAL_STABILIZE);
+    WASM_ACTIVE_REV.store(0, Ordering::Relaxed);
+    WASM_ACTIVE_BYTES.store(WASM_GIMBAL_STABILIZE.len() as u32, Ordering::Relaxed);
+    let mut script_scratch = [0u8; 4096];
 
     loop {
+        // 检查 MAVFTP 上传 `/APM/SCRIPTS/MAIN.WASM` 触发的免重启热加载信号
+        if let Some(new_rev) = WASM_RELOAD_SIGNAL.try_take() {
+            let n = crate::copy_uploaded_wasm_script(&mut script_scratch).await;
+            vm.reset_sandbox();
+            if n > 0 && vm.load_module(&script_scratch[..n]).is_ok() {
+                WASM_ACTIVE_REV.store(new_rev, Ordering::Relaxed);
+                WASM_ACTIVE_BYTES.store(n as u32, Ordering::Relaxed);
+            } else {
+                // 空脚本（被删除）或非法 Wasm：优雅回退至内置安全默认脚本，绝不宕机
+                let _ = vm.load_module(WASM_GIMBAL_STABILIZE);
+                WASM_ACTIVE_REV.store(0, Ordering::Relaxed);
+                WASM_ACTIVE_BYTES.store(WASM_GIMBAL_STABILIZE.len() as u32, Ordering::Relaxed);
+            }
+        }
+
         let snap = rt_loop::read_snapshot();
         let params = rt_loop::read_current_params();
+        let pwr = crate::power_adc::read_power_readings();
 
         if !params.scr_enable {
             Timer::after_millis(200).await;
@@ -436,13 +468,7 @@ pub async fn script_sandbox_task() {
                 attitude_healthy: snap.imu_healthy,
                 position_healthy: snap.baro_ok,
             },
-            battery: BatteryStatus {
-                timestamp: TimestampUs(snap.timestamp_us),
-                voltage_v: 24.0,
-                current_a: 0.0,
-                remaining_pct: 100,
-                healthy: false,
-            },
+            battery: pwr.to_battery_status(params.batt_low_volt, params.batt_low_volt + 3.6),
             armed: snap.armed,
         };
 
@@ -472,6 +498,7 @@ pub async fn script_sandbox_task() {
             ScriptStepOutcome::Faulted => {
                 vm.reset_sandbox();
                 let _ = vm.load_module(WASM_GIMBAL_STABILIZE);
+                WASM_ACTIVE_REV.store(0, Ordering::Relaxed);
                 250
             }
             ScriptStepOutcome::Halted => 500,

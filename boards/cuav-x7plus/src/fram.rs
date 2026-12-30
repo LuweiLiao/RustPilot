@@ -63,6 +63,11 @@ impl<'d> Fram32k<'d> {
         (self.spi, self.cs)
     }
 
+    /// 借用底层 SPI2 总线（用于同总线其他片选外设如 SPI2 RM3100 共享复用）
+    pub fn spi_mut(&mut self) -> &mut Spi<'d, Blocking, Master> {
+        &mut self.spi
+    }
+
     /// 返回 FRAM 容量（32,768 字节）
     pub const fn capacity_bytes(&self) -> usize {
         FRAM_CAPACITY_BYTES

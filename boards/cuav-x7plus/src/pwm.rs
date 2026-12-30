@@ -213,6 +213,14 @@ impl<'d> X7PwmOutputs<'d> {
         }
     }
 
+    /// 仅供已通过 `MotorTestController` 安全门禁的未解锁电机测试写入测试脉宽
+    #[inline]
+    pub fn apply_motor_test_us(&mut self, pwm_us: &[u16; PWM_CHANNEL_COUNT]) {
+        for (i, &us) in pwm_us.iter().enumerate() {
+            self.write_channel_us(i, us);
+        }
+    }
+
     /// 立即强制全部 8 路输出进入未解锁安全脉宽（电机 1000 μs / 舵机 1500 μs）
     #[inline]
     pub fn force_disarmed_safe(&mut self) {
@@ -297,4 +305,66 @@ fn pulse_us_to_duty(pulse_us: u16, freq_hz: u32, max_duty: u32) -> u32 {
         .saturating_add(500_000);
     let duty = (numer / 1_000_000) as u32;
     duty.min(max_duty)
+}
+
+/// 独立 Group 1 (`TIM4`, M5..M8 @ 50 Hz) 辅助舵机 PWM 输出（供 `TIM5` 切换为硬件 DShot DMA 时配套使用）
+pub struct X7AuxPwm<'d> {
+    group1: SimplePwm<'d, TIM4>,
+    freq_hz: u32,
+    max_duty: u32,
+    last_us: [u16; 4],
+}
+
+impl<'d> X7AuxPwm<'d> {
+    pub fn new(
+        tim4: Peri<'d, TIM4>,
+        m5_pd12: Peri<'d, PD12>,
+        m6_pd13: Peri<'d, PD13>,
+        m7_pd14: Peri<'d, PD14>,
+        m8_pd15: Peri<'d, PD15>,
+    ) -> Self {
+        let g1_ch1: PwmPin<'d, TIM4, Ch1> = PwmPin::new(m5_pd12, OutputType::PushPull);
+        let g1_ch2: PwmPin<'d, TIM4, Ch2> = PwmPin::new(m6_pd13, OutputType::PushPull);
+        let g1_ch3: PwmPin<'d, TIM4, Ch3> = PwmPin::new(m7_pd14, OutputType::PushPull);
+        let g1_ch4: PwmPin<'d, TIM4, Ch4> = PwmPin::new(m8_pd15, OutputType::PushPull);
+        let group1 = SimplePwm::new(
+            tim4,
+            Some(g1_ch1),
+            Some(g1_ch2),
+            Some(g1_ch3),
+            Some(g1_ch4),
+            Hertz(DEFAULT_GROUP1_FREQ_HZ),
+            CountingMode::EdgeAlignedUp,
+        );
+        let max_duty = group1.max_duty_cycle();
+        let mut this = Self {
+            group1,
+            freq_hz: DEFAULT_GROUP1_FREQ_HZ,
+            max_duty,
+            last_us: [PWM_SERVO_DISARMED_US; 4],
+        };
+        this.apply_us([PWM_SERVO_DISARMED_US; 4]);
+        for ch in [Channel::Ch1, Channel::Ch2, Channel::Ch3, Channel::Ch4] {
+            this.group1.channel(ch).enable();
+        }
+        this
+    }
+
+    pub fn apply_us(&mut self, us: [u16; 4]) {
+        for (i, &val) in us.iter().enumerate() {
+            let clamped = val.clamp(PWM_MIN_US, PWM_MAX_US);
+            self.last_us[i] = clamped;
+            let duty = pulse_us_to_duty(clamped, self.freq_hz, self.max_duty);
+            match i {
+                0 => self.group1.ch1().set_duty_cycle(duty),
+                1 => self.group1.ch2().set_duty_cycle(duty),
+                2 => self.group1.ch3().set_duty_cycle(duty),
+                _ => self.group1.ch4().set_duty_cycle(duty),
+            }
+        }
+    }
+
+    pub const fn last_us(&self) -> [u16; 4] {
+        self.last_us
+    }
 }

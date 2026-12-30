@@ -1,32 +1,31 @@
 #![no_std]
 #![no_main]
 
-//! RustPilot CUAV X7+ (STM32H743 Rev V @ 480 MHz) 全栈实机固件 v0.3
+//! RustPilot CUAV X7+ (STM32H743 Rev V @ 480 MHz) 真机首飞闭环固件 v0.4
 //!
-//! 集成全套 ArduPilot 兼容飞控功能（纯 Rust 零 C 代码、零动态堆分配）：
-//! - **Bootloader 保留**：App 链接于 `0x08020000`，保留原厂 128 KB ArduPilot Bootloader；
-//!   裸汇编 `__pre_init` 切回 `MSP` 单栈、开启 Cortex-M7 L1 I-Cache、480 MHz `PLL1` + 48 MHz 晶振锁相 `PLL3_Q`
+//! 100% 纯 Rust、零 C 代码、零动态堆分配（`heap = 0 B`），保留原厂 128 KB Bootloader：
 //! - **P2 抢占式 1 kHz 硬实时环（`TIM7` `InterruptExecutor`）**：
-//!   三冗余 IMU（ICM-42688-P + 2× ICM-20689）→ `MultiImuVoter` → 64 点 FFT 动态谐波陷波
-//!   → 1 kHz 捷联推演 + 250 Hz 15 态 Joseph `EskfCore` + 50 Hz MS5611 气压 + 磁罗盘/GNSS 融合
-//!   → `FlightModeManager`（全模式/航点任务/电子围栏/RTL/L1/TECS/VTOL）→ 11 机型 `DynamicAllocator` → 8 路硬件 PWM
-//! - **全栈外设与地面站服务（Thread Mode）**：
-//!   * `I2C3` (`PH7/PH8`) 板载 IST8310 / QMC5883L 50 Hz 磁罗盘
-//!   * `UART8` (`PE0/PE1`) CRSF/ELRS & SBUS 遥控接收 + 500 ms Failsafe 看门狗
-//!   * `USART1` (`PB7/PB6`) u-blox UBX GPS `NAV-PVT` 解析
-//!   * `FDCAN1` (`PI9/PH13`, 1 Mbps) 纯 `no_std` DroneCAN 节点
-//!   * `USART6` (`PG9/PG14`) MSP DisplayPort OSD 10 Hz HUD 输出
-//!   * 零堆分配纯 Rust WebAssembly 1.0 燃料计费脚本沙箱（`RustPilotWasmVm<2048>`）
-//!   * 32 KB SPI2 FRAM (`FM25V02A`) 掉电安全 A/B 双槽 CRC32 持久化（64 项 ArduPilot 标准参数）
-//!   * SDMMC1 4-bit / `.bss` RAM 双模 13 类 DataFlash 黑匣子 + 纯 `no_std` MAVFTP
-//!   * 双 USB CDC ACM (`1209:5740`)：完整 QGC/Mission Planner 协议（`AUTOPILOT_VERSION`/`MISSION_*`/`SET_MODE`/全量遥测/MAVFTP）
+//!   三冗余 IMU（ICM-42688-P + 2× ICM-20689）→ `MultiImuVoter` → 标定前向补偿 → 64 点 FFT 动态谐波陷波
+//!   → 1 kHz 捷联推演 + 250 Hz 15 态 Joseph `EskfCore` + 50 Hz MS5611 气压 + SPI/I2C/DroneCAN 磁罗盘 + GNSS
+//!   → `FlightModeManager` → 11 机型 `DynamicAllocator` → `DO_MOTOR_TEST` 安全门禁
+//!   → 8 路硬件 PWM 或 `TIM5` + `DMA1_CH0` 硬件 DShot150/300/600 数字电调输出（由 `MOT_PWM_TYPE` 选择）
+//! - **v0.4 实飞闭环外设与地面站服务（Thread Mode）**：
+//!   * `ADC1` 五路电源监测（`PA0/PA1` 电池电压电流、`PC5` 5V、`PC1` 3.3V、`PB1` VServo → `POWER_STATUS` + `SYS_STATUS`）
+//!   * 物理安全开关（`PE10`/`PE12`）+ `TIM15_CH1` (`PE5`) ArduPilot 蜂鸣器旋律驱动
+//!   * 陀螺静止零偏 + 6 面加速度计 + 3D 磁罗盘 Kasa/LM 标定（自动落盘 32 KiB FRAM 86 项参数）
+//!   * SPI1 & SPI2 `RM3100` (`PF2`) 双总线自动探测 + `I2C3` IST8310/QMC5883L
+//!   * 可写 MAVFTP 上传 `/APM/SCRIPTS/MAIN.WASM` 免重启热重载至 `RustPilotWasmVm<2048>`
+//!   * `UART8` CRSF/SBUS、`USART1` UBX GPS、`FDCAN1` DroneCAN、`USART6` MSP DisplayPort OSD、SDMMC1/RAM 黑匣子
 
+mod dshot_dma;
 #[allow(dead_code)]
 mod fram;
 mod periph;
+mod power_adc;
 #[allow(dead_code)]
 mod pwm;
 mod rt_loop;
+mod safety_buzzer;
 mod sdlog;
 
 use core::fmt::Write as FmtWrite;
@@ -37,6 +36,7 @@ use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
 use embassy_stm32::can::{self, CanConfigurator};
+use embassy_stm32::dma;
 use embassy_stm32::gpio::{Level, Output, OutputOpenDrain, Speed};
 use embassy_stm32::i2c::{Config as I2cConfig, I2c};
 use embassy_stm32::rcc::{
@@ -63,32 +63,45 @@ use rp_ap_compat::mavlink_ext::{
     encode_command_ack_targeted, encode_scaled_imu, encode_scaled_pressure,
     encode_servo_output_raw, encode_statustext, encode_sys_status, ParsedCommandLong,
     RebootAction, ScaledImu, SysStatus, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED,
-    MAV_RESULT_UNSUPPORTED, MAV_SEVERITY_INFO, MAV_SYS_STATUS_SENSOR_3D_ACCEL,
-    MAV_SYS_STATUS_SENSOR_3D_GYRO, MAV_SYS_STATUS_SENSOR_3D_MAG,
+    MAV_RESULT_UNSUPPORTED, MAV_SEVERITY_ERROR, MAV_SEVERITY_INFO, MAV_SEVERITY_WARNING,
+    MAV_SYS_STATUS_SENSOR_3D_ACCEL, MAV_SYS_STATUS_SENSOR_3D_GYRO, MAV_SYS_STATUS_SENSOR_3D_MAG,
     MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE, MAV_SYS_STATUS_SENSOR_ATTITUDE_STABILIZATION,
-    MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS,
+    MAV_SYS_STATUS_SENSOR_BATTERY, MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS,
 };
 use rp_ap_compat::mavlink_gcs::{
     decode_gcs_mavlink_v2, encode_autopilot_version, encode_ekf_status_report,
-    encode_global_position_int, encode_gps_raw_int, encode_mission_ack, encode_mission_count,
-    encode_mission_current, encode_mission_item_int, encode_mission_request_int,
-    encode_rc_channels, encode_vfr_hud, AutopilotVersion, EkfStatusReport, GcsInboundFrame,
-    GlobalPositionInt, GpsRawInt, MissionItemInt, RcChannels, VfrHud, EKF_ATTITUDE,
-    EKF_POS_HORIZ_ABS, EKF_POS_VERT_ABS, EKF_VELOCITY_HORIZ, EKF_VELOCITY_VERT,
-    MAV_MISSION_ACCEPTED, MAV_MISSION_INVALID_SEQUENCE, MAV_MISSION_NO_SPACE,
-    MAV_MISSION_TYPE_MISSION,
+    encode_global_position_int, encode_gps_raw_int, encode_mag_cal_progress, encode_mag_cal_report,
+    encode_mission_ack, encode_mission_count, encode_mission_current, encode_mission_item_int,
+    encode_mission_request_int, encode_power_status, encode_rc_channels, encode_vfr_hud,
+    parse_v04_command, AutopilotVersion, EkfStatusReport, GcsInboundFrame, GlobalPositionInt,
+    GpsRawInt, MagCalProgress as MavMagCalProgress, MagCalReport as MavMagCalReport,
+    MissionItemInt, PowerStatus, RcChannels, V04Command, VfrHud, EKF_ATTITUDE, EKF_POS_HORIZ_ABS,
+    EKF_POS_VERT_ABS, EKF_VELOCITY_HORIZ, EKF_VELOCITY_VERT, MAG_CAL_FAILED,
+    MAG_CAL_RUNNING_STEP_ONE, MAG_CAL_SUCCESS, MAV_MISSION_ACCEPTED, MAV_MISSION_INVALID_SEQUENCE,
+    MAV_MISSION_NO_SPACE, MAV_MISSION_TYPE_MISSION, MAV_POWER_STATUS_BRICK_VALID,
+    MAV_POWER_STATUS_SERVO_VALID, MAV_POWER_STATUS_USB_CONNECTED,
 };
 use rp_ap_compat::{encode_attitude, encode_heartbeat, encode_param_value};
 use rp_drivers::ms5611::Ms5611Prom;
-use rp_drivers::{icm20689, icm42688p, rm3100};
-use rp_flight_core::{MissionItem, MissionStore};
+use rp_drivers::{icm20689, icm42688p, rm3100, SensorRotation};
+use rp_estimator::{AccelCalibrator, AccelFace, MagCalibrator};
+use rp_flight_core::{
+    MissionItem, MissionStore, MotorTestRequest, MotorTestThrottleType,
+};
 use rp_logger::BlackboxStore;
 use rp_params::CoreParams;
 use rp_vehicles::{from_ardupilot_custom_mode, to_ardupilot_custom_mode};
 
-bind_interrupts!(struct Irqs {
+use dshot_dma::{DShotMode, X7DShotOutputs};
+use power_adc::X7PowerAdc;
+use pwm::X7AuxPwm;
+use rt_loop::{CalCommand, CalEvent, X7OutputStage};
+use safety_buzzer::TonePattern;
+
+bind_interrupts!(pub(crate) struct Irqs {
     OTG_FS => usb::InterruptHandler<peripherals::USB_OTG_FS>;
     SDMMC1 => sdmmc::InterruptHandler<peripherals::SDMMC1>;
+    DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
     FDCAN1_IT0 => can::IT0InterruptHandler<peripherals::FDCAN1>;
     FDCAN1_IT1 => can::IT1InterruptHandler<peripherals::FDCAN1>;
     USART1 => usart::BufferedInterruptHandler<peripherals::USART1>;
@@ -143,11 +156,21 @@ static USB_RX_FRAMES: AtomicU32 = AtomicU32::new(0);
 static SHARED_PARAMS: Mutex<CriticalSectionRawMutex, CoreParams> =
     Mutex::new(CoreParams::const_default());
 static FRAM_SAVE_SIGNAL: Signal<CriticalSectionRawMutex, CoreParams> = Signal::new();
-static BOOT_REPORT: Mutex<CriticalSectionRawMutex, String<768>> = Mutex::new(String::new());
+static BOOT_REPORT: Mutex<CriticalSectionRawMutex, String<896>> = Mutex::new(String::new());
 static BLACKBOX: Mutex<CriticalSectionRawMutex, BlackboxStore<32768>> =
     Mutex::new(BlackboxStore::new());
 static MAVFTP: Mutex<CriticalSectionRawMutex, MavFtpServer<4>> =
     Mutex::new(MavFtpServer::new());
+
+/// Thread-Mode 3D 磁罗盘标定指令（将 96 点 `MagCalibrator` 与 `f64` LM 求解完全隔离于 1 kHz 实时环之外）
+#[derive(Copy, Clone)]
+enum MagCalCmd {
+    Start { autosave: bool },
+    Accept,
+    Cancel,
+}
+
+static MAG_CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, MagCalCmd> = Signal::new();
 
 /// GCS 侧航点镜像与上传事务状态（支持完整 MISSION_COUNT / REQUEST_INT / ITEM_INT 握手）
 struct GcsMissionState {
@@ -165,7 +188,32 @@ struct MavReplyFrame {
     len: usize,
 }
 
-static MAV_REPLY_CH: Channel<CriticalSectionRawMutex, MavReplyFrame, 8> = Channel::new();
+static MAV_REPLY_CH: Channel<CriticalSectionRawMutex, MavReplyFrame, 16> = Channel::new();
+static REPLY_SEQ_COUNTER: AtomicU8 = AtomicU8::new(192);
+
+/// 供 `periph::script_sandbox_task` 零锁拷贝已上传的 `/APM/SCRIPTS/MAIN.WASM` 脚本字节
+pub async fn copy_uploaded_wasm_script(dst: &mut [u8]) -> usize {
+    let bb = BLACKBOX.lock().await;
+    let src = bb.script_bytes();
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    n
+}
+
+fn next_async_reply_seq() -> u8 {
+    REPLY_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+fn push_reply(buf: [u8; 280], len: usize) {
+    let _ = MAV_REPLY_CH.try_send(MavReplyFrame { buf, len });
+}
+
+fn push_statustext(severity: u8, text: &str) {
+    let mut buf = [0u8; 280];
+    if let Some(n) = encode_statustext(1, 1, next_async_reply_seq(), severity, text, &mut buf) {
+        push_reply(buf, n);
+    }
+}
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -175,7 +223,7 @@ fn panic(_info: &PanicInfo) -> ! {
 }
 
 // ============================================================================
-// 基础硬件辅助函数（启动自检期）
+// 基础硬件辅助函数（启动自检与 SPI2 复用）
 // ============================================================================
 
 fn uart_print(uart: &mut Uart<'_, embassy_stm32::mode::Blocking>, s: &str) {
@@ -203,6 +251,21 @@ fn spi_write_reg(
     let buf = [reg & 0x7F, val];
     cs.set_low();
     let _ = spi.blocking_write(&buf);
+    cs.set_high();
+}
+
+fn spi_read_burst_local(
+    spi: &mut Spi<'_, embassy_stm32::mode::Blocking, embassy_stm32::spi::mode::Master>,
+    cs: &mut Output<'_>,
+    start_reg: u8,
+    buf: &mut [u8],
+) {
+    buf[0] = start_reg | 0x80;
+    for b in &mut buf[1..] {
+        *b = 0x00;
+    }
+    cs.set_low();
+    let _ = spi.blocking_transfer_in_place(buf);
     cs.set_high();
 }
 
@@ -260,7 +323,7 @@ async fn write_usb_frame(
 }
 
 // ============================================================================
-// 低优先级异步任务（RGB / FRAM / SD 黑匣子 / 双 USB CDC）
+// 低优先级异步任务（RGB / FRAM+SPI2_RM3100 / 标定求解落盘 / 黑匣子 / 双 USB CDC）
 // ============================================================================
 
 #[embassy_executor::task]
@@ -316,12 +379,295 @@ async fn rgb_notify_task(
     }
 }
 
+/// 32 KiB FRAM 参数持久化 + 可选 SPI2 板载 RM3100 50 Hz 磁罗盘共享总线任务
 #[embassy_executor::task]
-async fn fram_save_task(mut fram_dev: fram::Fram32k<'static>) -> ! {
+async fn fram_and_spi2_mag_task(
+    mut fram_dev: fram::Fram32k<'static>,
+    mut spi2_rm3100_cs: Option<Output<'static>>,
+) -> ! {
+    let spi_mode3 = SpiMode {
+        polarity: Polarity::IdleHigh,
+        phase: Phase::CaptureOnSecondTransition,
+    };
+    let mut cfg_8m = SpiConfig::default();
+    cfg_8m.mode = spi_mode3;
+    cfg_8m.frequency = Hertz(8_000_000);
+    let mut cfg_1m = SpiConfig::default();
+    cfg_1m.mode = spi_mode3;
+    cfg_1m.frequency = Hertz(1_000_000);
+
+    let mut mag10 = [0u8; 10];
     loop {
-        let new_params = FRAM_SAVE_SIGNAL.wait().await;
-        if let Ok(rep) = fram_dev.save_params(&new_params) {
-            FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+        if spi2_rm3100_cs.is_none() {
+            let new_params = FRAM_SAVE_SIGNAL.wait().await;
+            if let Ok(rep) = fram_dev.save_params(&new_params) {
+                FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+            }
+        } else {
+            match select(FRAM_SAVE_SIGNAL.wait(), Timer::after_millis(20)).await {
+                Either::First(new_params) => {
+                    let _ = fram_dev.spi_mut().set_config(&cfg_8m);
+                    if let Ok(rep) = fram_dev.save_params(&new_params) {
+                        FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+                    }
+                }
+                Either::Second(()) => {
+                    if let Some(cs_rm) = spi2_rm3100_cs.as_mut() {
+                        let spi = fram_dev.spi_mut();
+                        let _ = spi.set_config(&cfg_1m);
+                        let st = spi_read_reg(spi, cs_rm, rm3100::REG_STATUS);
+                        if (st & rm3100::STATUS_DRDY_BIT) != 0 {
+                            spi_read_burst_local(spi, cs_rm, rm3100::REG_MX2, &mut mag10);
+                            let raw9: &[u8; 9] = mag10[1..10].try_into().unwrap();
+                            let ut = rm3100::parse_raw_9_ut(
+                                raw9,
+                                rm3100::DEFAULT_CYCLE_COUNT,
+                                SensorRotation::None,
+                            );
+                            let mg = rm3100::parse_raw_9_mgauss(
+                                raw9,
+                                rm3100::DEFAULT_CYCLE_COUNT,
+                                SensorRotation::None,
+                            );
+                            rt_loop::publish_ext_mag(
+                                ut,
+                                [mg[0] as i16, mg[1] as i16, mg[2] as i16],
+                                Instant::now().as_micros(),
+                            );
+                        }
+                        let _ = spi.set_config(&cfg_8m);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn face_prompt_text(face: AccelFace) -> &'static str {
+    match face {
+        AccelFace::Level => "Place vehicle LEVEL and press any key",
+        AccelFace::Left => "Place vehicle on its LEFT side and press any key",
+        AccelFace::Right => "Place vehicle on its RIGHT side and press any key",
+        AccelFace::NoseDown => "Place vehicle NOSE DOWN and press any key",
+        AccelFace::NoseUp => "Place vehicle NOSE UP and press any key",
+        AccelFace::Back => "Place vehicle on its BACK and press any key",
+    }
+}
+
+/// 后台标定结果求解、FRAM 持久化与 3D 磁罗盘标定任务（Thread Mode，绝不阻塞 1 kHz 实时环）
+#[embassy_executor::task]
+async fn cal_commit_task() -> ! {
+    let mut mag_cal = MagCalibrator::new();
+    let mut mag_autosave = true;
+    let mut last_mag_ts: u64 = 0;
+    let mut mag_prog_tick: u8 = 0;
+
+    loop {
+        let wait_rt = rt_loop::recv_cal_event();
+        let wait_mag_cmd = MAG_CAL_CMD_SIGNAL.wait();
+
+        if mag_cal.is_active() {
+            match select(select(wait_rt, wait_mag_cmd), Timer::after_millis(25)).await {
+                Either::First(Either::First(ev)) => {
+                    handle_rt_cal_event(ev).await;
+                }
+                Either::First(Either::Second(mcmd)) => {
+                    handle_mag_cal_cmd(mcmd, &mut mag_cal, &mut mag_autosave).await;
+                }
+                Either::Second(()) => {
+                    let (raw_mg, ts) = rt_loop::read_raw_mag_for_cal();
+                    if ts != 0 && ts != last_mag_ts {
+                        last_mag_ts = ts;
+                        let _ = mag_cal.push_sample(raw_mg);
+                    }
+                    mag_prog_tick = mag_prog_tick.wrapping_add(1);
+                    if mag_prog_tick.is_multiple_of(8) {
+                        let p = mag_cal.progress();
+                        let wire = MavMagCalProgress {
+                            direction_x: 0.0,
+                            direction_y: 0.0,
+                            direction_z: 0.0,
+                            compass_id: 0,
+                            cal_mask: 1,
+                            cal_status: MAG_CAL_RUNNING_STEP_ONE,
+                            attempt: 1,
+                            completion_pct: p.completion_pct,
+                            completion_mask: p.completion_mask,
+                        };
+                        let mut buf = [0u8; 280];
+                        if let Some(n) = encode_mag_cal_progress(
+                            1,
+                            1,
+                            next_async_reply_seq(),
+                            &wire,
+                            &mut buf,
+                        ) {
+                            push_reply(buf, n);
+                        }
+                        if p.completion_pct >= 100 {
+                            finish_mag_cal(&mut mag_cal, mag_autosave).await;
+                        }
+                    }
+                }
+            }
+        } else {
+            match select(wait_rt, wait_mag_cmd).await {
+                Either::First(ev) => handle_rt_cal_event(ev).await,
+                Either::Second(mcmd) => {
+                    handle_mag_cal_cmd(mcmd, &mut mag_cal, &mut mag_autosave).await;
+                }
+            }
+        }
+    }
+}
+
+async fn commit_params_update(mutate: impl FnOnce(&mut CoreParams)) {
+    let new_params = {
+        let mut p = SHARED_PARAMS.lock().await;
+        mutate(&mut p);
+        *p
+    };
+    rt_loop::notify_param_update(new_params);
+    FRAM_SAVE_SIGNAL.signal(new_params);
+}
+
+async fn handle_rt_cal_event(ev: CalEvent) {
+    match ev {
+        CalEvent::GyroDone(bias) => {
+            commit_params_update(|p| {
+                p.ins_gyroffs_x = bias[0];
+                p.ins_gyroffs_y = bias[1];
+                p.ins_gyroffs_z = bias[2];
+            })
+            .await;
+            safety_buzzer::play_tone(TonePattern::CalSuccess);
+            push_statustext(MAV_SEVERITY_INFO, "Gyro cal complete, saved to FRAM");
+        }
+        CalEvent::AccelFacePrompt(face) => {
+            push_statustext(MAV_SEVERITY_INFO, face_prompt_text(face));
+        }
+        CalEvent::AccelSolveFaces(faces) => {
+            let mut solver = AccelCalibrator::new();
+            for (idx, avg) in faces.iter().enumerate() {
+                if let Some(f) = AccelFace::from_index(idx as u8) {
+                    solver.record_face_average(f, *avg);
+                }
+            }
+            match solver.solve() {
+                Ok(res) => {
+                    commit_params_update(|p| {
+                        p.ins_accoffs_x = res.offset_mps2[0];
+                        p.ins_accoffs_y = res.offset_mps2[1];
+                        p.ins_accoffs_z = res.offset_mps2[2];
+                        p.ins_accscal_x = res.scale[0];
+                        p.ins_accscal_y = res.scale[1];
+                        p.ins_accscal_z = res.scale[2];
+                    })
+                    .await;
+                    safety_buzzer::play_tone(TonePattern::CalSuccess);
+                    push_statustext(MAV_SEVERITY_INFO, "Accel 6-face cal complete, saved to FRAM");
+                }
+                Err(_) => {
+                    safety_buzzer::play_tone(TonePattern::CalFail);
+                    push_statustext(MAV_SEVERITY_ERROR, "Accel 6-face cal failed: retry");
+                }
+            }
+        }
+        CalEvent::AccelSimpleDone(res) => {
+            commit_params_update(|p| {
+                p.ins_accoffs_x = res.offset_mps2[0];
+                p.ins_accoffs_y = res.offset_mps2[1];
+                p.ins_accoffs_z = res.offset_mps2[2];
+                p.ins_accscal_x = res.scale[0];
+                p.ins_accscal_y = res.scale[1];
+                p.ins_accscal_z = res.scale[2];
+            })
+            .await;
+            safety_buzzer::play_tone(TonePattern::CalSuccess);
+            push_statustext(MAV_SEVERITY_INFO, "Simple level accel cal saved to FRAM");
+        }
+        CalEvent::StatusMsg(msg) => {
+            push_statustext(MAV_SEVERITY_INFO, msg);
+        }
+        CalEvent::Failed(msg) => {
+            safety_buzzer::play_tone(TonePattern::CalFail);
+            push_statustext(MAV_SEVERITY_WARNING, msg);
+        }
+    }
+}
+
+async fn handle_mag_cal_cmd(cmd: MagCalCmd, mag_cal: &mut MagCalibrator, autosave: &mut bool) {
+    match cmd {
+        MagCalCmd::Start { autosave: save } => {
+            *autosave = save;
+            mag_cal.start();
+            push_statustext(MAV_SEVERITY_INFO, "Mag 3D cal started: rotate in all axes");
+        }
+        MagCalCmd::Accept => {
+            finish_mag_cal(mag_cal, true).await;
+        }
+        MagCalCmd::Cancel => {
+            mag_cal.stop();
+            push_statustext(MAV_SEVERITY_INFO, "Mag cal cancelled");
+        }
+    }
+}
+
+async fn finish_mag_cal(mag_cal: &mut MagCalibrator, save: bool) {
+    mag_cal.stop();
+    match mag_cal.solve() {
+        Ok(res) => {
+            if save {
+                commit_params_update(|p| {
+                    p.compass_ofs_x = res.offset_mgauss[0];
+                    p.compass_ofs_y = res.offset_mgauss[1];
+                    p.compass_ofs_z = res.offset_mgauss[2];
+                    p.compass_dia_x = res.diag[0];
+                    p.compass_dia_y = res.diag[1];
+                    p.compass_dia_z = res.diag[2];
+                })
+                .await;
+            }
+            let report = MavMagCalReport {
+                fitness: res.fitness_mgauss,
+                ofs_x: res.offset_mgauss[0],
+                ofs_y: res.offset_mgauss[1],
+                ofs_z: res.offset_mgauss[2],
+                diag_x: res.diag[0],
+                diag_y: res.diag[1],
+                diag_z: res.diag[2],
+                offdiag_x: 0.0,
+                offdiag_y: 0.0,
+                offdiag_z: 0.0,
+                compass_id: 0,
+                cal_mask: 1,
+                cal_status: MAG_CAL_SUCCESS,
+                autosaved: save as u8,
+            };
+            let mut buf = [0u8; 280];
+            if let Some(n) =
+                encode_mag_cal_report(1, 1, next_async_reply_seq(), &report, &mut buf)
+            {
+                push_reply(buf, n);
+            }
+            safety_buzzer::play_tone(TonePattern::CalSuccess);
+            push_statustext(MAV_SEVERITY_INFO, "Mag 3D cal complete, saved to FRAM");
+        }
+        Err(_) => {
+            let report = MavMagCalReport {
+                compass_id: 0,
+                cal_mask: 1,
+                cal_status: MAG_CAL_FAILED,
+                ..Default::default()
+            };
+            let mut buf = [0u8; 280];
+            if let Some(n) =
+                encode_mag_cal_report(1, 1, next_async_reply_seq(), &report, &mut buf)
+            {
+                push_reply(buf, n);
+            }
+            safety_buzzer::play_tone(TonePattern::CalFail);
+            push_statustext(MAV_SEVERITY_ERROR, "Mag 3D cal failed: insufficient coverage");
         }
     }
 }
@@ -402,7 +748,7 @@ async fn usb_mavlink_task(
                 1,
                 seq,
                 MAV_SEVERITY_INFO,
-                "RustPilot X7+ v0.3 Full-Stack Ready",
+                "RustPilot X7+ v0.4 First-Flight Ready",
                 &mut pkt,
             ) {
                 seq = seq.wrapping_add(1);
@@ -415,7 +761,7 @@ async fn usb_mavlink_task(
             let mut tick_idx: u32 = 0;
             let mut pkt = [0u8; 280];
             loop {
-                // 优先零延迟排空全部 COMMAND_ACK / AUTOPILOT_VERSION / MISSION / MAVFTP 回复帧
+                // 优先零延迟排空全部 COMMAND_ACK / STATUSTEXT / AUTOPILOT_VERSION / MISSION / MAVFTP 回复帧
                 while let Ok(reply) = MAV_REPLY_CH.try_receive() {
                     if write_usb_frame(&mut tx, &reply.buf[..reply.len]).await.is_err() {
                         return;
@@ -445,9 +791,10 @@ async fn usb_mavlink_task(
                 }
 
                 let snap = rt_loop::read_snapshot();
+                let pwr = power_adc::read_power_readings();
                 let boot_ms = (Instant::now().as_micros() / 1000) as u32;
 
-                // 1 Hz: HEARTBEAT + SYS_STATUS + EKF_STATUS_REPORT + MISSION_CURRENT
+                // 1 Hz: HEARTBEAT + SYS_STATUS + POWER_STATUS + EKF_STATUS_REPORT + MISSION_CURRENT
                 if tick_idx % 20 == 0 {
                     if let Some(n) = encode_heartbeat(
                         1,
@@ -464,7 +811,8 @@ async fn usb_mavlink_task(
                         }
                     }
 
-                    let mut health = MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS;
+                    let mut health = MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS
+                        | MAV_SYS_STATUS_SENSOR_BATTERY;
                     if snap.imu_healthy {
                         health |= MAV_SYS_STATUS_SENSOR_3D_GYRO
                             | MAV_SYS_STATUS_SENSOR_3D_ACCEL
@@ -476,19 +824,53 @@ async fn usb_mavlink_task(
                     if snap.mag_ok {
                         health |= MAV_SYS_STATUS_SENSOR_3D_MAG;
                     }
+                    let params_now = rt_loop::read_current_params();
+                    let batt_stat =
+                        pwr.to_battery_status(params_now.batt_low_volt, params_now.batt_low_volt + 3.6);
                     let sys_status = SysStatus {
                         sensors_present: health,
                         sensors_enabled: health,
                         sensors_health: health,
                         load_dpercent: (snap.max_exec_us.min(1000)) as u16,
-                        voltage_battery_mv: 5000,
-                        current_battery_ca: -1,
-                        battery_remaining_pct: -1,
+                        voltage_battery_mv: if pwr.batt_healthy {
+                            (pwr.batt_voltage_v * 1000.0).clamp(0.0, 65535.0) as u16
+                        } else {
+                            (pwr.vdd_5v_v * 1000.0).clamp(0.0, 65535.0) as u16
+                        },
+                        current_battery_ca: if pwr.batt_healthy {
+                            (pwr.batt_current_a * 100.0).clamp(-1.0, 32767.0) as i16
+                        } else {
+                            -1
+                        },
+                        battery_remaining_pct: if pwr.batt_healthy {
+                            batt_stat.remaining_pct as i8
+                        } else {
+                            -1
+                        },
                         drop_rate_comm: 0,
                         errors_comm: 0,
                         errors_count: [0; 4],
                     };
                     if let Some(n) = encode_sys_status(1, 1, seq, &sys_status, &mut pkt) {
+                        seq = seq.wrapping_add(1);
+                        if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+
+                    let mut pwr_flags = MAV_POWER_STATUS_USB_CONNECTED;
+                    if pwr.batt_healthy {
+                        pwr_flags |= MAV_POWER_STATUS_BRICK_VALID;
+                    }
+                    if pwr.vservo_v >= 4.0 {
+                        pwr_flags |= MAV_POWER_STATUS_SERVO_VALID;
+                    }
+                    let power_msg = PowerStatus {
+                        vcc_mv: (pwr.vdd_5v_v * 1000.0).clamp(0.0, 65535.0) as u16,
+                        vservo_mv: (pwr.vservo_v * 1000.0).clamp(0.0, 65535.0) as u16,
+                        flags: pwr_flags,
+                    };
+                    if let Some(n) = encode_power_status(1, 1, seq, &power_msg, &mut pkt) {
                         seq = seq.wrapping_add(1);
                         if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
                             break;
@@ -682,7 +1064,7 @@ async fn usb_mavlink_task(
                     }
                 }
 
-                // PARAM_REQUEST_LIST 全表下发（64 项 ArduPilot 标准参数）
+                // PARAM_REQUEST_LIST 全表下发（86 项 ArduPilot 标准参数）
                 if PENDING_PARAM_DUMP.swap(false, Ordering::Relaxed) {
                     let params = *SHARED_PARAMS.lock().await;
                     for idx in 0..CoreParams::param_count() {
@@ -801,10 +1183,6 @@ async fn usb_mavlink_task(
     }
 }
 
-fn push_reply(buf: [u8; 280], len: usize) {
-    let _ = MAV_REPLY_CH.try_send(MavReplyFrame { buf, len });
-}
-
 async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &mut u8) {
     match frame {
         GcsInboundFrame::ParamRequestList { .. } => {
@@ -848,6 +1226,15 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                 };
                 if let Some((idx, new_params)) = updated {
                     rt_loop::notify_param_update(new_params);
+                    power_adc::set_power_calibration(
+                        new_params.batt_volt_mult,
+                        new_params.batt_amp_pervlt,
+                        new_params.batt_amp_offset,
+                    );
+                    safety_buzzer::set_buzzer_types(new_params.ntf_buzz_types);
+                    if name == "BRD_SAFETY_DEFLT" {
+                        safety_buzzer::set_safety_engaged(new_params.brd_safety_deflt);
+                    }
                     FRAM_SAVE_SIGNAL.signal(new_params);
                     PENDING_PARAM_IDX.store(idx as u8, Ordering::Relaxed);
                 }
@@ -866,81 +1253,168 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
             }
         }
         GcsInboundFrame::CommandLong(cmd) => {
-            let result = match cmd.parse() {
-                ParsedCommandLong::ArmDisarm { arm, .. } => {
-                    let mut ci = rt_loop::read_control_input();
-                    ci.arm_request = arm;
-                    rt_loop::publish_control_input(ci);
-                    if arm && ci.rc.failsafe {
-                        MAV_RESULT_DENIED
-                    } else {
-                        MAV_RESULT_ACCEPTED
-                    }
-                }
-                ParsedCommandLong::PreflightRebootShutdown { autopilot, .. } => match autopilot {
-                    RebootAction::RebootAutopilot => {
-                        PENDING_REBOOT_MODE.store(1, Ordering::Relaxed);
-                        MAV_RESULT_ACCEPTED
-                    }
-                    RebootAction::RebootToBootloader => {
-                        PENDING_REBOOT_MODE.store(3, Ordering::Relaxed);
-                        MAV_RESULT_ACCEPTED
-                    }
-                    _ => MAV_RESULT_UNSUPPORTED,
-                },
-                ParsedCommandLong::RequestMessage { message_id, .. } => {
-                    if message_id == MSG_ID_AUTOPILOT_VERSION_U32 {
-                        let ver = AutopilotVersion::rustpilot(
-                            0,
-                            3,
-                            0,
-                            0x1209,
-                            0x5740,
-                            stm32_uid_u64(),
-                        );
-                        let mut buf = [0u8; 280];
-                        if let Some(n) =
-                            encode_autopilot_version(1, 1, *reply_seq, &ver, &mut buf)
-                        {
-                            *reply_seq = reply_seq.wrapping_add(1);
-                            push_reply(buf, n);
+            let result = if let Some(v04) = parse_v04_command(&cmd) {
+                match v04 {
+                    V04Command::MotorTest {
+                        motor_seq,
+                        throttle_type,
+                        throttle_val,
+                        timeout_s,
+                        motor_count,
+                        test_order,
+                    } => match MotorTestThrottleType::from_u8(throttle_type) {
+                        Some(tt) => {
+                            let req = MotorTestRequest {
+                                motor_seq_1based: motor_seq,
+                                throttle_type: tt,
+                                throttle_val,
+                                timeout_s,
+                                motor_count,
+                                test_order,
+                            };
+                            match rt_loop::validate_and_start_motor_test(req) {
+                                Ok(()) => MAV_RESULT_ACCEPTED,
+                                Err(_) => {
+                                    safety_buzzer::play_tone(TonePattern::CalFail);
+                                    MAV_RESULT_DENIED
+                                }
+                            }
+                        }
+                        None => MAV_RESULT_DENIED,
+                    },
+                    V04Command::PreflightCalibration {
+                        gyro,
+                        mag,
+                        baro,
+                        accel_6pt,
+                        accel_simple,
+                    } => {
+                        if rt_loop::read_snapshot().armed {
+                            MAV_RESULT_DENIED
+                        } else if gyro {
+                            rt_loop::request_calibration(CalCommand::Gyro);
+                            MAV_RESULT_ACCEPTED
+                        } else if accel_6pt {
+                            rt_loop::request_calibration(CalCommand::AccelStart);
+                            MAV_RESULT_ACCEPTED
+                        } else if accel_simple {
+                            rt_loop::request_calibration(CalCommand::AccelSimple);
+                            MAV_RESULT_ACCEPTED
+                        } else if mag {
+                            MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Start { autosave: true });
+                            MAV_RESULT_ACCEPTED
+                        } else if baro {
+                            rt_loop::request_calibration(CalCommand::BaroZero);
+                            MAV_RESULT_ACCEPTED
+                        } else {
+                            rt_loop::request_calibration(CalCommand::Cancel);
+                            MAV_RESULT_ACCEPTED
                         }
                     }
-                    MAV_RESULT_ACCEPTED
-                }
-                ParsedCommandLong::Other { command, params } => {
-                    if command == MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES {
-                        let ver = AutopilotVersion::rustpilot(
-                            0,
-                            3,
-                            0,
-                            0x1209,
-                            0x5740,
-                            stm32_uid_u64(),
-                        );
-                        let mut buf = [0u8; 280];
-                        if let Some(n) =
-                            encode_autopilot_version(1, 1, *reply_seq, &ver, &mut buf)
-                        {
-                            *reply_seq = reply_seq.wrapping_add(1);
-                            push_reply(buf, n);
-                        }
-                        MAV_RESULT_ACCEPTED
-                    } else if command == MAV_CMD_DO_SET_MODE {
-                        let snap = rt_loop::read_snapshot();
-                        let custom = params[1].max(0.0) as u32;
-                        if let Some(new_mode) =
-                            from_ardupilot_custom_mode(snap.vehicle_class, custom)
-                        {
-                            rt_loop::request_mode_switch(new_mode);
-                            let mut bb = BLACKBOX.lock().await;
-                            bb.log_mode(Instant::now().as_micros(), custom as u8, 2);
+                    V04Command::AccelCalVehiclePos { pos } => {
+                        if let Some(face) = AccelFace::from_mavlink_pos(pos) {
+                            rt_loop::request_calibration(CalCommand::AccelFace(face));
                             MAV_RESULT_ACCEPTED
                         } else {
                             MAV_RESULT_DENIED
                         }
-                    } else {
-                        MAV_RESULT_UNSUPPORTED
+                    }
+                    V04Command::StartMagCal { autosave, .. } => {
+                        if rt_loop::read_snapshot().armed {
+                            MAV_RESULT_DENIED
+                        } else {
+                            MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Start { autosave });
+                            MAV_RESULT_ACCEPTED
+                        }
+                    }
+                    V04Command::AcceptMagCal { .. } => {
+                        MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Accept);
+                        MAV_RESULT_ACCEPTED
+                    }
+                    V04Command::CancelMagCal { .. } => {
+                        MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Cancel);
+                        MAV_RESULT_ACCEPTED
+                    }
+                }
+            } else {
+                match cmd.parse() {
+                    ParsedCommandLong::ArmDisarm { arm, .. } => {
+                        let mut ci = rt_loop::read_control_input();
+                        ci.arm_request = arm;
+                        rt_loop::publish_control_input(ci);
+                        if arm && (ci.rc.failsafe || safety_buzzer::is_safety_engaged()) {
+                            safety_buzzer::play_tone(TonePattern::CalFail);
+                            MAV_RESULT_DENIED
+                        } else {
+                            MAV_RESULT_ACCEPTED
+                        }
+                    }
+                    ParsedCommandLong::PreflightRebootShutdown { autopilot, .. } => match autopilot
+                    {
+                        RebootAction::RebootAutopilot => {
+                            PENDING_REBOOT_MODE.store(1, Ordering::Relaxed);
+                            MAV_RESULT_ACCEPTED
+                        }
+                        RebootAction::RebootToBootloader => {
+                            PENDING_REBOOT_MODE.store(3, Ordering::Relaxed);
+                            MAV_RESULT_ACCEPTED
+                        }
+                        _ => MAV_RESULT_UNSUPPORTED,
+                    },
+                    ParsedCommandLong::RequestMessage { message_id, .. } => {
+                        if message_id == MSG_ID_AUTOPILOT_VERSION_U32 {
+                            let ver = AutopilotVersion::rustpilot(
+                                0,
+                                4,
+                                0,
+                                0x1209,
+                                0x5740,
+                                stm32_uid_u64(),
+                            );
+                            let mut buf = [0u8; 280];
+                            if let Some(n) =
+                                encode_autopilot_version(1, 1, *reply_seq, &ver, &mut buf)
+                            {
+                                *reply_seq = reply_seq.wrapping_add(1);
+                                push_reply(buf, n);
+                            }
+                        }
+                        MAV_RESULT_ACCEPTED
+                    }
+                    ParsedCommandLong::Other { command, params } => {
+                        if command == MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES {
+                            let ver = AutopilotVersion::rustpilot(
+                                0,
+                                4,
+                                0,
+                                0x1209,
+                                0x5740,
+                                stm32_uid_u64(),
+                            );
+                            let mut buf = [0u8; 280];
+                            if let Some(n) =
+                                encode_autopilot_version(1, 1, *reply_seq, &ver, &mut buf)
+                            {
+                                *reply_seq = reply_seq.wrapping_add(1);
+                                push_reply(buf, n);
+                            }
+                            MAV_RESULT_ACCEPTED
+                        } else if command == MAV_CMD_DO_SET_MODE {
+                            let snap = rt_loop::read_snapshot();
+                            let custom = params[1].max(0.0) as u32;
+                            if let Some(new_mode) =
+                                from_ardupilot_custom_mode(snap.vehicle_class, custom)
+                            {
+                                rt_loop::request_mode_switch(new_mode);
+                                let mut bb = BLACKBOX.lock().await;
+                                bb.log_mode(Instant::now().as_micros(), custom as u8, 2);
+                                MAV_RESULT_ACCEPTED
+                            } else {
+                                MAV_RESULT_DENIED
+                            }
+                        } else {
+                            MAV_RESULT_UNSUPPORTED
+                        }
                     }
                 }
             };
@@ -1115,7 +1589,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                     st.upload_next_seq += 1;
                     if st.upload_next_seq >= st.upload_expected {
                         st.upload_active = false;
-                        Ok(None) // 全部接收完成 -> ACK
+                        Ok(None)
                     } else {
                         Ok(Some(st.upload_next_seq))
                     }
@@ -1196,11 +1670,24 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
         }
         GcsInboundFrame::FileTransferProtocol { .. } => {
             let mut buf = [0u8; 280];
-            let n_opt = {
-                let bb = BLACKBOX.lock().await;
+            let (n_opt, new_script_rev) = {
+                let mut bb = BLACKBOX.lock().await;
+                let prev_rev = bb.script_revision();
                 let mut ftp = MAVFTP.lock().await;
-                ftp.handle_mavlink_frame(&*bb, 1, 1, *reply_seq, raw_frame, &mut buf)
+                let n = ftp.handle_mavlink_frame_mut(
+                    &mut *bb,
+                    1,
+                    1,
+                    *reply_seq,
+                    raw_frame,
+                    &mut buf,
+                );
+                let cur_rev = bb.script_revision();
+                (n, (cur_rev != prev_rev).then_some(cur_rev))
             };
+            if let Some(rev) = new_script_rev {
+                periph::notify_wasm_hot_reload(rev);
+            }
             if let Some(n) = n_opt {
                 *reply_seq = reply_seq.wrapping_add(1);
                 push_reply(buf, n);
@@ -1213,7 +1700,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
 async fn usb_secondary_console_task(
     mut class: CdcAcmClass<'static, UsbDriver<'static, peripherals::USB_OTG_FS>>,
 ) {
-    let mut line: String<256> = String::new();
+    let mut line: String<288> = String::new();
     loop {
         class.wait_connection().await;
         {
@@ -1227,6 +1714,7 @@ async fn usb_secondary_console_task(
         loop {
             Timer::after_secs(1).await;
             let snap = rt_loop::read_snapshot();
+            let pwr = power_adc::read_power_readings();
             let rad2deg = 180.0 / core::f32::consts::PI;
             let fram_seq = FRAM_SAVE_SEQ.load(Ordering::Relaxed);
             let sd_str = if SD_MODE_CARD.load(Ordering::Relaxed) {
@@ -1237,7 +1725,7 @@ async fn usb_secondary_console_task(
             line.clear();
             let _ = writeln!(
                 line,
-                "[X7+ v0.3] loops={} imu={}({:03b}) rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m P={:.1}hPa jit={}us exec={}us fft={:.0}Hz wasm={}/{}f can={}/{} wp={} fram#{} rx={}/{} log={}\r",
+                "[X7+ v0.4] loops={} imu={}({:03b}) rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m 5V={:.2}V 3V3={:.2}V safe={} mtest={} dshot={} jit={}us exec={}us wasm=r{}:{}/{}f fram#{} rx={}/{} log={}\r",
                 snap.loop_count,
                 snap.active_imu,
                 snap.imu_healthy_mask,
@@ -1245,15 +1733,16 @@ async fn usb_secondary_console_task(
                 snap.pitch_rad * rad2deg,
                 snap.yaw_rad * rad2deg,
                 snap.alt_m,
-                snap.pressure_pa * 0.01,
+                pwr.vdd_5v_v,
+                pwr.vdd_3v3_v,
+                snap.safety_engaged as u8,
+                snap.motor_test_active as u8,
+                snap.dshot_rate_khz,
                 snap.max_jitter_us,
                 snap.max_exec_us,
-                snap.fft_peak_hz,
+                periph::WASM_ACTIVE_REV.load(Ordering::Relaxed),
                 periph::WASM_STEPS.load(Ordering::Relaxed),
                 periph::WASM_LAST_FUEL.load(Ordering::Relaxed),
-                periph::CAN_TX_FRAMES.load(Ordering::Relaxed),
-                periph::CAN_RX_FRAMES.load(Ordering::Relaxed),
-                snap.mission_count,
                 fram_seq,
                 USB_RX_BYTES.load(Ordering::Relaxed),
                 USB_RX_FRAMES.load(Ordering::Relaxed),
@@ -1313,7 +1802,9 @@ async fn main(spawner: Spawner) {
         cortex_m::interrupt::enable();
     }
 
-    // 2. 配置 STM32H743 Rev V 时钟树：480 MHz PLL1 + 48.000 MHz PLL3_Q (USB) + 48 MHz PLL1_Q (SPI/FDCAN/SDMMC)
+    // 2. 配置 STM32H743 Rev V 时钟树：
+    //    480 MHz PLL1_P (SYSCLK) | 48 MHz PLL1_Q (SPI/FDCAN/SDMMC)
+    //    48.000 MHz PLL3_Q (USB) | 36.000 MHz PLL3_R (ADC1)
     let mut config = embassy_stm32::Config::default();
     config.rcc.voltage_scale = VoltageScale::Scale0;
     config.rcc.hse = Some(Hse {
@@ -1335,7 +1826,7 @@ async fn main(spawner: Spawner) {
         mul: PllMul::MUL72,       // 288 MHz VCO
         divp: None,
         divq: Some(PllDiv::DIV6), // 48.000 MHz USB_OTG_FS
-        divr: None,
+        divr: Some(PllDiv::DIV8), // 36.000 MHz ADC1
         fracn: None,
     });
     config.rcc.sys = Sysclk::PLL1_P;
@@ -1346,6 +1837,7 @@ async fn main(spawner: Spawner) {
     config.rcc.apb4_pre = APBPrescaler::DIV2; // 120 MHz
     config.rcc.mux.usbsel = embassy_stm32::rcc::mux::Usbsel::PLL3_Q;
     config.rcc.mux.fdcansel = embassy_stm32::rcc::mux::Fdcansel::PLL1_Q;
+    config.rcc.mux.adcsel = embassy_stm32::rcc::mux::Adcsel::PLL3_R;
 
     let p = embassy_stm32::init(config);
 
@@ -1378,14 +1870,9 @@ async fn main(spawner: Spawner) {
     let _vdd_5v_rc_en = Output::new(p.PG5, Level::High, Speed::Low);
     let _usb_fs_sel = Output::new(p.PH15, Level::High, Speed::Low);
     let _imu_heater = Output::new(p.PA8, Level::Low, Speed::Low);
-    let _can1_silent = Output::new(p.PH2, Level::Low, Speed::Low); // LOW = CAN1 收发器使能
+    let _can1_silent = Output::new(p.PH2, Level::Low, Speed::Low);
 
-    // 5. 初始化 8 路硬件 PWM（M1..M4=1000us, M5..M8=1500us 安全预装载）
-    let pwm_out = pwm::X7PwmOutputs::new(
-        p.TIM5, p.PH10, p.PH11, p.PH12, p.PI0, p.TIM4, p.PD12, p.PD13, p.PD14, p.PD15,
-    );
-
-    // 6. UART7 诊断口初始化
+    // 5. UART7 诊断口初始化
     let mut uart_cfg = UartConfig::default();
     uart_cfg.baudrate = 115_200;
     let mut dbg_uart = Uart::new_blocking(p.UART7, p.PF6, p.PE8, uart_cfg).unwrap();
@@ -1394,12 +1881,12 @@ async fn main(spawner: Spawner) {
     format_stm32_uid(&mut uid_str);
     uart_print(
         &mut dbg_uart,
-        "\r\n=== RustPilot v0.3 | CUAV X7+ Full-Stack (64 Params + Wasm + DroneCAN + UBX + CRSF + OSD) ===\r\n",
+        "\r\n=== RustPilot v0.4 | CUAV X7+ First-Flight Loop (86 Params + Cal + ADC + Safety/Buzzer + DShot + Wasm HotReload) ===\r\n",
     );
 
     Timer::after_millis(80).await;
 
-    // 7. 初始化 4 条 SPI 总线
+    // 6. 初始化 4 条 SPI 总线
     let spi_mode3 = SpiMode {
         polarity: Polarity::IdleHigh,
         phase: Phase::CaptureOnSecondTransition,
@@ -1419,7 +1906,7 @@ async fn main(spawner: Spawner) {
     let mut spi6 = Spi::new_blocking(p.SPI6, p.PG13, p.PA7, p.PG12, spi46_cfg);
     let spi2 = Spi::new_blocking(p.SPI2, p.PI1, p.PI3, p.PI2, spi2_cfg);
 
-    // 8. 32 KB SPI2 FRAM 自检 + 恢复 64 项 ArduPilot 标准参数
+    // 7. 32 KB SPI2 FRAM 自检 + 恢复 86 项 ArduPilot 标准参数
     let mut fram_dev = fram::Fram32k::new(spi2, cs_fram);
     let fram_rdid = fram_dev.read_id().unwrap_or([0u8; 9]);
     let fram_ok = fram::Fram32k::is_fm25v02_id(&fram_rdid);
@@ -1433,7 +1920,60 @@ async fn main(spawner: Spawner) {
     };
     *SHARED_PARAMS.lock().await = boot_params;
 
-    // 9. 三冗余 IMU + 双 MS5611 气压 + RM3100 + I2C3 板载罗盘自检
+    // 8. 依据加载参数初始化安全开关、蜂鸣器与 ADC1 五路电源监测
+    safety_buzzer::set_safety_engaged(boot_params.brd_safety_deflt);
+    safety_buzzer::set_buzzer_types(boot_params.ntf_buzz_types);
+    power_adc::set_power_calibration(
+        boot_params.batt_volt_mult,
+        boot_params.batt_amp_pervlt,
+        boot_params.batt_amp_offset,
+    );
+    let mut power_adc_dev = X7PowerAdc::new(p.ADC1, p.PA0, p.PA1, p.PC5, p.PC1, p.PB1);
+    let boot_pwr = power_adc_dev.sample(
+        boot_params.batt_volt_mult,
+        boot_params.batt_amp_pervlt,
+        boot_params.batt_amp_offset,
+        Instant::now().as_micros(),
+    );
+    power_adc::publish_power_readings(boot_pwr);
+
+    // 依据 `MOT_PWM_TYPE` 初始化 8 路硬件 PWM 或 TIM5 DMA DShot150/300/600 + TIM4 辅助 PWM
+    let dshot_mode = DShotMode::from_mot_pwm_type(boot_params.mot_pwm_type);
+    let (output_stage, output_desc) = if let Some(rate) = dshot_mode.to_rate() {
+        let dshot = X7DShotOutputs::new(
+            p.TIM5, p.PH10, p.PH11, p.PH12, p.PI0, p.DMA1_CH0, rate,
+        );
+        let aux = X7AuxPwm::new(p.TIM4, p.PD12, p.PD13, p.PD14, p.PD15);
+        let desc = match rate {
+            rp_drivers::ext_sensors::dshot::DShotRate::DShot150 => {
+                "TIM5+DMA1_CH0 DShot150 | TIM4 M5..M8 @ 50Hz"
+            }
+            rp_drivers::ext_sensors::dshot::DShotRate::DShot300 => {
+                "TIM5+DMA1_CH0 DShot300 | TIM4 M5..M8 @ 50Hz"
+            }
+            rp_drivers::ext_sensors::dshot::DShotRate::DShot600 => {
+                "TIM5+DMA1_CH0 DShot600 | TIM4 M5..M8 @ 50Hz"
+            }
+        };
+        (
+            X7OutputStage::DShot {
+                dshot,
+                aux,
+                last_us: [1000, 1000, 1000, 1000, 1500, 1500, 1500, 1500],
+            },
+            desc,
+        )
+    } else {
+        let pwm_out = pwm::X7PwmOutputs::new(
+            p.TIM5, p.PH10, p.PH11, p.PH12, p.PI0, p.TIM4, p.PD12, p.PD13, p.PD14, p.PD15,
+        );
+        (
+            X7OutputStage::Pwm(pwm_out),
+            "TIM5 M1..M4 @ 400Hz (1000us) | TIM4 M5..M8 @ 50Hz (1500us)",
+        )
+    };
+
+    // 9. 三冗余 IMU + 双 MS5611 气压 + SPI1/SPI2 RM3100 + I2C3 板载罗盘自检
     let icm42688_id = spi_read_reg(&mut spi4, &mut cs_icm42688, icm42688p::REG_WHO_AM_I);
     let icm42688_ok = icm42688_id == icm42688p::WHO_AM_I_EXPECTED;
     if icm42688_ok {
@@ -1472,18 +2012,39 @@ async fn main(spawner: Spawner) {
     let baro_ok = baro_prom.verify_crc4();
     let ms5611_brd_raw = probe_ms5611_prom(&mut spi6, &mut cs_ms5611_board);
 
-    let rm3100_rev = spi_read_reg(&mut spi1, &mut cs_rm3100, rm3100::REG_REVID);
-    let rm3100_ok = rm3100_rev == rm3100::REVID_EXPECTED;
-    if rm3100_ok {
+    // 先探测 SPI1 上的 RM3100；若非 0x22，再探测部分批次挂在 SPI2 上的 RM3100 (PF2)
+    let rm3100_spi1_rev = spi_read_reg(&mut spi1, &mut cs_rm3100, rm3100::REG_REVID);
+    let rm3100_spi1_ok = rm3100_spi1_rev == rm3100::REVID_EXPECTED;
+    let mut rm3100_spi2_rev: u8 = 0;
+    let mut rm3100_spi2_ok = false;
+    let (rt_cs_rm3100, spi2_cs_rm3100) = if rm3100_spi1_ok {
         for cmd in rm3100::INIT_SEQ_CC200_75HZ {
             spi_write_reg(&mut spi1, &mut cs_rm3100, cmd.reg, cmd.val);
             if cmd.delay_ms > 0 {
                 Timer::after_millis(cmd.delay_ms as u64).await;
             }
         }
+        (Some(cs_rm3100), None)
     } else {
         let _ = spi1.set_config(&spi46_cfg);
-    }
+        let _ = fram_dev.spi_mut().set_config(&spi1_cfg); // 1 MHz 探测 SPI2 RM3100
+        rm3100_spi2_rev = spi_read_reg(fram_dev.spi_mut(), &mut cs_rm3100, rm3100::REG_REVID);
+        rm3100_spi2_ok = rm3100_spi2_rev == rm3100::REVID_EXPECTED;
+        if rm3100_spi2_ok {
+            for cmd in rm3100::INIT_SEQ_CC200_75HZ {
+                spi_write_reg(fram_dev.spi_mut(), &mut cs_rm3100, cmd.reg, cmd.val);
+                if cmd.delay_ms > 0 {
+                    Timer::after_millis(cmd.delay_ms as u64).await;
+                }
+            }
+        }
+        let _ = fram_dev.spi_mut().set_config(&spi2_cfg); // 恢复 SPI2 8 MHz 给 FRAM
+        if rm3100_spi2_ok {
+            (None, Some(cs_rm3100))
+        } else {
+            (Some(cs_rm3100), None)
+        }
+    };
 
     // 探测板载 I2C3 (PH7/PH8) 磁罗盘（IST8310 / QMC5883L）
     let mut i2c3_cfg = I2cConfig::default();
@@ -1534,16 +2095,17 @@ async fn main(spawner: Spawner) {
     let osd_uart = Uart::new_blocking(p.USART6, p.PG9, p.PG14, osd_cfg).unwrap();
 
     // 生成完整启动报告（同时写入 UART7、USB2 与 MAVFTP /SYS/BOARD.TXT）
-    let mut rep_str: String<768> = String::new();
+    let mut rep_str: String<896> = String::new();
     let _ = writeln!(
         rep_str,
-        "\r\n=== RustPilot v0.3 | CUAV X7+ (STM32H743 RevV @ 480MHz) ===\r\n\
+        "\r\n=== RustPilot v0.4 | CUAV X7+ (STM32H743 RevV @ 480MHz) ===\r\n\
          UID={} | FRAM={} ({}, seq={}, PARAMS={}, WPNAV_SPEED={:.0}cm/s)\r\n\
          [IMU ] ICM42688P=0x{:02X}({}) | ICM20689#1=0x{:02X}({}) | ICM20689#2=0x{:02X}({})\r\n\
          [BARO] MS5611_IMU C1={} crc4={} | MS5611_BRD C1={}\r\n\
-         [MAG ] SPI1_RM3100=0x{:02X}({}) | I2C3={}\r\n\
-         [BUS ] UART8={} | USART1=UBX_115k | FDCAN1=DroneCAN_1M | USART6=MSP_OSD | WASM=2KB_ZeroHeap\r\n\
-         [PWM ] TIM5 M1..M4 @ 400Hz (1000us) | TIM4 M5..M8 @ 50Hz (1500us)\r",
+         [MAG ] SPI1_RM3100=0x{:02X}({}) | SPI2_RM3100=0x{:02X}({}) | I2C3={}\r\n\
+         [PWR ] 5V={:.2}V | 3V3={:.2}V | VServo={:.2}V | Batt={:.2}V ({}) | Safe={} | Buzz={}\r\n\
+         [BUS ] UART8={} | USART1=UBX_115k | FDCAN1=DroneCAN_1M | USART6=MSP_OSD | WASM=HotReload\r\n\
+         [OUT ] {}\r",
         uid_str,
         if fram_ok { "FM25V02A" } else { "SPI2_FRAM" },
         fram_load_tag,
@@ -1559,10 +2121,20 @@ async fn main(spawner: Spawner) {
         ms5611_imu_raw[1],
         baro_ok as u8,
         ms5611_brd_raw[1],
-        rm3100_rev,
-        if rm3100_ok { "OK" } else { "NO" },
+        rm3100_spi1_rev,
+        if rm3100_spi1_ok { "OK" } else { "NO" },
+        rm3100_spi2_rev,
+        if rm3100_spi2_ok { "OK" } else { "NO" },
         i2c_mag_kind.as_str(),
+        boot_pwr.vdd_5v_v,
+        boot_pwr.vdd_3v3_v,
+        boot_pwr.vservo_v,
+        boot_pwr.batt_voltage_v,
+        if boot_pwr.batt_healthy { "BATT" } else { "USB" },
+        boot_params.brd_safety_deflt as u8,
+        boot_params.ntf_buzz_types,
         if use_sbus { "SBUS_100k" } else { "CRSF_420k" },
+        output_desc,
     );
     uart_print(&mut dbg_uart, &rep_str);
     {
@@ -1573,7 +2145,7 @@ async fn main(spawner: Spawner) {
     {
         let mut bb = BLACKBOX.lock().await;
         bb.set_board_info(&rep_str);
-        bb.write_boot_header(&boot_params, "RustPilot X7+ v0.3 Full-Stack");
+        bb.write_boot_header(&boot_params, "RustPilot X7+ v0.4 First-Flight");
     }
 
     if icm42688_ok || icm20689_1_ok || icm20689_2_ok {
@@ -1632,7 +2204,11 @@ async fn main(spawner: Spawner) {
     spawner.spawn(usb_mavlink_task(cdc_mavlink).unwrap());
     spawner.spawn(usb_secondary_console_task(cdc_console).unwrap());
     spawner.spawn(rt_loop::diag_uart_task(dbg_uart).unwrap());
-    spawner.spawn(fram_save_task(fram_dev).unwrap());
+    spawner.spawn(fram_and_spi2_mag_task(fram_dev, spi2_cs_rm3100).unwrap());
+    spawner.spawn(cal_commit_task().unwrap());
+    spawner.spawn(power_adc::power_adc_task(power_adc_dev).unwrap());
+    spawner.spawn(safety_buzzer::safety_switch_task(p.PE10, p.PE12).unwrap());
+    spawner.spawn(safety_buzzer::buzzer_tone_task(p.TIM15, p.PE5).unwrap());
     spawner.spawn(
         blackbox_sd_task(p.SDMMC1, p.PC12, p.PD2, p.PC8, p.PC9, p.PC10, p.PC11).unwrap(),
     );
@@ -1642,6 +2218,9 @@ async fn main(spawner: Spawner) {
     spawner.spawn(periph::dronecan_task(can1).unwrap());
     spawner.spawn(periph::osd_displayport_task(osd_uart).unwrap());
     spawner.spawn(periph::script_sandbox_task().unwrap());
+
+    // 播放 ArduPilot 经典开机就绪和弦（可通过 NTF_BUZZ_TYPES=0 静音）
+    safety_buzzer::play_tone(TonePattern::Startup);
 
     // 13. 启动 P2 抢占式 1 kHz 硬实时控制主环
     let rt_sensors = rt_loop::RtSensors {
@@ -1653,15 +2232,15 @@ async fn main(spawner: Spawner) {
         baro_ok,
         spi1,
         cs_icm20689_1,
-        cs_rm3100,
+        cs_rm3100: rt_cs_rm3100,
         icm20689_1_ok,
-        rm3100_ok,
+        rm3100_ok: rm3100_spi1_ok,
         spi6,
         cs_icm20689_2: cs_icm20689_board,
         icm20689_2_ok,
     };
     let rt_spawner = rt_loop::start_rt_executor();
-    rt_spawner.spawn(rt_loop::rt_control_loop_task(rt_sensors, pwm_out, boot_params).unwrap());
+    rt_spawner.spawn(rt_loop::rt_control_loop_task(rt_sensors, output_stage, boot_params).unwrap());
 
     core::future::pending::<()>().await;
 }

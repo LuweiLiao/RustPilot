@@ -1,12 +1,15 @@
-//! CUAV X7+ 硬实时 1 kHz 抢占式控制环 v0.3（全栈功能整合版）。
+//! CUAV X7+ 硬实时 1 kHz 抢占式控制环 v0.4（实飞必备闭环整合版）。
 //!
 //! ## 中断优先级分层（STM32H743 4-bit NVIC: `P0` 最高 .. `P15` 最低）
 //! - `P0` (`TIM2`): Embassy 微秒级单调时钟与 `Ticker` 唤醒源
-//! - `P2` (`TIM7` `InterruptExecutor`): **1 kHz 硬实时采样、三冗余投票、64 点 FFT 动态谐波陷波、
-//!   1 kHz 捷联姿态推演 + 250 Hz 15 态 Joseph ESKF 融合、全模式导航/围栏/任务、11 机型动态分配与 8 路硬件 PWM**
+//! - `P1` (`DMA1_STREAM0`): `TIM5_UP` 4 路硬件 DShot DMA 突发完成中断
+//! - `P2` (`TIM7` `InterruptExecutor`): **1 kHz 硬实时采样、三冗余投票、传感器标定前向补偿、
+//!   64 点 FFT 动态谐波陷波、1 kHz 捷联姿态推演 + 250 Hz 15 态 Joseph ESKF 融合、
+//!   全模式导航/围栏/任务、11 机型动态分配、`DO_MOTOR_TEST` 安全状态机与 PWM/DShot 硬件输出**
 //! - `P6` (`OTG_FS`): USB 全速中断
 //! - `P8` (`SDMMC1` / `FDCAN1` / `USART1` / `UART8`): 异步外设中断
-//! - Thread Mode (最低): USB MAVLink/MAVFTP/Mission、次级控制台、UART7、FRAM、黑匣子、I2C3、OSD、纯 Rust Wasm 沙箱、RGB
+//! - Thread Mode (最低): USB MAVLink/MAVFTP/Mission、标定后台求解与 FRAM 落盘、
+//!   ADC1 电源监测、安全开关/蜂鸣器、次级控制台、UART7、黑匣子、I2C3、OSD、Wasm 沙箱、RGB
 
 use core::cell::Cell;
 use core::fmt::Write as FmtWrite;
@@ -28,27 +31,35 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker};
 use heapless::String;
 
-use rp_bus::{BatteryStatus, ImuSample, RcInput, TimestampUs};
+use rp_bus::{ActuatorCommand, BatteryStatus, ImuSample, RcInput, TimestampUs};
 use rp_control::{
     ActuatorFeedback, AllocationStatus, CascadedPidController, ControlAllocator, DynamicAllocator,
     FftPeakTracker, HarmonicNotchBank, InnerLoopController,
 };
+use rp_drivers::ext_sensors::dshot::{encode_frame, throttle_from_normalized, DShotRate};
 use rp_drivers::ms5611::{
     self, Ms5611Prom, CMD_ADC_READ, CMD_CONVERT_D1_4096, CMD_CONVERT_D2_4096,
     STANDARD_SEA_LEVEL_PA,
 };
 use rp_drivers::{icm20689, icm42688p, rm3100, SensorRotation};
-use rp_estimator::{EskfConfig, EskfCore, ImuFrontend, MultiImuVoter, StateEstimator, VoterConfig};
+use rp_estimator::{
+    AccelCalResult, AccelCalibrator, AccelFace, EskfConfig, EskfCore, GyroCalStatus,
+    GyroCalibrator, ImuFrontend, MultiImuVoter, SensorCalibrationData, StateEstimator, VoterConfig,
+    STANDARD_GRAVITY_MPS2,
+};
 use rp_flight_core::{
     Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, MissionItem,
-    SafetyOutputStage,
+    MotorTestController, MotorTestRejectReason, MotorTestRequest, SafetyOutputStage,
 };
 use rp_math::{BodyFrd, EulerRpy, Meters, Mps, Mps2, RadPerSec, Vec3, WorldNed};
 use rp_params::CoreParams;
 use rp_protocols::ubx::GnssFix;
 use rp_vehicles::{FlightMode, VehicleClass};
 
-use crate::pwm::X7PwmOutputs;
+use crate::dshot_dma::{X7DShotOutputs, DSHOT_CMD_MOTOR_STOP};
+use crate::power_adc;
+use crate::pwm::{X7AuxPwm, X7PwmOutputs};
+use crate::safety_buzzer::{self, TonePattern};
 
 // ============================================================================
 // 硬实时调度参数与中断优先级表
@@ -59,6 +70,7 @@ pub const RT_FREQ_HZ: f32 = 1_000.0;
 pub const RT_DT_S: f32 = 0.001;
 
 pub const PRIO_TIME_DRIVER: Priority = Priority::P0;
+pub const PRIO_DMA_DSHOT: Priority = Priority::P1;
 pub const PRIO_RT_LOOP: Priority = Priority::P2;
 pub const PRIO_USB_OTG: Priority = Priority::P6;
 pub const PRIO_PERIPH_ASYNC: Priority = Priority::P8;
@@ -80,6 +92,7 @@ fn TIM7() {
 
 pub fn configure_irq_priorities() {
     interrupt::TIM2.set_priority(PRIO_TIME_DRIVER);
+    interrupt::DMA1_STREAM0.set_priority(PRIO_DMA_DSHOT);
     interrupt::TIM7.set_priority(PRIO_RT_LOOP);
     interrupt::OTG_FS.set_priority(PRIO_USB_OTG);
     interrupt::SDMMC1.set_priority(PRIO_PERIPH_ASYNC);
@@ -95,7 +108,108 @@ pub fn start_rt_executor() -> SendSpawner {
 }
 
 // ============================================================================
-// 跨优先级无阻塞快照、控制输入、外设注入与热更新通道
+// 统一执行器硬件输出级（普通 400Hz PWM 或 4 路 TIM5 DMA DShot + TIM4 辅助 PWM）
+// ============================================================================
+
+pub enum X7OutputStage<'d> {
+    Pwm(X7PwmOutputs<'d>),
+    DShot {
+        dshot: X7DShotOutputs<'d>,
+        aux: X7AuxPwm<'d>,
+        last_us: [u16; 8],
+    },
+}
+
+impl<'d> X7OutputStage<'d> {
+    pub fn dshot_rate_khz(&self) -> u16 {
+        match self {
+            Self::Pwm(_) => 0,
+            Self::DShot { dshot, .. } => match dshot.rate() {
+                DShotRate::DShot150 => 150,
+                DShotRate::DShot300 => 300,
+                DShotRate::DShot600 => 600,
+            },
+        }
+    }
+
+    pub const fn last_applied_us(&self) -> [u16; 8] {
+        match self {
+            Self::Pwm(p) => p.last_applied_us(),
+            Self::DShot { last_us, .. } => *last_us,
+        }
+    }
+
+    pub async fn apply_normal(&mut self, cmd: &ActuatorCommand) {
+        match self {
+            Self::Pwm(p) => p.apply_command(cmd),
+            Self::DShot {
+                dshot,
+                aux,
+                last_us,
+            } => {
+                if !cmd.armed {
+                    dshot.send_disarmed_stop(crate::Irqs).await;
+                    aux.apply_us([1500; 4]);
+                    *last_us = [1000, 1000, 1000, 1000, 1500, 1500, 1500, 1500];
+                } else {
+                    let mut norm4 = [0.0f32; 4];
+                    for i in 0..4 {
+                        let us = cmd.pwm_us[i].clamp(1000, 2000);
+                        last_us[i] = us;
+                        norm4[i] = ((us - 1000) as f32 * 0.001).clamp(0.0, 1.0);
+                    }
+                    dshot.send_motors(crate::Irqs, norm4, true, false).await;
+                    let aux_us = [
+                        cmd.pwm_us[4].clamp(1000, 2000),
+                        cmd.pwm_us[5].clamp(1000, 2000),
+                        cmd.pwm_us[6].clamp(1000, 2000),
+                        cmd.pwm_us[7].clamp(1000, 2000),
+                    ];
+                    aux.apply_us(aux_us);
+                    last_us[4..8].copy_from_slice(&aux_us);
+                }
+            }
+        }
+    }
+
+    pub async fn apply_motor_test(&mut self, pwm16: &[u16; 16]) {
+        let pwm8 = [
+            pwm16[0].clamp(1000, 2000),
+            pwm16[1].clamp(1000, 2000),
+            pwm16[2].clamp(1000, 2000),
+            pwm16[3].clamp(1000, 2000),
+            pwm16[4].clamp(1000, 2000),
+            pwm16[5].clamp(1000, 2000),
+            pwm16[6].clamp(1000, 2000),
+            pwm16[7].clamp(1000, 2000),
+        ];
+        match self {
+            Self::Pwm(p) => p.apply_motor_test_us(&pwm8),
+            Self::DShot {
+                dshot,
+                aux,
+                last_us,
+            } => {
+                let mut frames = [0u16; 4];
+                for i in 0..4 {
+                    let cmd = if pwm8[i] > 1000 {
+                        let norm = ((pwm8[i] - 1000) as f32 * 0.001).clamp(0.0, 1.0);
+                        throttle_from_normalized(norm, true)
+                    } else {
+                        DSHOT_CMD_MOTOR_STOP
+                    };
+                    frames[i] = encode_frame(cmd, false, false);
+                }
+                dshot.send_raw_frames(crate::Irqs, frames).await;
+                aux.apply_us([pwm8[4], pwm8[5], pwm8[6], pwm8[7]]);
+                *last_us = pwm8;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 跨优先级无阻塞快照、控制输入、标定、电机测试与热更新通道
 // ============================================================================
 
 pub struct RtSensors {
@@ -108,7 +222,7 @@ pub struct RtSensors {
 
     pub spi1: Spi<'static, Blocking, Master>,
     pub cs_icm20689_1: Output<'static>,
-    pub cs_rm3100: Output<'static>,
+    pub cs_rm3100: Option<Output<'static>>,
     pub icm20689_1_ok: bool,
     pub rm3100_ok: bool,
 
@@ -139,8 +253,12 @@ pub struct RtSnapshot {
     pub mag_ok: bool,
     pub imu_healthy: bool,
     pub armed: bool,
+    pub safety_engaged: bool,
+    pub motor_test_active: bool,
+    pub dshot_rate_khz: u16,
     pub mode: FlightMode,
     pub vehicle_class: VehicleClass,
+    #[allow(dead_code)]
     pub fft_peak_hz: f32,
     #[allow(dead_code)]
     pub notch_center_hz: f32,
@@ -149,6 +267,7 @@ pub struct RtSnapshot {
     #[allow(dead_code)]
     pub clip_count: u32,
     pub mission_seq: u16,
+    #[allow(dead_code)]
     pub mission_count: u16,
     pub gps_fix_type: u8,
     pub gps_sats: u8,
@@ -189,6 +308,9 @@ impl Default for RtSnapshot {
             mag_ok: false,
             imu_healthy: false,
             armed: false,
+            safety_engaged: false,
+            motor_test_active: false,
+            dshot_rate_khz: 0,
             mode: FlightMode::Stabilize,
             vehicle_class: VehicleClass::QuadCopter,
             fft_peak_hz: 0.0,
@@ -236,7 +358,10 @@ impl Default for RtControlInput {
                 failsafe: true,
                 link_quality: 0,
             },
-            rc_channels_us: [1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500],
+            rc_channels_us: [
+                1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500,
+                1500, 1500,
+            ],
             battery: BatteryStatus {
                 timestamp: TimestampUs(0),
                 voltage_v: 24.0,
@@ -267,6 +392,33 @@ pub struct GnssSnapshot {
 pub enum MissionSyncCmd {
     Clear,
     SetItem(MissionItem),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub enum CalCommand {
+    Gyro,
+    AccelStart,
+    AccelFace(AccelFace),
+    AccelSimple,
+    BaroZero,
+    Cancel,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub enum CalEvent {
+    GyroDone([f32; 3]),
+    AccelFacePrompt(AccelFace),
+    AccelSolveFaces([[f32; 3]; 6]),
+    AccelSimpleDone(AccelCalResult),
+    StatusMsg(&'static str),
+    Failed(&'static str),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub enum MotorTestCmd {
+    Start(MotorTestRequest),
+    #[allow(dead_code)]
+    Stop,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -329,6 +481,9 @@ static RT_SNAPSHOT: CriticalSectionMutex<Cell<RtSnapshot>> =
         mag_ok: false,
         imu_healthy: false,
         armed: false,
+        safety_engaged: false,
+        motor_test_active: false,
+        dshot_rate_khz: 0,
         mode: FlightMode::Stabilize,
         vehicle_class: VehicleClass::QuadCopter,
         fft_peak_hz: 0.0,
@@ -387,6 +542,8 @@ static EXT_MAG_STATE: CriticalSectionMutex<Cell<ExtMagSample>> =
         mag_mgauss: [0; 3],
         timestamp_us: 0,
     }));
+static RAW_MAG_CAL_SAMPLE: CriticalSectionMutex<Cell<([f32; 3], u64)>> =
+    CriticalSectionMutex::new(Cell::new(([0.0; 3], 0)));
 static GNSS_STATE: CriticalSectionMutex<Cell<GnssSnapshot>> =
     CriticalSectionMutex::new(Cell::new(GnssSnapshot {
         fix: GnssFix {
@@ -412,11 +569,25 @@ static GNSS_STATE: CriticalSectionMutex<Cell<GnssSnapshot>> =
 
 static PARAM_UPDATE_SIGNAL: Signal<CriticalSectionRawMutex, CoreParams> = Signal::new();
 static MODE_CMD_SIGNAL: Signal<CriticalSectionRawMutex, FlightMode> = Signal::new();
+static CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, CalCommand> = Signal::new();
+static MOTOR_TEST_SIGNAL: Signal<CriticalSectionRawMutex, MotorTestCmd> = Signal::new();
+static CAL_EVENT_CH: Channel<CriticalSectionRawMutex, CalEvent, 8> = Channel::new();
 static MISSION_CMD_CH: Channel<CriticalSectionRawMutex, MissionSyncCmd, 16> = Channel::new();
 static DIAG_CHANNEL: Channel<CriticalSectionRawMutex, DiagRecord, 4> = Channel::new();
 static LOG_CHANNEL: Channel<CriticalSectionRawMutex, BlackboxSample, 8> = Channel::new();
 static USB_CONNECTED_HINT: AtomicBool = AtomicBool::new(false);
 static DIAG_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn cal_data_from_params(p: &CoreParams) -> SensorCalibrationData {
+    SensorCalibrationData {
+        gyro_offset_rad_s: [p.ins_gyroffs_x, p.ins_gyroffs_y, p.ins_gyroffs_z],
+        accel_offset_mps2: [p.ins_accoffs_x, p.ins_accoffs_y, p.ins_accoffs_z],
+        accel_scale: [p.ins_accscal_x, p.ins_accscal_y, p.ins_accscal_z],
+        mag_offset_mgauss: [p.compass_ofs_x, p.compass_ofs_y, p.compass_ofs_z],
+        mag_diag: [p.compass_dia_x, p.compass_dia_y, p.compass_dia_z],
+    }
+}
 
 #[inline]
 pub fn publish_snapshot(snap: RtSnapshot) {
@@ -475,6 +646,11 @@ pub fn read_ext_mag() -> ExtMagSample {
 }
 
 #[inline]
+pub fn read_raw_mag_for_cal() -> ([f32; 3], u64) {
+    RAW_MAG_CAL_SAMPLE.lock(|c| c.get())
+}
+
+#[inline]
 pub fn publish_gnss_fix(fix: GnssFix, local_ned: Option<[f32; 3]>) {
     GNSS_STATE.lock(|c| c.set(GnssSnapshot { fix, local_ned }));
 }
@@ -503,6 +679,29 @@ pub fn poll_param_update() -> Option<CoreParams> {
 #[inline]
 pub fn request_mode_switch(mode: FlightMode) {
     MODE_CMD_SIGNAL.signal(mode);
+}
+
+#[inline]
+pub fn request_calibration(cmd: CalCommand) {
+    CAL_CMD_SIGNAL.signal(cmd);
+}
+
+pub async fn recv_cal_event() -> CalEvent {
+    CAL_EVENT_CH.receive().await
+}
+
+pub fn validate_and_start_motor_test(req: MotorTestRequest) -> Result<(), MotorTestRejectReason> {
+    let snap = read_snapshot();
+    let safety = safety_buzzer::is_safety_engaged();
+    let mut probe = MotorTestController::new();
+    probe.start(req, snap.armed, safety, snap.timestamp_us)?;
+    MOTOR_TEST_SIGNAL.signal(MotorTestCmd::Start(req));
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn stop_motor_test() {
+    MOTOR_TEST_SIGNAL.signal(MotorTestCmd::Stop);
 }
 
 #[inline]
@@ -585,17 +784,18 @@ enum ArmStage {
 }
 
 // ============================================================================
-// P2 抢占式 1 kHz 硬实时控制主环（全功能整合 v0.3）
+// P2 抢占式 1 kHz 硬实时控制主环（v0.4 实飞闭环）
 // ============================================================================
 
 #[embassy_executor::task]
 pub async fn rt_control_loop_task(
     mut sensors: RtSensors,
-    mut pwm: X7PwmOutputs<'static>,
+    mut output: X7OutputStage<'static>,
     initial_params: CoreParams,
 ) -> ! {
     RT_PARAMS_CACHE.lock(|c| c.set(initial_params));
     let mut params = initial_params;
+    let mut cal_data = cal_data_from_params(&params);
     let mut vehicle_class = VehicleClass::from_frame_class(params.frame_class);
 
     let mut voter = MultiImuVoter::new(VoterConfig::default());
@@ -619,6 +819,15 @@ pub async fn rt_control_loop_task(
     let mut failsafe = FailsafeArbiter::default();
     let mut arm_stage = ArmStage::Disarmed(SafetyOutputStage::new_disarmed());
     let mut prev_sat = AllocationStatus::default();
+    let mut motor_test = MotorTestController::new().with_servo_channels(allocator.bipolar_servo_mask());
+
+    // 在线标定器状态（陀螺静止零偏 + 6 面加计采集 + 简易水平标定；LM 求解下沉至 Thread Mode）
+    let mut gyro_cal = GyroCalibrator::new();
+    let mut accel_cal = AccelCalibrator::new().with_samples_per_face(64);
+    let mut accel_capturing_face: Option<AccelFace> = None;
+    let mut accel_simple_active = false;
+    let mut accel_simple_sum = [0.0f64; 3];
+    let mut accel_simple_cnt: u16 = 0;
 
     let mut ticker = Ticker::every(Duration::from_micros(RT_PERIOD_US));
     let mut last_tick_us = Instant::now().as_micros();
@@ -626,24 +835,20 @@ pub async fn rt_control_loop_task(
     let mut window_max_jitter_us: u32 = 0;
     let mut window_max_exec_us: u32 = 0;
 
-    // 250 Hz ESKF 4 拍积分器（在保持 1 kHz 捷联姿态/内环控制/PWM 的同时将 CPU 占用从 44% 压低至 ~18%）
     let mut eskf_acc_gyro = [0.0f32; 3];
     let mut eskf_acc_accel = [0.0f32; 3];
     let mut eskf_acc_cnt: u8 = 0;
     let mut cached_state = eskf.vehicle_state();
 
-    // 振动估计（高通加速度 RMS 近似）与削波累计
-    let mut accel_lp = [0.0f32, 0.0, -9.80665];
+    let mut accel_lp = [0.0f32, 0.0, -STANDARD_GRAVITY_MPS2];
     let mut vibe_var = [0.0f32; 3];
     let mut clip_count: u32 = 0;
 
-    // MS5611 50Hz 非阻塞状态
     let mut baro_d1_adc: u32 = 0;
     let mut baro_pressure_pa: f32 = STANDARD_SEA_LEVEL_PA;
     let mut baro_temp_c: f32 = 25.0;
     let mut baro_alt_ref_m: Option<f32> = None;
 
-    // 外部/板载磁罗盘与 GNSS 时间戳去重
     let mut mag_mgauss = [0i16; 3];
     let mut mag_any_ok = sensors.rm3100_ok;
     let mut last_ext_mag_ts: u64 = 0;
@@ -655,6 +860,8 @@ pub async fn rt_control_loop_task(
 
     let mut raw15 = [0u8; 15];
     let mut mag10 = [0u8; 10];
+    let mut test_pwm16 = [1000u16; 16];
+    let dshot_rate_khz = output.dshot_rate_khz();
 
     loop {
         ticker.next().await;
@@ -669,7 +876,7 @@ pub async fn rt_control_loop_task(
         }
         loop_count = loop_count.wrapping_add(1);
 
-        // 1. 零等待拉取参数热更新（同步滤波器/机型分配器/围栏/RTL）
+        // 1. 零等待拉取参数热更新（同步标定补偿/滤波器/机型分配器/围栏/RTL）
         if let Some(new_params) = poll_param_update() {
             if (new_params.gyro_lpf_hz - params.gyro_lpf_hz).abs() > 0.1 {
                 imu_front = ImuFrontend::new(RT_FREQ_HZ, new_params.gyro_lpf_hz, 20.0);
@@ -677,6 +884,7 @@ pub async fn rt_control_loop_task(
             if new_params.frame_class != params.frame_class {
                 vehicle_class = VehicleClass::from_frame_class(new_params.frame_class);
                 allocator = DynamicAllocator::from_frame_class(new_params.frame_class);
+                motor_test.set_servo_channels(allocator.bipolar_servo_mask());
             }
             if (new_params.ins_hntch_freq_hz - params.ins_hntch_freq_hz).abs() > 0.5
                 || (new_params.ins_hntch_bw_hz - params.ins_hntch_bw_hz).abs() > 0.5
@@ -693,7 +901,55 @@ pub async fn rt_control_loop_task(
             mode_mgr.fence.config.enabled = new_params.fence_enable;
             mode_mgr.fence.config.max_radius_m = new_params.fence_radius_m;
             mode_mgr.fence.config.max_alt_m = new_params.fence_alt_max_m;
+            cal_data = cal_data_from_params(&new_params);
             params = new_params;
+        }
+
+        // 零等待拉取标定指令（仅允许未解锁时执行）
+        let is_currently_armed = matches!(arm_stage, ArmStage::Armed(_));
+        if let Some(cal_cmd) = CAL_CMD_SIGNAL.try_take() {
+            if is_currently_armed {
+                let _ = CAL_EVENT_CH.try_send(CalEvent::Failed("Cal denied: vehicle armed"));
+            } else {
+                match cal_cmd {
+                    CalCommand::Gyro => {
+                        gyro_cal.start(500, 0.06);
+                        let _ = CAL_EVENT_CH.try_send(CalEvent::StatusMsg(
+                            "Gyro cal started: keep vehicle still",
+                        ));
+                    }
+                    CalCommand::AccelStart => {
+                        accel_cal.start();
+                        accel_capturing_face = None;
+                        accel_simple_active = false;
+                        let _ = CAL_EVENT_CH.try_send(CalEvent::AccelFacePrompt(AccelFace::Level));
+                    }
+                    CalCommand::AccelFace(face) => {
+                        if !accel_cal.is_active() {
+                            accel_cal.start();
+                        }
+                        accel_capturing_face = Some(face);
+                    }
+                    CalCommand::AccelSimple => {
+                        accel_simple_active = true;
+                        accel_simple_sum = [0.0; 3];
+                        accel_simple_cnt = 0;
+                        let _ = CAL_EVENT_CH
+                            .try_send(CalEvent::StatusMsg("Simple level accel cal started"));
+                    }
+                    CalCommand::BaroZero => {
+                        baro_alt_ref_m = None;
+                        let _ = CAL_EVENT_CH.try_send(CalEvent::StatusMsg("Baro ground zeroed"));
+                    }
+                    CalCommand::Cancel => {
+                        gyro_cal.cancel();
+                        accel_cal.cancel();
+                        accel_capturing_face = None;
+                        accel_simple_active = false;
+                        let _ = CAL_EVENT_CH.try_send(CalEvent::StatusMsg("Calibration cancelled"));
+                    }
+                }
+            }
         }
 
         // 零等待拉取航点同步命令
@@ -772,12 +1028,75 @@ pub async fn rt_control_loop_task(
             });
         }
 
-        // 3. 三冗余投票 -> 错峰 500 Hz 64 点 FFT 追踪 + 错峰动态谐波陷波更新 -> 前端低通滤波
-        //    时间片错峰：%4==0 跑 ESKF，%4==1 跑 FFT 采样/计算，%4==2 跑陷波系数重算，彻底消除单拍过载
+        // 3. 三冗余投票 -> 在线标定原始样本采集 -> 应用出厂/标定补偿 -> 错峰 FFT + 动态谐波陷波
         let mut voted = voter.vote(now_ts);
-        let raw_g = voted.sample.gyro.raw;
+        let uncal_gyro = voted.sample.gyro.raw;
+        let uncal_accel = voted.sample.accel.raw;
+
+        // 3a. 陀螺静止零偏标定（使用未补偿原始值，保证反复标定幂等）
+        if gyro_cal.is_active() {
+            if let GyroCalStatus::Done(bias) = gyro_cal.push_sample(uncal_gyro, uncal_accel) {
+                cal_data.gyro_offset_rad_s = bias;
+                let _ = CAL_EVENT_CH.try_send(CalEvent::GyroDone(bias));
+            }
+        }
+
+        // 3b. 6 面加速度计逐面静止采集（集齐 6 面后交 Thread Mode 做 f64 LM 求解，不阻塞 1 kHz 环）
+        if let Some(face) = accel_capturing_face {
+            if accel_cal.capture_face_sample(face, uncal_accel) {
+                accel_capturing_face = None;
+                if accel_cal.all_faces_captured() {
+                    let mut faces = [[0.0f32; 3]; 6];
+                    for idx in 0..6 {
+                        if let Some(f) = AccelFace::from_index(idx as u8) {
+                            if let Some(avg) = accel_cal.face_average(f) {
+                                faces[idx] = avg;
+                            }
+                        }
+                    }
+                    accel_cal.cancel();
+                    let _ = CAL_EVENT_CH.try_send(CalEvent::AccelSolveFaces(faces));
+                } else if let Some(next_face) =
+                    (0u8..6).filter_map(AccelFace::from_index).find(|&f| !accel_cal.is_face_captured(f))
+                {
+                    let _ = CAL_EVENT_CH.try_send(CalEvent::AccelFacePrompt(next_face));
+                }
+            }
+        }
+
+        // 3c. 简易单点水平校准（128 拍静止平均，直接计算三轴偏移）
+        if accel_simple_active {
+            for i in 0..3 {
+                accel_simple_sum[i] += uncal_accel[i] as f64;
+            }
+            accel_simple_cnt += 1;
+            if accel_simple_cnt >= 128 {
+                let inv = 1.0 / (accel_simple_cnt as f64);
+                let avg = [
+                    (accel_simple_sum[0] * inv) as f32,
+                    (accel_simple_sum[1] * inv) as f32,
+                    (accel_simple_sum[2] * inv) as f32,
+                ];
+                let res = AccelCalResult {
+                    offset_mps2: [avg[0], avg[1], avg[2] + STANDARD_GRAVITY_MPS2],
+                    scale: [1.0, 1.0, 1.0],
+                    rms_error_mps2: 0.0,
+                };
+                cal_data.apply_accel_result(res);
+                accel_simple_active = false;
+                let _ = CAL_EVENT_CH.try_send(CalEvent::AccelSimpleDone(res));
+            }
+        }
+
+        // 3d. 应用前向标定补偿（热路径纯内联乘加）
+        let cal_g = cal_data.apply_gyro(uncal_gyro);
+        let cal_a = cal_data.apply_accel(uncal_accel);
+        voted.sample.gyro = Vec3::<BodyFrd, RadPerSec>::new(cal_g[0], cal_g[1], cal_g[2]);
+        voted.sample.accel = Vec3::<BodyFrd, Mps2>::new(cal_a[0], cal_a[1], cal_a[2]);
+
+        // 错峰 500 Hz 64 点 FFT 追踪 + 错峰动态谐波陷波更新
         if loop_count % 2 == 1 {
-            if let Some(peak_hz) = fft_tracker.push_sample(raw_g[0]) {
+            if let Some(peak_hz) = fft_tracker.push_sample(cal_g[0]) {
                 last_fft_peak_hz = peak_hz;
                 if params.harmonic_notch_enable && (peak_hz - notch.center_hz()).abs() > 2.0 {
                     pending_notch_hz = Some(peak_hz);
@@ -789,7 +1108,7 @@ pub async fn rt_control_loop_task(
             }
         }
         if params.harmonic_notch_enable {
-            let notched = notch.apply(raw_g);
+            let notched = notch.apply(cal_g);
             voted.sample.gyro = Vec3::<BodyFrd, RadPerSec>::new(notched[0], notched[1], notched[2]);
         }
 
@@ -803,7 +1122,7 @@ pub async fn rt_control_loop_task(
 
         let filt = imu_front.process(&voted.sample, RT_DT_S);
 
-        // 4. 1 kHz 捷联姿态推演 + 250 Hz 15 态 Joseph ESKF 协方差更新（降载至 < 20% CPU）
+        // 4. 1 kHz 捷联姿态推演 + 250 Hz 15 态 Joseph ESKF 协方差更新
         for i in 0..3 {
             eskf_acc_gyro[i] += filt.gyro.raw[i];
             eskf_acc_accel[i] += filt.accel.raw[i];
@@ -842,7 +1161,6 @@ pub async fn rt_control_loop_task(
             eskf_acc_cnt = 0;
             cached_state = eskf.update_imu(&avg_filt, RT_DT_S * 4.0);
         } else {
-            // 拍间 1 kHz 高频四元数外推，零相位滞后供给内环 PID
             let omega = filt.gyro - eskf.gyro_bias();
             cached_state.att_b2n = cached_state.att_b2n.integrate_body_rate(omega, RT_DT_S);
             cached_state.gyro_body = omega;
@@ -886,39 +1204,47 @@ pub async fn rt_control_loop_task(
             }
         }
 
-        // 6. 50 Hz 磁罗盘融合（优先板载 SPI1 RM3100，其次 I2C3 IST8310 / DroneCAN 磁罗盘）
+        // 6. 50 Hz 磁罗盘融合（支持板载 SPI1 RM3100 + SPI2 RM3100 / I2C3 / DroneCAN，应用标定补偿）
         if loop_count % 20 == 5 {
             if sensors.rm3100_ok {
-                let st = spi_read_u8(&mut sensors.spi1, &mut sensors.cs_rm3100, rm3100::REG_STATUS);
-                if (st & rm3100::STATUS_DRDY_BIT) != 0 {
-                    spi_read_burst(
-                        &mut sensors.spi1,
-                        &mut sensors.cs_rm3100,
-                        rm3100::REG_MX2,
-                        &mut mag10,
-                    );
-                    let raw9: &[u8; 9] = mag10[1..10].try_into().unwrap();
-                    let mag_ut = rm3100::parse_raw_9_ut(
-                        raw9,
-                        rm3100::DEFAULT_CYCLE_COUNT,
-                        SensorRotation::None,
-                    );
-                    let mg = rm3100::parse_raw_9_mgauss(
-                        raw9,
-                        rm3100::DEFAULT_CYCLE_COUNT,
-                        SensorRotation::None,
-                    );
-                    mag_mgauss = [mg[0] as i16, mg[1] as i16, mg[2] as i16];
-                    mag_any_ok = true;
-                    let _ = eskf.fuse_mag(mag_ut, 0.0, 0.04);
+                if let Some(cs_rm) = sensors.cs_rm3100.as_mut() {
+                    let st = spi_read_u8(&mut sensors.spi1, cs_rm, rm3100::REG_STATUS);
+                    if (st & rm3100::STATUS_DRDY_BIT) != 0 {
+                        spi_read_burst(&mut sensors.spi1, cs_rm, rm3100::REG_MX2, &mut mag10);
+                        let raw9: &[u8; 9] = mag10[1..10].try_into().unwrap();
+                        let raw_ut = rm3100::parse_raw_9_ut(
+                            raw9,
+                            rm3100::DEFAULT_CYCLE_COUNT,
+                            SensorRotation::None,
+                        );
+                        let raw_mg = rm3100::parse_raw_9_mgauss(
+                            raw9,
+                            rm3100::DEFAULT_CYCLE_COUNT,
+                            SensorRotation::None,
+                        );
+                        RAW_MAG_CAL_SAMPLE.lock(|c| c.set((raw_mg, tick_start_us)));
+                        let cal_ut = cal_data.apply_mag_ut(raw_ut);
+                        let cal_mg = cal_data.apply_mag_mgauss(raw_mg);
+                        mag_mgauss = [cal_mg[0] as i16, cal_mg[1] as i16, cal_mg[2] as i16];
+                        mag_any_ok = true;
+                        let _ = eskf.fuse_mag(cal_ut, 0.0, 0.04);
+                    }
                 }
             } else {
                 let ext = read_ext_mag();
                 if ext.timestamp_us != 0 && ext.timestamp_us != last_ext_mag_ts {
                     last_ext_mag_ts = ext.timestamp_us;
-                    mag_mgauss = ext.mag_mgauss;
+                    let raw_mg = [
+                        ext.mag_mgauss[0] as f32,
+                        ext.mag_mgauss[1] as f32,
+                        ext.mag_mgauss[2] as f32,
+                    ];
+                    RAW_MAG_CAL_SAMPLE.lock(|c| c.set((raw_mg, ext.timestamp_us)));
+                    let cal_ut = cal_data.apply_mag_ut(ext.mag_ut);
+                    let cal_mg = cal_data.apply_mag_mgauss(raw_mg);
+                    mag_mgauss = [cal_mg[0] as i16, cal_mg[1] as i16, cal_mg[2] as i16];
                     mag_any_ok = true;
-                    let _ = eskf.fuse_mag(ext.mag_ut, 0.0, 0.06);
+                    let _ = eskf.fuse_mag(cal_ut, 0.0, 0.06);
                 }
             }
         }
@@ -960,8 +1286,17 @@ pub async fn rt_control_loop_task(
         let EulerRpy { roll, pitch, yaw } = cached_state.att_b2n.to_euler();
         let alt_m = eskf.altitude_m();
 
-        // 9. 安全状态机（Type-State 解锁门禁 + Failsafe + FlightModeManager + 级联 PID + 11 机型 DynamicAllocator）
-        let ctrl_in = read_control_input();
+        // 9. 安全状态机（Type-State 解锁门禁 + 硬件安全开关 + ADC 电池监测 + Failsafe + PID + 11 机型分配）
+        let mut ctrl_in = read_control_input();
+        let safety_engaged = safety_buzzer::is_safety_engaged();
+        if params.batt_monitor != 0 {
+            let pwr = power_adc::read_power_readings();
+            if pwr.timestamp_us != 0 {
+                ctrl_in.battery =
+                    pwr.to_battery_status(params.batt_low_volt, params.batt_low_volt + 3.6);
+            }
+        }
+
         let fs_action = failsafe.evaluate(
             &cached_state,
             &ctrl_in.battery,
@@ -973,7 +1308,7 @@ pub async fn rt_control_loop_task(
         let bipolar_mask = allocator.bipolar_servo_mask();
         let (next_stage, act_cmd) = match arm_stage {
             ArmStage::Disarmed(stage) => {
-                if ctrl_in.arm_request && !ctrl_in.emergency_stop {
+                if ctrl_in.arm_request && !ctrl_in.emergency_stop && !safety_engaged {
                     match stage.try_arm(
                         &cached_state,
                         &ctrl_in.battery,
@@ -982,13 +1317,12 @@ pub async fn rt_control_loop_task(
                         ctrl_in.emergency_stop,
                     ) {
                         Ok(armed_stage) => {
+                            motor_test.stop();
                             pid.reset();
                             prev_sat = AllocationStatus::default();
-                            let cmd = armed_stage.build_armed_frame(
-                                now_ts,
-                                &[0.0; 16],
-                                &bipolar_mask,
-                            );
+                            safety_buzzer::play_tone(TonePattern::Arming);
+                            let cmd =
+                                armed_stage.build_armed_frame(now_ts, &[0.0; 16], &bipolar_mask);
                             (ArmStage::Armed(armed_stage), cmd)
                         }
                         Err((still_disarmed, _flags)) => {
@@ -1004,11 +1338,13 @@ pub async fn rt_control_loop_task(
             ArmStage::Armed(stage) => {
                 if !ctrl_in.arm_request
                     || ctrl_in.emergency_stop
+                    || safety_engaged
                     || matches!(fs_action, FailsafeAction::DisarmKill)
                 {
                     let disarmed = stage.disarm();
                     pid.reset();
                     prev_sat = AllocationStatus::default();
+                    safety_buzzer::play_tone(TonePattern::Disarm);
                     let cmd = disarmed.safe_disarmed_frame(now_ts);
                     (ArmStage::Disarmed(disarmed), cmd)
                 } else {
@@ -1031,9 +1367,25 @@ pub async fn rt_control_loop_task(
         };
         arm_stage = next_stage;
 
-        // 10. 硬件 PWM 输出（未解锁时二次强制 1000/1500 us）
-        pwm.apply_command(&act_cmd);
-        let applied_pwm = pwm.last_applied_us();
+        // 9b. `DO_MOTOR_TEST` (MAV_CMD 209) 状态机：仅在 `!armed && !safety_engaged` 下放行
+        if let Some(mcmd) = MOTOR_TEST_SIGNAL.try_take() {
+            match mcmd {
+                MotorTestCmd::Start(req) => {
+                    let _ = motor_test.start(req, act_cmd.armed, safety_engaged, tick_start_us);
+                }
+                MotorTestCmd::Stop => motor_test.stop(),
+            }
+        }
+        let mtest_active = !act_cmd.armed
+            && motor_test.update(tick_start_us, act_cmd.armed, safety_engaged, &mut test_pwm16);
+
+        // 10. 硬件 PWM / DShot DMA 输出（未解锁且非电机测试时二次强制 1000/1500 us 或 DShot 0）
+        if mtest_active {
+            output.apply_motor_test(&test_pwm16).await;
+        } else {
+            output.apply_normal(&act_cmd).await;
+        }
+        let applied_pwm = output.last_applied_us();
 
         let exec_us = Instant::now().as_micros().saturating_sub(tick_start_us) as u32;
         if exec_us > window_max_exec_us {
@@ -1068,6 +1420,9 @@ pub async fn rt_control_loop_task(
                 mag_ok: mag_any_ok,
                 imu_healthy: cached_state.attitude_healthy,
                 armed: act_cmd.armed,
+                safety_engaged,
+                motor_test_active: mtest_active,
+                dshot_rate_khz,
                 mode: mode_mgr.mode(),
                 vehicle_class,
                 fft_peak_hz: last_fft_peak_hz,
