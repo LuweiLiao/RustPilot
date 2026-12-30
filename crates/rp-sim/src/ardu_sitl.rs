@@ -1310,11 +1310,62 @@ impl ArduSitl {
                 let _ = self.mode_mgr.mission.set_current_index(current.seq as usize);
             }
             CommonInbound::MissionRequest(request) => {
-                // 旧版 Mission Planner 仍会发送 MISSION_REQUEST。RustPilot 内部统一使用
-                // MISSION_REQUEST_INT，记录兼容事件并让下一轮列表请求继续走标准协议。
-                if request.mission_type == MAV_MISSION_TYPE_MISSION {
-                    self.push_statustext(MAV_SEVERITY_NOTICE, "MISSION_REQUEST legacy accepted");
+                if request.target_system != 0 && request.target_system != self.sys_id() {
+                    return;
                 }
+                if let Some(it) = self.mode_mgr.mission.get_item(request.seq as usize).copied() {
+                    let wire = MissionItemInt {
+                        src_sys_id: self.sys_id(),
+                        src_comp_id: 1,
+                        param1: it.params[0],
+                        param2: it.params[1],
+                        param3: it.params[2],
+                        param4: it.params[3],
+                        x: it.x_lat_1e7,
+                        y: it.y_lon_1e7,
+                        z: it.z_alt_m,
+                        seq: it.seq,
+                        command: it.command,
+                        target_system: request.src_sys_id,
+                        target_component: request.src_comp_id,
+                        frame: it.frame,
+                        current: it.current as u8,
+                        autocontinue: it.autocontinue as u8,
+                        mission_type: request.mission_type,
+                    };
+                    let mut pkt = [0u8; 280];
+                    let seq = self.next_seq();
+                    if let Some(n) = encode_mission_item_int(self.sys_id(), 1, seq, &wire, &mut pkt) {
+                        self.queue_frame(&pkt[..n]);
+                    }
+                }
+            }
+            CommonInbound::MissionItemLegacy(item) => {
+                if item.target_system != 0 && item.target_system != self.sys_id() {
+                    return;
+                }
+                let global_frame = matches!(item.frame, 0 | 3 | 6 | 10 | 11);
+                let mission_item = MissionItem {
+                    seq: item.seq,
+                    frame: item.frame,
+                    command: item.command,
+                    current: item.current != 0,
+                    autocontinue: item.autocontinue != 0,
+                    params: item.params,
+                    x_lat_1e7: if global_frame {
+                        (item.x * 1e7).round() as i32
+                    } else {
+                        (item.x * 1e4).round() as i32
+                    },
+                    y_lon_1e7: if global_frame {
+                        (item.y * 1e7).round() as i32
+                    } else {
+                        (item.y * 1e4).round() as i32
+                    },
+                    z_alt_m: item.z,
+                };
+                let _ = self.mode_mgr.mission.set_item(mission_item);
+                self.push_statustext(MAV_SEVERITY_NOTICE, "MISSION_ITEM legacy accepted");
             }
         }
     }

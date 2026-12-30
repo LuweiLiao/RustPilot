@@ -106,6 +106,24 @@ pub struct MissionSetCurrent {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MissionItemLegacy {
+    pub src_sys_id: u8,
+    pub src_comp_id: u8,
+    pub target_system: u8,
+    pub target_component: u8,
+    pub seq: u16,
+    pub frame: u8,
+    pub command: u16,
+    pub current: u8,
+    pub autocontinue: u8,
+    pub params: [f32; 4],
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub mission_type: u8,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum CommonInbound {
     SetAttitudeTarget(SetAttitudeTarget),
     SetPositionTargetLocalNed(SetPositionTargetLocalNed),
@@ -113,6 +131,7 @@ pub enum CommonInbound {
     CommandInt(CommandInt),
     MissionRequest(MissionRequest),
     MissionSetCurrent(MissionSetCurrent),
+    MissionItemLegacy(MissionItemLegacy),
 }
 
 fn payload_padded<const N: usize>(
@@ -269,6 +288,27 @@ pub fn decode_mission_set_current(frame: &[u8]) -> Option<MissionSetCurrent> {
     })
 }
 
+pub fn decode_mission_item_legacy(frame: &[u8]) -> Option<MissionItemLegacy> {
+    let (src_sys_id, src_comp_id, p) =
+        payload_padded::<38>(frame, MSG_ID_MISSION_ITEM, CRC_EXTRA_MISSION_ITEM)?;
+    Some(MissionItemLegacy {
+        src_sys_id,
+        src_comp_id,
+        params: [f32_at(&p, 0), f32_at(&p, 4), f32_at(&p, 8), f32_at(&p, 12)],
+        x: f32_at(&p, 16),
+        y: f32_at(&p, 20),
+        z: f32_at(&p, 24),
+        seq: u16_at(&p, 28),
+        command: u16_at(&p, 30),
+        target_system: p[32],
+        target_component: p[33],
+        frame: p[34],
+        current: p[35],
+        autocontinue: p[36],
+        mission_type: p[37],
+    })
+}
+
 pub fn decode_common_inbound(frame: &[u8]) -> Option<CommonInbound> {
     if let Some(v) = decode_set_attitude_target(frame) {
         return Some(CommonInbound::SetAttitudeTarget(v));
@@ -285,7 +325,10 @@ pub fn decode_common_inbound(frame: &[u8]) -> Option<CommonInbound> {
     if let Some(v) = decode_mission_request(frame) {
         return Some(CommonInbound::MissionRequest(v));
     }
-    decode_mission_set_current(frame).map(CommonInbound::MissionSetCurrent)
+    if let Some(v) = decode_mission_set_current(frame) {
+        return Some(CommonInbound::MissionSetCurrent(v));
+    }
+    decode_mission_item_legacy(frame).map(CommonInbound::MissionItemLegacy)
 }
 
 #[cfg(test)]

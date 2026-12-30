@@ -77,11 +77,11 @@ pub use mavlink_gcs::{
 };
 
 pub use mavlink_common::{
-    decode_command_int, decode_common_inbound, decode_mission_request,
-    decode_mission_set_current, decode_set_attitude_target,
+    decode_command_int, decode_common_inbound, decode_mission_item_legacy,
+    decode_mission_request, decode_mission_set_current, decode_set_attitude_target,
     decode_set_position_target_global_int, decode_set_position_target_local_ned,
-    CommandInt, CommonInbound, MissionRequest, MissionSetCurrent, SetAttitudeTarget,
-    SetPositionTargetGlobalInt, SetPositionTargetLocalNed, CRC_EXTRA_COMMAND_INT,
+    CommandInt, CommonInbound, MissionItemLegacy, MissionRequest, MissionSetCurrent,
+    SetAttitudeTarget, SetPositionTargetGlobalInt, SetPositionTargetLocalNed, CRC_EXTRA_COMMAND_INT,
     CRC_EXTRA_MISSION_ITEM, CRC_EXTRA_MISSION_REQUEST, CRC_EXTRA_MISSION_SET_CURRENT,
     CRC_EXTRA_SET_ATTITUDE_TARGET, CRC_EXTRA_SET_POSITION_TARGET_GLOBAL_INT,
     CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED, MSG_ID_COMMAND_INT, MSG_ID_MISSION_ITEM,
