@@ -23,6 +23,7 @@
 - SITL 已接收 `MAV_CMD_DO_DIGICAM_CONTROL` 和 `MAV_CMD_DO_MOUNT_CONTROL`，返回标准确认并维护相机触发序号。
 - CUAV X7+ 也已在 USB/TELEM1 命令处理器中接收这两个命令，`DO_DIGICAM_CONTROL` 会生成相机触发序号和状态事件。
 - 增加测距仪观测滤波和跳变拒绝，供高度和地形服务使用。
+- 增加 Rover/Boat 轮速编码器转换、速度输出和 GNSS 打滑检测。
 
 ### MAVLink 外部控制
 
