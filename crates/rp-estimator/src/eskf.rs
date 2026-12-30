@@ -615,6 +615,7 @@ impl EskfCore {
 
         // Step A: tmp9 = (F * P)[0..9, 0..15]（仅算前 9 行，后 6 行恒等于 self.p[9..15, :]）
         let mut tmp9 = [[0.0f32; STATE_DIM]; 9];
+        #[allow(clippy::needless_range_loop)]
         for col in 0..STATE_DIM {
             let p_th0 = self.p[col];
             let p_th1 = self.p[STATE_DIM + col];

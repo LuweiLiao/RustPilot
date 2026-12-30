@@ -34,6 +34,15 @@ pub trait BlockDevice512 {
     fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), Self::Error>;
 }
 
+/// 异步 512 字节块设备抽象（供 STM32H7 `SDMMC1` IDMA 异步落盘任务零阻塞调用）
+#[allow(async_fn_in_trait)]
+pub trait AsyncBlockDevice512 {
+    type Error;
+
+    async fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), Self::Error>;
+    async fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), Self::Error>;
+}
+
 /// FAT32 文件系统错误类型
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Fat32Error {
@@ -260,7 +269,12 @@ impl Fat32Volume {
 
         // 1. 尝试直接解析 LBA 0 为 FAT32 BPB（无分区超级软盘格式）
         let direct_err = match parse_bpb(&sector0, 0) {
-            Ok(vol) => return Ok(vol),
+            Ok((mut vol, fsinfo_rel)) => {
+                if let Some(hint) = read_fsinfo_hint_sync(dev, &vol, fsinfo_rel) {
+                    vol.next_free_hint = hint;
+                }
+                return Ok(vol);
+            }
             Err(e) => e,
         };
 
@@ -288,7 +302,11 @@ impl Fat32Volume {
                 let mut vbr = [0u8; SECTOR_SIZE];
                 dev.read_sector(start_lba, &mut vbr)
                     .map_err(|_| Fat32Error::Io)?;
-                return parse_bpb(&vbr, start_lba);
+                let (mut vol, fsinfo_rel) = parse_bpb(&vbr, start_lba)?;
+                if let Some(hint) = read_fsinfo_hint_sync(dev, &vol, fsinfo_rel) {
+                    vol.next_free_hint = hint;
+                }
+                return Ok(vol);
             }
         }
 
@@ -982,6 +1000,647 @@ impl Fat32Volume {
         dev.write_sector(file.dir_entry_lba, &sec)
             .map_err(|_| Fat32Error::Io)
     }
+
+    // ========================================================================
+    // 异步 FAT32 接口（供 STM32H7 SDMMC1 IDMA 后台任务零阻塞调用）
+    // ========================================================================
+
+    /// 异步挂载 FAT32 卷：兼容无分区超级软盘与标准 MBR (`0x0B`/`0x0C`) 分区，
+    /// 自动读取 `FSInfo.nxt_free` 加速大容量卡 O(1) 簇分配，绝不主动修改现有分区或数据。
+    pub async fn mount_async<D: AsyncBlockDevice512>(dev: &mut D) -> Result<Self, Fat32Error> {
+        let mut sec = [0u8; SECTOR_SIZE];
+        dev.read_sector(0, &mut sec)
+            .await
+            .map_err(|_| Fat32Error::Io)?;
+        if sec[510] != 0x55 || sec[511] != 0xAA {
+            return Err(Fat32Error::InvalidBootSector);
+        }
+
+        let direct_err = match parse_bpb(&sec, 0) {
+            Ok((mut vol, fsinfo_rel)) => {
+                if let Some(hint) = read_fsinfo_hint_async(dev, &vol, fsinfo_rel, &mut sec).await {
+                    vol.next_free_hint = hint;
+                }
+                return Ok(vol);
+            }
+            Err(e) => e,
+        };
+
+        let mut saw_partition = false;
+        let mut fat_part_lba: Option<u32> = None;
+        for idx in 0..4usize {
+            let base = 446 + idx * 16;
+            let part_type = sec[base + 4];
+            let start_lba = u32::from_le_bytes([
+                sec[base + 8],
+                sec[base + 9],
+                sec[base + 10],
+                sec[base + 11],
+            ]);
+            let part_sectors = u32::from_le_bytes([
+                sec[base + 12],
+                sec[base + 13],
+                sec[base + 14],
+                sec[base + 15],
+            ]);
+            if part_type != 0 && start_lba != 0 && part_sectors != 0 {
+                saw_partition = true;
+            }
+            if (part_type == 0x0B || part_type == 0x0C) && start_lba != 0 && part_sectors != 0 {
+                fat_part_lba = Some(start_lba);
+                break;
+            }
+        }
+
+        if let Some(start_lba) = fat_part_lba {
+            dev.read_sector(start_lba, &mut sec)
+                .await
+                .map_err(|_| Fat32Error::Io)?;
+            let (mut vol, fsinfo_rel) = parse_bpb(&sec, start_lba)?;
+            if let Some(hint) = read_fsinfo_hint_async(dev, &vol, fsinfo_rel, &mut sec).await {
+                vol.next_free_hint = hint;
+            }
+            return Ok(vol);
+        }
+
+        if saw_partition || direct_err == Fat32Error::NotFat32 {
+            Err(Fat32Error::NotFat32)
+        } else {
+            Err(Fat32Error::InvalidBootSector)
+        }
+    }
+
+    /// 异步查找或创建子目录 `name83`（复用标准 `.` 与 `..` 目录项编码）
+    pub async fn ensure_dir_async<D: AsyncBlockDevice512, N: FatName83>(
+        &mut self,
+        dev: &mut D,
+        parent_cluster: u32,
+        name83: N,
+    ) -> Result<u32, Fat32Error> {
+        let target = name83.to_83()?;
+        let scan = self.scan_dir_async(dev, parent_cluster, Some(&target)).await?;
+        if let Some(loc) = scan.found {
+            if (loc.attr & ATTR_DIRECTORY) != 0 {
+                return Ok(loc.first_cluster);
+            }
+            return Err(Fat32Error::AlreadyExists);
+        }
+
+        let (slot_lba, slot_off) = self.ensure_free_dir_slot_async(dev, scan).await?;
+        let new_dir_clus = self.alloc_cluster_async(dev).await?;
+        self.zero_cluster_async(dev, new_dir_clus).await?;
+
+        let dir_lba = self.cluster_to_lba(new_dir_clus).ok_or(Fat32Error::Io)?;
+        {
+            let mut dot_sec = [0u8; SECTOR_SIZE];
+            encode_dir_entry(
+                &mut dot_sec[0..32],
+                b".          ",
+                ATTR_DIRECTORY,
+                new_dir_clus,
+                0,
+            );
+            let dotdot_clus = if parent_cluster == self.root_cluster {
+                0
+            } else {
+                parent_cluster
+            };
+            encode_dir_entry(
+                &mut dot_sec[32..64],
+                b"..         ",
+                ATTR_DIRECTORY,
+                dotdot_clus,
+                0,
+            );
+            dev.write_sector(dir_lba, &dot_sec)
+                .await
+                .map_err(|_| Fat32Error::Io)?;
+        }
+
+        self.write_dir_entry_at_async(
+            dev,
+            slot_lba,
+            slot_off,
+            &target,
+            ATTR_DIRECTORY,
+            new_dir_clus,
+            0,
+        )
+        .await?;
+        Ok(new_dir_clus)
+    }
+
+    /// 异步扫描 `/APM/LOGS` 中已有 `NNNNNNNN.BIN`，返回下一个递增序号与 8.3 文件名
+    pub async fn next_log_filename_async<D: AsyncBlockDevice512>(
+        &self,
+        dev: &mut D,
+        logs_cluster: u32,
+    ) -> Result<(u32, [u8; 11]), Fat32Error> {
+        let mut max_num = 0u32;
+        let mut cur = logs_cluster;
+        let mut steps = 0u32;
+        let mut sec = [0u8; SECTOR_SIZE];
+
+        loop {
+            if steps >= self.total_clusters {
+                break;
+            }
+            steps += 1;
+            let base_lba = self.cluster_to_lba(cur).ok_or(Fat32Error::Io)?;
+            let mut hit_end = false;
+
+            for s in 0..self.sectors_per_cluster as u32 {
+                dev.read_sector(base_lba + s, &mut sec)
+                    .await
+                    .map_err(|_| Fat32Error::Io)?;
+                for i in 0..DIR_ENTRIES_PER_SECTOR {
+                    let off = i * DIR_ENTRY_SIZE;
+                    let first = sec[off];
+                    if first == 0x00 {
+                        hit_end = true;
+                        break;
+                    }
+                    if first == 0xE5 {
+                        continue;
+                    }
+                    let attr = sec[off + 11];
+                    if (attr & ATTR_LONG_NAME_MASK) == ATTR_LONG_NAME
+                        || (attr & ATTR_VOLUME_ID) != 0
+                        || (attr & ATTR_DIRECTORY) != 0
+                    {
+                        continue;
+                    }
+                    let mut raw_name = [0u8; 11];
+                    raw_name.copy_from_slice(&sec[off..off + 11]);
+                    if let Some(n) = parse_log_filename_83(&raw_name) {
+                        if n > max_num {
+                            max_num = n;
+                        }
+                    }
+                }
+                if hit_end {
+                    break;
+                }
+            }
+
+            if hit_end {
+                break;
+            }
+            let next = self.read_fat_entry_async(dev, cur, &mut sec).await?;
+            if !self.is_valid_next_cluster(next) {
+                break;
+            }
+            cur = next;
+        }
+
+        if max_num >= 99_999_999 {
+            return Err(Fat32Error::NoSpace);
+        }
+        let next_num = max_num + 1;
+        Ok((next_num, format_log_filename_83(next_num)))
+    }
+
+    /// 异步创建空文件（用于新建 `/APM/LOGS/NNNNNNNN.BIN` 黑匣子会话，不破坏卡上其他文件）
+    pub async fn create_empty_file_async<D: AsyncBlockDevice512, N: FatName83>(
+        &mut self,
+        dev: &mut D,
+        dir_cluster: u32,
+        name83: N,
+    ) -> Result<Fat32FileHandle, Fat32Error> {
+        let target = name83.to_83()?;
+        let scan = self.scan_dir_async(dev, dir_cluster, Some(&target)).await?;
+        let (slot_lba, slot_off) = if let Some(loc) = scan.found {
+            if (loc.attr & ATTR_DIRECTORY) != 0 {
+                return Err(Fat32Error::AlreadyExists);
+            }
+            if loc.first_cluster >= 2 {
+                self.free_cluster_chain_async(dev, loc.first_cluster).await?;
+            }
+            (loc.lba, loc.offset)
+        } else {
+            self.ensure_free_dir_slot_async(dev, scan).await?
+        };
+
+        self.write_dir_entry_at_async(dev, slot_lba, slot_off, &target, ATTR_ARCHIVE, 0, 0)
+            .await?;
+
+        Ok(Fat32FileHandle {
+            dir_entry_lba: slot_lba,
+            dir_entry_offset: slot_off,
+            first_cluster: 0,
+            current_cluster: 0,
+            file_size: 0,
+        })
+    }
+
+    /// 异步追加一个 512 字节对齐扇区至已打开的日志句柄：
+    /// - 首次分配首簇或跨簇时自动更新双份 FAT；
+    /// - 首次写入或 `flush_dir == true` 时同步刷新目录项中的 `first_cluster` 与 `file_size`（减少目录扇区擦写磨损）。
+    pub async fn append_sector_async<D: AsyncBlockDevice512>(
+        &mut self,
+        dev: &mut D,
+        file: &mut Fat32FileHandle,
+        sector: &[u8; 512],
+        flush_dir: bool,
+    ) -> Result<(), Fat32Error> {
+        if !file.file_size.is_multiple_of(SECTOR_SIZE as u32) {
+            return Err(Fat32Error::Io);
+        }
+        if file.file_size.checked_add(SECTOR_SIZE as u32).is_none() {
+            return Err(Fat32Error::FileTooLarge);
+        }
+
+        let bytes_per_clus = self.bytes_per_cluster();
+        let offset_in_clus = file.file_size % bytes_per_clus;
+        let mut allocated_first = false;
+
+        if file.first_cluster == 0 || offset_in_clus == 0 {
+            let new_clus = self.alloc_cluster_async(dev).await?;
+            if file.first_cluster == 0 {
+                file.first_cluster = new_clus;
+                file.current_cluster = new_clus;
+                allocated_first = true;
+            } else {
+                if let Err(e) = self
+                    .write_fat_entry_async(dev, file.current_cluster, new_clus)
+                    .await
+                {
+                    let _ = self.free_cluster_chain_async(dev, new_clus).await;
+                    return Err(e);
+                }
+                file.current_cluster = new_clus;
+            }
+        }
+
+        let base_lba = self
+            .cluster_to_lba(file.current_cluster)
+            .ok_or(Fat32Error::Io)?;
+        let sec_in_clus = (file.file_size % bytes_per_clus) / (SECTOR_SIZE as u32);
+        dev.write_sector(base_lba + sec_in_clus, sector)
+            .await
+            .map_err(|_| Fat32Error::Io)?;
+        file.file_size += SECTOR_SIZE as u32;
+
+        if allocated_first || flush_dir {
+            self.sync_file_async(dev, file).await?;
+        }
+        Ok(())
+    }
+
+    /// 异步将当前文件句柄的 `first_cluster` 与 `file_size` 刷盘至父目录项
+    pub async fn sync_file_async<D: AsyncBlockDevice512>(
+        &self,
+        dev: &mut D,
+        file: &Fat32FileHandle,
+    ) -> Result<(), Fat32Error> {
+        let mut sec = [0u8; SECTOR_SIZE];
+        dev.read_sector(file.dir_entry_lba, &mut sec)
+            .await
+            .map_err(|_| Fat32Error::Io)?;
+        let off = file.dir_entry_offset as usize;
+        let clus = file.first_cluster & FAT32_MASK;
+        sec[off + 20..off + 22].copy_from_slice(&((clus >> 16) as u16).to_le_bytes());
+        sec[off + 26..off + 28].copy_from_slice(&((clus & 0xFFFF) as u16).to_le_bytes());
+        sec[off + 28..off + 32].copy_from_slice(&file.file_size.to_le_bytes());
+        dev.write_sector(file.dir_entry_lba, &sec)
+            .await
+            .map_err(|_| Fat32Error::Io)
+    }
+
+    /// 异步读取 `dir_cluster` 下文件 `name83` 全部内容至 `dst`（用于启动加载 `/APM/SCRIPTS/MAIN.WSM` 或回读自检）
+    pub async fn read_file_async<D: AsyncBlockDevice512, N: FatName83>(
+        &self,
+        dev: &mut D,
+        dir_cluster: u32,
+        name83: N,
+        dst: &mut [u8],
+    ) -> Result<usize, Fat32Error> {
+        let target = name83.to_83()?;
+        let scan = self.scan_dir_async(dev, dir_cluster, Some(&target)).await?;
+        let loc = scan.found.ok_or(Fat32Error::NotFound)?;
+        if (loc.attr & ATTR_DIRECTORY) != 0 {
+            return Err(Fat32Error::NotFound);
+        }
+
+        let file_size = loc.file_size as usize;
+        if file_size == 0 {
+            return Ok(0);
+        }
+        if file_size > dst.len() {
+            return Err(Fat32Error::FileTooLarge);
+        }
+
+        let mut cur = loc.first_cluster;
+        let mut copied = 0usize;
+        let mut steps = 0u32;
+        let mut sec_buf = [0u8; SECTOR_SIZE];
+
+        while copied < file_size {
+            if steps >= self.total_clusters {
+                return Err(Fat32Error::Io);
+            }
+            steps += 1;
+            let base_lba = self.cluster_to_lba(cur).ok_or(Fat32Error::Io)?;
+            for s in 0..self.sectors_per_cluster as u32 {
+                if copied >= file_size {
+                    break;
+                }
+                dev.read_sector(base_lba + s, &mut sec_buf)
+                    .await
+                    .map_err(|_| Fat32Error::Io)?;
+                let n = (file_size - copied).min(SECTOR_SIZE);
+                dst[copied..copied + n].copy_from_slice(&sec_buf[..n]);
+                copied += n;
+            }
+            if copied >= file_size {
+                break;
+            }
+            let next = self.read_fat_entry_async(dev, cur, &mut sec_buf).await?;
+            if !self.is_valid_next_cluster(next) {
+                return Err(Fat32Error::Io);
+            }
+            cur = next;
+        }
+
+        Ok(file_size)
+    }
+
+    async fn read_fat_entry_async<D: AsyncBlockDevice512>(
+        &self,
+        dev: &mut D,
+        cluster: u32,
+        sec: &mut [u8; SECTOR_SIZE],
+    ) -> Result<u32, Fat32Error> {
+        let fat_sector = self.fat_start_lba + (cluster / FAT_ENTRIES_PER_SECTOR);
+        let offset = ((cluster % FAT_ENTRIES_PER_SECTOR) as usize) * 4;
+        dev.read_sector(fat_sector, sec)
+            .await
+            .map_err(|_| Fat32Error::Io)?;
+        let raw = u32::from_le_bytes([
+            sec[offset],
+            sec[offset + 1],
+            sec[offset + 2],
+            sec[offset + 3],
+        ]);
+        Ok(raw & FAT32_MASK)
+    }
+
+    async fn write_fat_entry_async<D: AsyncBlockDevice512>(
+        &self,
+        dev: &mut D,
+        cluster: u32,
+        value: u32,
+    ) -> Result<(), Fat32Error> {
+        let sector_rel = cluster / FAT_ENTRIES_PER_SECTOR;
+        let offset = ((cluster % FAT_ENTRIES_PER_SECTOR) as usize) * 4;
+        let mut sec = [0u8; SECTOR_SIZE];
+
+        for fat_idx in 0..self.num_fats as u32 {
+            let lba = self.fat_start_lba + fat_idx * self.fat_size_sectors + sector_rel;
+            dev.read_sector(lba, &mut sec)
+                .await
+                .map_err(|_| Fat32Error::Io)?;
+            let existing = u32::from_le_bytes([
+                sec[offset],
+                sec[offset + 1],
+                sec[offset + 2],
+                sec[offset + 3],
+            ]);
+            let merged = (existing & !FAT32_MASK) | (value & FAT32_MASK);
+            sec[offset..offset + 4].copy_from_slice(&merged.to_le_bytes());
+            dev.write_sector(lba, &sec)
+                .await
+                .map_err(|_| Fat32Error::Io)?;
+        }
+        Ok(())
+    }
+
+    async fn alloc_cluster_async<D: AsyncBlockDevice512>(
+        &mut self,
+        dev: &mut D,
+    ) -> Result<u32, Fat32Error> {
+        let max_cluster = 2u32.saturating_add(self.total_clusters);
+        if max_cluster <= 2 {
+            return Err(Fat32Error::NoSpace);
+        }
+        let start = self.next_free_hint.clamp(2, max_cluster - 1);
+        let ranges = [(start, max_cluster), (2, start)];
+        let mut found: Option<u32> = None;
+
+        {
+            let mut fat_sec = [0u8; SECTOR_SIZE];
+            let mut cached_sector: Option<u32> = None;
+
+            'outer: for (lo, hi) in ranges {
+                let mut c = lo;
+                while c < hi {
+                    let sector_rel = c / FAT_ENTRIES_PER_SECTOR;
+                    if cached_sector != Some(sector_rel) {
+                        dev.read_sector(self.fat_start_lba + sector_rel, &mut fat_sec)
+                            .await
+                            .map_err(|_| Fat32Error::Io)?;
+                        cached_sector = Some(sector_rel);
+                    }
+                    let off = ((c % FAT_ENTRIES_PER_SECTOR) as usize) * 4;
+                    let raw = u32::from_le_bytes([
+                        fat_sec[off],
+                        fat_sec[off + 1],
+                        fat_sec[off + 2],
+                        fat_sec[off + 3],
+                    ]);
+                    if (raw & FAT32_MASK) == 0 {
+                        found = Some(c);
+                        break 'outer;
+                    }
+                    c += 1;
+                }
+            }
+        }
+
+        if let Some(c) = found {
+            self.write_fat_entry_async(dev, c, FAT32_EOC).await?;
+            self.next_free_hint = if c + 1 < max_cluster { c + 1 } else { 2 };
+            Ok(c)
+        } else {
+            Err(Fat32Error::NoSpace)
+        }
+    }
+
+    async fn free_cluster_chain_async<D: AsyncBlockDevice512>(
+        &mut self,
+        dev: &mut D,
+        start_cluster: u32,
+    ) -> Result<(), Fat32Error> {
+        let max_cluster = 2u32.saturating_add(self.total_clusters);
+        let mut cur = start_cluster;
+        let mut steps = 0u32;
+
+        while cur >= 2 && cur < max_cluster && steps < self.total_clusters {
+            steps += 1;
+            let next = {
+                let mut sec = [0u8; SECTOR_SIZE];
+                self.read_fat_entry_async(dev, cur, &mut sec).await?
+            };
+            self.write_fat_entry_async(dev, cur, 0).await?;
+            if cur < self.next_free_hint {
+                self.next_free_hint = cur;
+            }
+            if !self.is_valid_next_cluster(next) {
+                break;
+            }
+            cur = next;
+        }
+        Ok(())
+    }
+
+    async fn zero_cluster_async<D: AsyncBlockDevice512>(
+        &self,
+        dev: &mut D,
+        cluster: u32,
+    ) -> Result<(), Fat32Error> {
+        let base_lba = self.cluster_to_lba(cluster).ok_or(Fat32Error::Io)?;
+        let zero = [0u8; SECTOR_SIZE];
+        for s in 0..self.sectors_per_cluster as u32 {
+            dev.write_sector(base_lba + s, &zero)
+                .await
+                .map_err(|_| Fat32Error::Io)?;
+        }
+        Ok(())
+    }
+
+    async fn scan_dir_async<D: AsyncBlockDevice512>(
+        &self,
+        dev: &mut D,
+        dir_cluster: u32,
+        target: Option<&[u8; 11]>,
+    ) -> Result<DirScanResult, Fat32Error> {
+        let mut cur = dir_cluster;
+        let mut last_cluster = dir_cluster;
+        let mut free_slot: Option<(u32, u16)> = None;
+        let mut steps = 0u32;
+        let mut sec = [0u8; SECTOR_SIZE];
+
+        loop {
+            if steps >= self.total_clusters {
+                break;
+            }
+            steps += 1;
+            last_cluster = cur;
+            let base_lba = self.cluster_to_lba(cur).ok_or(Fat32Error::Io)?;
+
+            for s in 0..self.sectors_per_cluster as u32 {
+                let lba = base_lba + s;
+                dev.read_sector(lba, &mut sec)
+                    .await
+                    .map_err(|_| Fat32Error::Io)?;
+                for i in 0..DIR_ENTRIES_PER_SECTOR {
+                    let off = i * DIR_ENTRY_SIZE;
+                    let first = sec[off];
+                    if first == 0x00 {
+                        if free_slot.is_none() {
+                            free_slot = Some((lba, off as u16));
+                        }
+                        return Ok(DirScanResult {
+                            found: None,
+                            free_slot,
+                            last_cluster,
+                        });
+                    }
+                    if first == 0xE5 {
+                        if free_slot.is_none() {
+                            free_slot = Some((lba, off as u16));
+                        }
+                        continue;
+                    }
+                    let attr = sec[off + 11];
+                    if (attr & ATTR_LONG_NAME_MASK) == ATTR_LONG_NAME
+                        || (attr & ATTR_VOLUME_ID) != 0
+                    {
+                        continue;
+                    }
+                    if let Some(name) = target {
+                        if &sec[off..off + 11] == name {
+                            let hi = u16::from_le_bytes([sec[off + 20], sec[off + 21]]) as u32;
+                            let lo = u16::from_le_bytes([sec[off + 26], sec[off + 27]]) as u32;
+                            let file_size = u32::from_le_bytes([
+                                sec[off + 28],
+                                sec[off + 29],
+                                sec[off + 30],
+                                sec[off + 31],
+                            ]);
+                            return Ok(DirScanResult {
+                                found: Some(DirEntryLoc {
+                                    lba,
+                                    offset: off as u16,
+                                    attr,
+                                    first_cluster: ((hi << 16) | lo) & FAT32_MASK,
+                                    file_size,
+                                }),
+                                free_slot,
+                                last_cluster,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let next = self.read_fat_entry_async(dev, cur, &mut sec).await?;
+            if !self.is_valid_next_cluster(next) {
+                break;
+            }
+            cur = next;
+        }
+
+        Ok(DirScanResult {
+            found: None,
+            free_slot,
+            last_cluster,
+        })
+    }
+
+    async fn ensure_free_dir_slot_async<D: AsyncBlockDevice512>(
+        &mut self,
+        dev: &mut D,
+        scan: DirScanResult,
+    ) -> Result<(u32, u16), Fat32Error> {
+        if let Some(slot) = scan.free_slot {
+            return Ok(slot);
+        }
+        let new_clus = self.alloc_cluster_async(dev).await?;
+        self.zero_cluster_async(dev, new_clus).await?;
+        self.write_fat_entry_async(dev, scan.last_cluster, new_clus)
+            .await?;
+        let lba = self.cluster_to_lba(new_clus).ok_or(Fat32Error::Io)?;
+        Ok((lba, 0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_dir_entry_at_async<D: AsyncBlockDevice512>(
+        &self,
+        dev: &mut D,
+        lba: u32,
+        offset: u16,
+        name83: &[u8; 11],
+        attr: u8,
+        first_cluster: u32,
+        file_size: u32,
+    ) -> Result<(), Fat32Error> {
+        let mut sec = [0u8; SECTOR_SIZE];
+        dev.read_sector(lba, &mut sec)
+            .await
+            .map_err(|_| Fat32Error::Io)?;
+        let off = offset as usize;
+        encode_dir_entry(
+            &mut sec[off..off + DIR_ENTRY_SIZE],
+            name83,
+            attr,
+            first_cluster,
+            file_size,
+        );
+        dev.write_sector(lba, &sec)
+            .await
+            .map_err(|_| Fat32Error::Io)
+    }
 }
 
 fn encode_dir_entry(
@@ -1005,7 +1664,54 @@ fn encode_dir_entry(
     slot[28..32].copy_from_slice(&file_size.to_le_bytes());
 }
 
-fn parse_bpb(sector: &[u8; SECTOR_SIZE], partition_lba: u32) -> Result<Fat32Volume, Fat32Error> {
+fn parse_fsinfo_next_free(sector: &[u8; SECTOR_SIZE], total_clusters: u32) -> Option<u32> {
+    let lead = u32::from_le_bytes([sector[0], sector[1], sector[2], sector[3]]);
+    let struc = u32::from_le_bytes([sector[484], sector[485], sector[486], sector[487]]);
+    let trail = u32::from_le_bytes([sector[508], sector[509], sector[510], sector[511]]);
+    if lead != 0x4161_5252 || struc != 0x6141_7272 || trail != 0xAA55_0000 {
+        return None;
+    }
+    let hint = u32::from_le_bytes([sector[492], sector[493], sector[494], sector[495]]);
+    let max_cluster = 2u32.saturating_add(total_clusters);
+    if hint >= 2 && hint < max_cluster {
+        Some(hint)
+    } else {
+        None
+    }
+}
+
+fn read_fsinfo_hint_sync<D: BlockDevice512>(
+    dev: &mut D,
+    vol: &Fat32Volume,
+    fsinfo_rel: u16,
+) -> Option<u32> {
+    if fsinfo_rel == 0 || fsinfo_rel >= vol.reserved_sectors {
+        return None;
+    }
+    let mut sec = [0u8; SECTOR_SIZE];
+    let lba = vol.partition_lba.checked_add(fsinfo_rel as u32)?;
+    dev.read_sector(lba, &mut sec).ok()?;
+    parse_fsinfo_next_free(&sec, vol.total_clusters)
+}
+
+async fn read_fsinfo_hint_async<D: AsyncBlockDevice512>(
+    dev: &mut D,
+    vol: &Fat32Volume,
+    fsinfo_rel: u16,
+    sec: &mut [u8; SECTOR_SIZE],
+) -> Option<u32> {
+    if fsinfo_rel == 0 || fsinfo_rel >= vol.reserved_sectors {
+        return None;
+    }
+    let lba = vol.partition_lba.checked_add(fsinfo_rel as u32)?;
+    dev.read_sector(lba, sec).await.ok()?;
+    parse_fsinfo_next_free(sec, vol.total_clusters)
+}
+
+fn parse_bpb(
+    sector: &[u8; SECTOR_SIZE],
+    partition_lba: u32,
+) -> Result<(Fat32Volume, u16), Fat32Error> {
     if sector[510] != 0x55 || sector[511] != 0xAA {
         return Err(Fat32Error::InvalidBootSector);
     }
@@ -1024,6 +1730,7 @@ fn parse_bpb(sector: &[u8; SECTOR_SIZE], partition_lba: u32) -> Result<Fat32Volu
     let fat_size_32 = u32::from_le_bytes([sector[36], sector[37], sector[38], sector[39]]);
     let root_cluster =
         u32::from_le_bytes([sector[44], sector[45], sector[46], sector[47]]) & FAT32_MASK;
+    let fsinfo_sector = u16::from_le_bytes([sector[48], sector[49]]);
 
     if bytes_per_sector != SECTOR_SIZE as u16
         || sectors_per_cluster == 0
@@ -1069,19 +1776,22 @@ fn parse_bpb(sector: &[u8; SECTOR_SIZE], partition_lba: u32) -> Result<Fat32Volu
         .checked_add(data_offset)
         .ok_or(Fat32Error::InvalidBootSector)?;
 
-    Ok(Fat32Volume {
-        partition_lba,
-        sectors_per_cluster,
-        reserved_sectors,
-        num_fats,
-        fat_size_sectors: fat_size_32,
-        total_sectors,
-        root_cluster,
-        fat_start_lba,
-        data_start_lba,
-        total_clusters,
-        next_free_hint: 2,
-    })
+    Ok((
+        Fat32Volume {
+            partition_lba,
+            sectors_per_cluster,
+            reserved_sectors,
+            num_fats,
+            fat_size_sectors: fat_size_32,
+            total_sectors,
+            root_cluster,
+            fat_start_lba,
+            data_start_lba,
+            total_clusters,
+            next_free_hint: 2,
+        },
+        fsinfo_sector,
+    ))
 }
 
 /// 在块设备 LBA 0 起构建标准兼容的精简 FAT32 卷（含 BPB、备份引导扇区、FSInfo、双 FAT 镜像与根簇）。
@@ -1468,5 +2178,98 @@ mod tests {
                 .unwrap();
             assert_eq!(fat_a, fat_b);
         }
+    }
+
+    struct AsyncMemDisk<'a, const SECTORS: usize>(&'a mut MemDisk<SECTORS>);
+
+    impl<const SECTORS: usize> AsyncBlockDevice512 for AsyncMemDisk<'_, SECTORS> {
+        type Error = ();
+
+        async fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), Self::Error> {
+            BlockDevice512::read_sector(self.0, lba, buf)
+        }
+
+        async fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), Self::Error> {
+            BlockDevice512::write_sector(self.0, lba, buf)
+        }
+    }
+
+    fn block_on_ready<F: core::future::Future>(fut: F) -> F::Output {
+        use core::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = core::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("in-memory async disk future unexpectedly returned Pending"),
+        }
+    }
+
+    #[test]
+    fn fat32_async_mbr_mount_and_streaming_log_roundtrip() {
+        let mut raw_disk: MemDisk<256> = MemDisk::new();
+        let part_start = 32u32;
+        let part_sectors = 224u32;
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = 0x0C;
+        mbr[446 + 8..446 + 12].copy_from_slice(&part_start.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&part_sectors.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        raw_disk.write_sector(0, &mbr).unwrap();
+        format_minimal_fat32_at(&mut raw_disk, part_start, part_sectors).unwrap();
+
+        let mut disk = AsyncMemDisk(&mut raw_disk);
+        block_on_ready(async {
+            let mut vol = Fat32Volume::mount_async(&mut disk).await.unwrap();
+            assert_eq!(vol.partition_lba(), part_start);
+            assert_eq!(vol.next_free_hint, 3); // FSInfo hint honored
+
+            let apm = vol
+                .ensure_dir_async(&mut disk, vol.root_cluster(), "APM")
+                .await
+                .unwrap();
+            let logs = vol.ensure_dir_async(&mut disk, apm, "LOGS").await.unwrap();
+            let (num, name) = vol.next_log_filename_async(&mut disk, logs).await.unwrap();
+            assert_eq!(num, 1);
+
+            let mut handle = vol
+                .create_empty_file_async(&mut disk, logs, name)
+                .await
+                .unwrap();
+
+            let mut expected = [0u8; 6 * 512];
+            for idx in 0..6usize {
+                let mut sec = [0u8; 512];
+                for (j, b) in sec.iter_mut().enumerate() {
+                    *b = ((idx * 37 + j * 5 + 3) & 0xFF) as u8;
+                }
+                if idx == 0 {
+                    sec[0..3].copy_from_slice(&[0xA3, 0x95, 0x80]);
+                }
+                expected[idx * 512..(idx + 1) * 512].copy_from_slice(&sec);
+                vol.append_sector_async(&mut disk, &mut handle, &sec, idx % 4 == 3)
+                    .await
+                    .unwrap();
+            }
+            vol.sync_file_async(&mut disk, &handle).await.unwrap();
+            assert_eq!(handle.file_size(), 6 * 512);
+
+            // Remount and verify file integrity + next log number
+            let remounted = Fat32Volume::mount_async(&mut disk).await.unwrap();
+            let mut readback = [0u8; 4096];
+            let n = remounted
+                .read_file_async(&mut disk, logs, "00000001.BIN", &mut readback)
+                .await
+                .unwrap();
+            assert_eq!(n, expected.len());
+            assert_eq!(&readback[..n], &expected[..]);
+
+            let (next_num, _) = remounted
+                .next_log_filename_async(&mut disk, logs)
+                .await
+                .unwrap();
+            assert_eq!(next_num, 2);
+        });
     }
 }

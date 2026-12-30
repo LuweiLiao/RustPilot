@@ -95,17 +95,80 @@ pub trait ControlAllocator {
     ) -> AllocationStatus;
 }
 
-/// 级联姿态-角速率 PID 控制器（抗积分饱和 + D 项一阶滤波，零堆分配）
-#[derive(Clone, Debug, Default)]
+/// 默认 ArduPilot 兼容电调解锁怠速（`MOT_SPIN_ARM` = 8%，对应 PWM ~1080 μs / DShot ~208）
+pub const DEFAULT_MOT_SPIN_ARM: f32 = 0.08;
+
+/// 默认 ArduPilot 兼容空中最小转速（`MOT_SPIN_MIN` = 12%，防止高机动时电机空中停转失步）
+pub const DEFAULT_MOT_SPIN_MIN: f32 = 0.12;
+
+/// 默认 4 kHz 内环 D 项低通滤波截止频率（对应 ArduPilot `ATC_RAT_RLL_FLTD = 20 Hz`）
+pub const DEFAULT_PID_D_LPF_HZ: f32 = 20.0;
+
+/// 对多旋翼已解锁电机输出施加 ArduPilot 风格的地面怠速与空中最小推力缩放：
+/// - 地面怠速（`collective_thrust < 0.05`）：所有电机平滑维持 `spin_arm` 怠速，避免机身在地面因倾斜打翻；
+/// - 空中飞行（`collective_thrust >= 0.05`）：将 `[0.0..=1.0]` 线性映射至 `[spin_min..=1.0]`，防止空中停桨失步。
+pub fn apply_multicopter_idle_scaling(
+    motor_count: usize,
+    collective_thrust: f32,
+    out_actuators: &mut [f32; 16],
+    spin_arm: f32,
+    spin_min: f32,
+) {
+    let n = motor_count.min(16);
+    let arm_idle = clamp_f32(spin_arm, 0.0, 0.30);
+    let min_fly = clamp_f32(spin_min.max(arm_idle), 0.0, 0.35);
+    if collective_thrust < 0.05 {
+        for slot in out_actuators.iter_mut().take(n) {
+            *slot = arm_idle;
+        }
+    } else {
+        let span = 1.0 - min_fly;
+        for slot in out_actuators.iter_mut().take(n) {
+            let v = clamp_f32(*slot, 0.0, 1.0);
+            *slot = min_fly + v * span;
+        }
+    }
+}
+
+/// 级联姿态-角速率 PID 控制器（抗积分饱和 + 4 kHz 专用 D 项一阶低通滤波 + 地面怠速防倾覆，零堆分配）
+#[derive(Clone, Debug)]
 pub struct CascadedPidController {
     rate_integrator: [f32; 3],
     prev_gyro: [f32; 3],
+    filtered_d: [f32; 3],
+    d_lpf_hz: f32,
     initialized: bool,
 }
 
+impl Default for CascadedPidController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CascadedPidController {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            rate_integrator: [0.0; 3],
+            prev_gyro: [0.0; 3],
+            filtered_d: [0.0; 3],
+            d_lpf_hz: DEFAULT_PID_D_LPF_HZ,
+            initialized: false,
+        }
+    }
+
+    /// 配置 D 项一阶低通滤波器截止频率（Hz，默认 20 Hz；4 kHz 内环必备以抑制高频微分噪声）
+    pub fn with_d_lpf_hz(mut self, hz: f32) -> Self {
+        self.d_lpf_hz = clamp_f32(hz, 5.0, 200.0);
+        self
+    }
+
+    pub const fn d_lpf_hz(&self) -> f32 {
+        self.d_lpf_hz
+    }
+
+    pub const fn rate_integrator(&self) -> [f32; 3] {
+        self.rate_integrator
     }
 }
 
@@ -113,6 +176,7 @@ impl InnerLoopController for CascadedPidController {
     fn reset(&mut self) {
         self.rate_integrator = [0.0; 3];
         self.prev_gyro = [0.0; 3];
+        self.filtered_d = [0.0; 3];
         self.initialized = false;
     }
 
@@ -126,6 +190,39 @@ impl InnerLoopController for CascadedPidController {
         prev_sat: AllocationStatus,
     ) -> ControlWrench {
         let dt = clamp_f32(dt_s, 1e-4, 0.05);
+        let gyro = imu.gyro.raw;
+
+        // 4 kHz 专用 D 项一阶低通系数 alpha = dt / (RC + dt)
+        let rc = 1.0 / (2.0 * core::f32::consts::PI * self.d_lpf_hz.max(5.0));
+        let d_alpha = clamp_f32(dt / (rc + dt), 0.001, 1.0);
+
+        for (i, &g) in gyro.iter().enumerate() {
+            let raw_d = if self.initialized {
+                (g - self.prev_gyro[i]) / dt
+            } else {
+                0.0
+            };
+            self.filtered_d[i] += d_alpha * (raw_d - self.filtered_d[i]);
+        }
+        self.prev_gyro = gyro;
+        self.initialized = true;
+
+        // 地面怠速抗积分饱和与防打翻保护：当总推力与前飞推力均低于起飞阈值时，
+        // 清零角速率积分并抑制姿态力矩输出，避免机身在斜坡地面解锁后剧烈倾覆。
+        let grounded_idle = target.collective_thrust < 0.05 && target.forward_thrust < 0.05;
+        if grounded_idle {
+            self.rate_integrator = [0.0; 3];
+            return ControlWrench {
+                force_body: [
+                    clamp_f32(target.forward_thrust, 0.0, 1.0),
+                    0.0,
+                    clamp_f32(target.collective_thrust, 0.0, 1.0),
+                ],
+                torque_body: [0.0; 3],
+                aux: [target.tilt_angle_rad, 0.0, 0.0, 0.0],
+            };
+        }
+
         let cur = state.att_b2n.to_euler();
 
         // 外环角度 P -> 目标角速率
@@ -136,35 +233,27 @@ impl InnerLoopController for CascadedPidController {
         let target_rates = [
             clamp_f32(roll_err * params.roll_angle_kp + target.target_rate_ff[0], -6.0, 6.0),
             clamp_f32(pitch_err * params.pitch_angle_kp + target.target_rate_ff[1], -6.0, 6.0),
-            clamp_f32(yaw_err * 3.0 + target.target_rate_ff[2], -4.0, 4.0),
+            clamp_f32(yaw_err * params.yaw_angle_kp + target.target_rate_ff[2], -4.0, 4.0),
         ];
 
-        let gyro = imu.gyro.raw;
         let kp = [params.roll_rate_kp, params.pitch_rate_kp, params.yaw_rate_kp];
-        let ki = [params.roll_rate_ki, params.pitch_rate_ki, 0.02];
-        let kd = [params.roll_rate_kd, params.pitch_rate_kd, 0.0];
+        let ki = [params.roll_rate_ki, params.pitch_rate_ki, params.yaw_rate_ki];
+        let kd = [params.roll_rate_kd, params.pitch_rate_kd, params.yaw_rate_kd];
         let sat = [prev_sat.roll_saturated, prev_sat.pitch_saturated, prev_sat.yaw_saturated];
 
         let mut torque = [0.0f32; 3];
         for i in 0..3 {
             let err = target_rates[i] - gyro[i];
-            if !sat[i] && target.collective_thrust > 0.05 {
+            if !sat[i] {
                 self.rate_integrator[i] =
                     clamp_f32(self.rate_integrator[i] + err * ki[i] * dt, -0.35, 0.35);
             }
-            let d_gyro = if self.initialized {
-                (gyro[i] - self.prev_gyro[i]) / dt
-            } else {
-                0.0
-            };
             torque[i] = clamp_f32(
-                kp[i] * err + self.rate_integrator[i] - kd[i] * d_gyro,
+                kp[i] * err + self.rate_integrator[i] - kd[i] * self.filtered_d[i],
                 -1.0,
                 1.0,
             );
         }
-        self.prev_gyro = gyro;
-        self.initialized = true;
 
         ControlWrench {
             force_body: [
@@ -324,5 +413,113 @@ mod tests {
         assert!(!st.yaw_saturated);
         assert!(out[3] > 0.1, "expected positive tail tilt servo deflection");
         assert!(out[2] > 0.5, "expected tail thrust cos(tilt) compensation");
+    }
+
+    #[test]
+    fn cascaded_pid_4khz_d_lpf_attenuates_noise_and_guards_ground_idle() {
+        use rp_bus::TimestampUs;
+        use rp_math::{Quat, Vec3};
+
+        let mut pid = CascadedPidController::new().with_d_lpf_hz(20.0);
+        let params = CoreParams::default();
+        let state = VehicleState {
+            att_b2n: Quat::from_euler(EulerRpy {
+                roll: 0.15,
+                pitch: -0.1,
+                yaw: 0.0,
+            }),
+            attitude_healthy: true,
+            ..Default::default()
+        };
+        let mut imu = ImuFiltered {
+            sample_time: TimestampUs(250),
+            gyro: Vec3::zero(),
+            accel: Vec3::new(0.0, 0.0, -9.80665),
+            ..Default::default()
+        };
+
+        // 1. 地面怠速（油门 < 5%）：无论机身是否倾斜，均清零积分并输出零力矩防止地面打翻
+        let idle_sp = AttitudeRateSetpoint {
+            collective_thrust: 0.02,
+            ..Default::default()
+        };
+        let w_idle = pid.update(
+            0.000_25,
+            &idle_sp,
+            &state,
+            &imu,
+            &params,
+            AllocationStatus::default(),
+        );
+        assert_eq!(w_idle.torque_body, [0.0; 3]);
+        assert_eq!(pid.rate_integrator(), [0.0; 3]);
+
+        // 2. 4 kHz 空中单拍 0.01 rad/s 陀螺毛刺：若无 D 滤波 raw_d = 40 rad/s^2 -> kd*40 = 0.144；
+        //    经 20 Hz 一阶低通后首拍 D 项被衰减至 ~3%（< 0.005）
+        let level_state = VehicleState {
+            att_b2n: Quat::identity(),
+            attitude_healthy: true,
+            ..Default::default()
+        };
+        let fly_sp = AttitudeRateSetpoint {
+            collective_thrust: 0.5,
+            ..Default::default()
+        };
+        // 先在静止角速率上稳态一拍
+        let _ = pid.update(
+            0.000_25,
+            &fly_sp,
+            &level_state,
+            &imu,
+            &params,
+            AllocationStatus::default(),
+        );
+        imu.gyro = Vec3::new(0.01, 0.0, 0.0);
+        let w_spike = pid.update(
+            0.000_25,
+            &fly_sp,
+            &level_state,
+            &imu,
+            &params,
+            AllocationStatus::default(),
+        );
+        // 含 P(0.00135) + 衰减后的 D(< 0.005)，总力矩幅值远小于未滤波时的 0.145
+        assert!(
+            w_spike.torque_body[0].abs() < 0.01,
+            "4kHz D-term LPF should strongly attenuate single-sample gyro spike, got {}",
+            w_spike.torque_body[0]
+        );
+    }
+
+    #[test]
+    fn multicopter_idle_scaling_enforces_spin_arm_and_spin_min() {
+        let mut out = [0.0f32; 16];
+        out[0..4].copy_from_slice(&[0.0, 0.25, 0.5, 1.0]);
+
+        // 地面怠速 -> 4 电机平齐维持 MOT_SPIN_ARM (0.08)
+        let mut ground = out;
+        apply_multicopter_idle_scaling(
+            4,
+            0.01,
+            &mut ground,
+            DEFAULT_MOT_SPIN_ARM,
+            DEFAULT_MOT_SPIN_MIN,
+        );
+        for v in &ground[0..4] {
+            assert!((*v - DEFAULT_MOT_SPIN_ARM).abs() < 1e-6);
+        }
+
+        // 空中 -> [0.0..=1.0] 线性映射至 [0.12..=1.0]
+        let mut air = out;
+        apply_multicopter_idle_scaling(
+            4,
+            0.40,
+            &mut air,
+            DEFAULT_MOT_SPIN_ARM,
+            DEFAULT_MOT_SPIN_MIN,
+        );
+        assert!((air[0] - DEFAULT_MOT_SPIN_MIN).abs() < 1e-6);
+        assert!((air[3] - 1.0).abs() < 1e-6);
+        assert!(air[1] > air[0] && air[2] > air[1] && air[3] > air[2]);
     }
 }

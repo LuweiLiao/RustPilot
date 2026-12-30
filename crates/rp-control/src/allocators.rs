@@ -624,6 +624,23 @@ impl DynamicAllocator {
         }
     }
 
+    /// 返回需要施加多旋翼地面怠速与空中最小推力缩放的主推进电机数量（固定翼/车船/潜器返回 0）
+    pub const fn multicopter_motor_count(&self) -> usize {
+        match self {
+            Self::QuadX(_) => 4,
+            Self::HexaX(_) => 6,
+            Self::OctoX(_) => 8,
+            Self::TiltTricopter(_) => 3,
+            Self::VtolQuadPlane(_) => 4,
+            Self::VtolTiltrotor(_) => 3,
+            Self::FixedWing(_)
+            | Self::Helicopter(_)
+            | Self::RoverBoat(_)
+            | Self::Submarine(_)
+            | Self::AntennaTracker(_) => 0,
+        }
+    }
+
     /// 返回 16 通道中哪些通道是双极性舵机/双向电调（`true`: `[-1..1]` -> 1000..2000 us 中立 1500；`false`: `[0..1]` -> 1000..2000 us）
     pub const fn bipolar_servo_mask(&self) -> [bool; 16] {
         match self {

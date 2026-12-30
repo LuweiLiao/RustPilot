@@ -132,6 +132,7 @@ pub fn configure_irq_priorities() {
     interrupt::FDCAN1_IT0.set_priority(PRIO_PERIPH_ASYNC);
     interrupt::FDCAN1_IT1.set_priority(PRIO_PERIPH_ASYNC);
     interrupt::USART1.set_priority(PRIO_PERIPH_ASYNC);
+    interrupt::USART2.set_priority(PRIO_PERIPH_ASYNC);
     interrupt::UART8.set_priority(PRIO_PERIPH_ASYNC);
 }
 
@@ -444,12 +445,15 @@ pub struct RtSnapshot {
     pub temp_c: f32,
     pub loop_count: u32,
     pub p2_loop_count: u32,
+    #[allow(dead_code)]
     pub active_imu: u8,
+    #[allow(dead_code)]
     pub imu_healthy_mask: u8,
     pub baro_ok: bool,
     pub mag_ok: bool,
     pub imu_healthy: bool,
     pub armed: bool,
+    #[allow(dead_code)]
     pub safety_engaged: bool,
     #[allow(dead_code)]
     pub motor_test_active: bool,
@@ -476,6 +480,7 @@ pub struct RtSnapshot {
     pub gps_groundspeed_mps: f32,
     pub rc_channels_us: [u16; 16],
     pub rc_rssi: u8,
+    pub rc_failsafe: bool,
     pub max_jitter_us: u32,
     pub p1_max_cpu_us: u32,
     pub max_exec_us: u32,
@@ -527,6 +532,7 @@ impl Default for RtSnapshot {
             gps_groundspeed_mps: 0.0,
             rc_channels_us: [1500; 16],
             rc_rssi: 0,
+            rc_failsafe: true,
             max_jitter_us: 0,
             p1_max_cpu_us: 0,
             max_exec_us: 0,
@@ -705,6 +711,7 @@ static RT_SNAPSHOT: CriticalSectionMutex<Cell<RtSnapshot>> =
         gps_groundspeed_mps: 0.0,
         rc_channels_us: [1500; 16],
         rc_rssi: 0,
+        rc_failsafe: true,
         max_jitter_us: 0,
         p1_max_cpu_us: 0,
         max_exec_us: 0,
@@ -826,6 +833,15 @@ pub fn publish_rc_input(rc: RcInput, ch_us: [u16; 16]) {
         let mut cur = c.get();
         cur.rc = rc;
         cur.rc_channels_us = ch_us;
+        c.set(cur);
+    });
+}
+
+#[inline]
+pub fn set_arm_request(arm: bool) {
+    RT_CTRL_IN.lock(|c| {
+        let mut cur = c.get();
+        cur.arm_request = arm;
         c.set(cur);
     });
 }
@@ -1459,6 +1475,16 @@ pub async fn p1_fast_control_task(
                         &ActuatorFeedback::default(),
                         &mut norm_out,
                     );
+                    let mc_motors = dtcm.allocator.multicopter_motor_count();
+                    if mc_motors > 0 {
+                        rp_control::apply_multicopter_idle_scaling(
+                            mc_motors,
+                            last_anchor.setpoint.collective_thrust,
+                            &mut norm_out,
+                            rp_control::DEFAULT_MOT_SPIN_ARM,
+                            rp_control::DEFAULT_MOT_SPIN_MIN,
+                        );
+                    }
                     let cmd = stage.build_armed_frame(now_ts, &norm_out, &bipolar_mask);
                     (ArmStage::Armed(stage), cmd)
                 }
@@ -1819,6 +1845,7 @@ pub async fn p2_eskf_fusion_task(
                 gps_groundspeed_mps: gnss.fix.ground_speed_mps,
                 rc_channels_us: ctrl_in.rc_channels_us,
                 rc_rssi: ctrl_in.rc.link_quality,
+                rc_failsafe: ctrl_in.rc.failsafe,
                 max_jitter_us: pkt.p1_max_jitter_us,
                 p1_max_cpu_us: pkt.p1_max_cpu_us,
                 max_exec_us: pkt.p1_max_wall_us,

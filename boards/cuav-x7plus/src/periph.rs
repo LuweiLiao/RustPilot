@@ -7,13 +7,15 @@
 //! - `osd_displayport_task`: `USART6` (`PG9/PG14`, 115.2 kbps) MSP DisplayPort OSD 10 Hz HUD 输出
 //! - `script_sandbox_task`: 零堆分配纯 Rust WebAssembly 1.0 燃料计费解释器（20 Hz）
 
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use embassy_futures::select::{select, Either};
 use embassy_stm32::can::{Can, Frame as StmCanFrame};
 use embassy_stm32::i2c::I2c;
 use embassy_stm32::mode::Blocking;
-use embassy_stm32::usart::{BufferedUartRx, Uart};
+use embassy_stm32::usart::{
+    BufferedUartRx, Config as UartConfig, DataBits, Parity, StopBits, Uart,
+};
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embedded_can::Id as EmbeddedCanId;
 use embedded_io_async::Read as AsyncRead;
@@ -42,9 +44,154 @@ use crate::rt_loop;
 pub static CAN_TX_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub static CAN_RX_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub static RC_FRAMES_RX: AtomicU32 = AtomicU32::new(0);
+pub static RC_RAW_BYTES: AtomicU32 = AtomicU32::new(0);
+/// 0=WAIT, 1=U8_SBUS_INV, 2=U8_SBUS_NORM, 3=U8_CRSF, 4=PB4_SBUS
+pub static RC_LINK_MODE: AtomicU8 = AtomicU8::new(0);
+pub static RC_FAILSAFE_ACTIVE: AtomicBool = AtomicBool::new(true);
+/// 最近一次任意入口（PB4 RCIN 或 UART8）收到非 Failsafe 合法 RC 帧的启动毫秒数（0 表示尚未收到）
+static RC_LAST_VALID_MS: AtomicU32 = AtomicU32::new(0);
 pub static GPS_FRAMES_RX: AtomicU32 = AtomicU32::new(0);
 pub static OSD_FRAMES_TX: AtomicU32 = AtomicU32::new(0);
 pub static COMPASS_I2C_KIND: AtomicU8 = AtomicU8::new(0); // 0=None, 1=IST8310, 2=QMC5883L
+
+pub fn rc_link_mode_str() -> &'static str {
+    match RC_LINK_MODE.load(Ordering::Relaxed) {
+        1 => "SBUS_INV",
+        2 => "SBUS_NORM",
+        3 => "CRSF",
+        4 => "PB4_SBUS",
+        _ => "WAIT",
+    }
+}
+
+/// 统一遥控摇杆解锁/上锁 + CH5 三段模式开关状态机（供 `PB4 RCIN` 与 `UART8` 共用）
+pub struct RcStickHandler {
+    arm_hold_start: Option<Instant>,
+    disarm_hold_start: Option<Instant>,
+    stick_arm_latched: bool,
+    stick_disarm_latched: bool,
+    last_ch5_bucket: Option<u8>,
+    pending_ch5_bucket: Option<u8>,
+    ch5_stable_cnt: u8,
+}
+
+impl RcStickHandler {
+    pub const fn new() -> Self {
+        Self {
+            arm_hold_start: None,
+            disarm_hold_start: None,
+            stick_arm_latched: false,
+            stick_disarm_latched: false,
+            last_ch5_bucket: None,
+            pending_ch5_bucket: None,
+            ch5_stable_cnt: 0,
+        }
+    }
+
+    pub fn update(&mut self, rc: &rp_bus::RcInput, ch_us: &[u16; 16], now_inst: Instant) {
+        if rc.failsafe {
+            self.arm_hold_start = None;
+            self.disarm_hold_start = None;
+            return;
+        }
+
+        // 1. 低油门 + 右满偏航持续 1.5 s => 解锁
+        if rc.throttle < 0.08 && rc.yaw > 0.80 {
+            self.disarm_hold_start = None;
+            self.stick_disarm_latched = false;
+            let start = *self.arm_hold_start.get_or_insert(now_inst);
+            if !self.stick_arm_latched
+                && now_inst.saturating_duration_since(start) >= Duration::from_millis(1500)
+            {
+                self.stick_arm_latched = true;
+                rt_loop::set_arm_request(true);
+            }
+        } else if rc.throttle < 0.08 && rc.yaw < -0.80 {
+            // 2. 低油门 + 左满偏航持续 1.5 s => 上锁
+            self.arm_hold_start = None;
+            self.stick_arm_latched = false;
+            let start = *self.disarm_hold_start.get_or_insert(now_inst);
+            if !self.stick_disarm_latched
+                && now_inst.saturating_duration_since(start) >= Duration::from_millis(1500)
+            {
+                self.stick_disarm_latched = true;
+                rt_loop::set_arm_request(false);
+            }
+        } else {
+            self.arm_hold_start = None;
+            self.disarm_hold_start = None;
+            self.stick_arm_latched = false;
+            self.stick_disarm_latched = false;
+        }
+
+        // 3. CH5 三段模式开关（防抖 4 帧后生效，仅在档位变化时触发）
+        let bkt = ch5_bucket(ch_us[4]);
+        match self.last_ch5_bucket {
+            None => {
+                self.last_ch5_bucket = Some(bkt);
+            }
+            Some(prev) if prev != bkt => {
+                if self.pending_ch5_bucket == Some(bkt) {
+                    self.ch5_stable_cnt = self.ch5_stable_cnt.saturating_add(1);
+                    if self.ch5_stable_cnt >= 4 {
+                        self.last_ch5_bucket = Some(bkt);
+                        self.pending_ch5_bucket = None;
+                        self.ch5_stable_cnt = 0;
+                        let snap = rt_loop::read_snapshot();
+                        let new_mode = match bkt {
+                            0 => FlightMode::Stabilize,
+                            1 => FlightMode::AltHold,
+                            _ => {
+                                if snap.gps_fix_type >= 3 {
+                                    FlightMode::Loiter
+                                } else {
+                                    FlightMode::AltHold
+                                }
+                            }
+                        };
+                        rt_loop::request_mode_switch(new_mode);
+                    }
+                } else {
+                    self.pending_ch5_bucket = Some(bkt);
+                    self.ch5_stable_cnt = 1;
+                }
+            }
+            _ => {
+                self.pending_ch5_bucket = None;
+                self.ch5_stable_cnt = 0;
+            }
+        }
+    }
+}
+
+/// 由 `PB4 RCIN` 或 `UART8` 任一通道解出合法帧后统一调用：刷新链路状态、发布至控制环并驱动摇杆逻辑
+pub fn on_valid_rc_frame(
+    mode_code: u8,
+    rc: rp_bus::RcInput,
+    ch_us: [u16; 16],
+    now_inst: Instant,
+    stick_handler: &mut RcStickHandler,
+) {
+    RC_LINK_MODE.store(mode_code, Ordering::Relaxed);
+    RC_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
+    RC_FAILSAFE_ACTIVE.store(rc.failsafe, Ordering::Relaxed);
+    if !rc.failsafe {
+        let ms = (now_inst.as_millis() as u32).max(1);
+        RC_LAST_VALID_MS.store(ms, Ordering::Relaxed);
+    }
+    rt_loop::publish_rc_input(rc, ch_us);
+    stick_handler.update(&rc, &ch_us, now_inst);
+}
+
+/// 统一检查全系统 RC 链路 500 ms 超时 Failsafe（防止空闲口覆盖活跃口状态）
+pub fn check_shared_rc_failsafe(now_inst: Instant) {
+    let last_ms = RC_LAST_VALID_MS.load(Ordering::Relaxed);
+    let now_ms = now_inst.as_millis() as u32;
+    if last_ms == 0 || now_ms.wrapping_sub(last_ms) > 500 {
+        RC_FAILSAFE_ACTIVE.store(true, Ordering::Relaxed);
+        rt_loop::mark_rc_failsafe();
+    }
+}
 
 pub static WASM_STEPS: AtomicU32 = AtomicU32::new(0);
 pub static WASM_LAST_FUEL: AtomicU32 = AtomicU32::new(0);
@@ -175,11 +322,98 @@ pub async fn i2c3_compass_task(
 }
 
 // ============================================================================
-// 2. UART8 遥控接收任务（CRSF/ELRS + SBUS 双协议 + 500ms Failsafe 看门狗）
+// 2. UART8 遥控接收任务（SBUS 100k 8E2 硬件反相自适应 + CRSF 420k + 摇杆解锁/模式切换）
 // ============================================================================
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RcProbeProfile {
+    SbusInverted,
+    SbusNormal,
+    Crsf,
+}
+
+impl RcProbeProfile {
+    const fn mode_code(self) -> u8 {
+        match self {
+            Self::SbusInverted => 1,
+            Self::SbusNormal => 2,
+            Self::Crsf => 3,
+        }
+    }
+
+    fn uart_config(self) -> UartConfig {
+        let mut cfg = UartConfig::default();
+        match self {
+            Self::SbusInverted => {
+                cfg.baudrate = 100_000;
+                cfg.data_bits = DataBits::DataBits8;
+                cfg.parity = Parity::ParityEven;
+                cfg.stop_bits = StopBits::STOP2;
+                cfg.invert_rx = true;
+            }
+            Self::SbusNormal => {
+                cfg.baudrate = 100_000;
+                cfg.data_bits = DataBits::DataBits8;
+                cfg.parity = Parity::ParityEven;
+                cfg.stop_bits = StopBits::STOP2;
+                cfg.invert_rx = false;
+            }
+            Self::Crsf => {
+                cfg.baudrate = 420_000;
+                cfg.data_bits = DataBits::DataBits8;
+                cfg.parity = Parity::ParityNone;
+                cfg.stop_bits = StopBits::STOP1;
+                cfg.invert_rx = false;
+            }
+        }
+        cfg
+    }
+}
+
+fn ch5_bucket(ch5_us: u16) -> u8 {
+    if ch5_us < 1250 {
+        0
+    } else if ch5_us <= 1750 {
+        1
+    } else {
+        2
+    }
+}
+
 #[embassy_executor::task]
-pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, use_sbus: bool) {
+pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, rc_protocols: u16) {
+    // 依据 ArduPilot RC_PROTOCOLS 构造探测序列（默认 1=ALL：优先 SBUS 反相 -> SBUS 正相 -> CRSF）
+    let mut profiles = [RcProbeProfile::SbusInverted; 3];
+    let mut profile_len = 0usize;
+    let allow_all = (rc_protocols & 0x01) != 0;
+    let allow_sbus = allow_all || (rc_protocols & 0x08) != 0;
+    let allow_crsf = allow_all || (rc_protocols & 0x200) != 0;
+    if allow_sbus {
+        profiles[profile_len] = RcProbeProfile::SbusInverted;
+        profile_len += 1;
+        profiles[profile_len] = RcProbeProfile::SbusNormal;
+        profile_len += 1;
+    }
+    if allow_crsf {
+        profiles[profile_len] = RcProbeProfile::Crsf;
+        profile_len += 1;
+    }
+    if profile_len == 0 {
+        profiles[0] = RcProbeProfile::SbusInverted;
+        profiles[1] = RcProbeProfile::SbusNormal;
+        profiles[2] = RcProbeProfile::Crsf;
+        profile_len = 3;
+    }
+
+    let mut prof_idx: usize = 0;
+    let mut active_prof = profiles[prof_idx];
+    let _ = rx.set_config(&active_prof.uart_config());
+    let mut locked = false;
+    let mut probe_valid_streak: u8 = 0;
+    let mut probe_started_at = Instant::now();
+    let mut last_valid_at: Option<Instant> = None;
+
+    let mut stick_handler = RcStickHandler::new();
     let mut crsf = CrsfParser::new();
     let mut sbus = SbusParser::new();
     let mut watchdog = RcFailsafeWatchdog::new(500_000);
@@ -188,27 +422,72 @@ pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, use_sbus: bool) {
     loop {
         match with_timeout(Duration::from_millis(100), rx.read(&mut buf)).await {
             Ok(Ok(n)) if n > 0 => {
-                let now = TimestampUs(Instant::now().as_micros());
+                RC_RAW_BYTES.fetch_add(n as u32, Ordering::Relaxed);
+                let now_inst = Instant::now();
+                let now = TimestampUs(now_inst.as_micros());
                 for &b in &buf[..n] {
-                    let parsed = if use_sbus {
-                        sbus.feed_byte(b, now).map(|rc| (rc, sbus.channels_us()))
-                    } else {
-                        crsf.feed_byte(b, now).map(|rc| (rc, crsf.channels_us()))
+                    let parsed = match active_prof {
+                        RcProbeProfile::SbusInverted | RcProbeProfile::SbusNormal => {
+                            sbus.feed_byte(b, now).map(|rc| (rc, sbus.channels_us()))
+                        }
+                        RcProbeProfile::Crsf => {
+                            crsf.feed_byte(b, now).map(|rc| (rc, crsf.channels_us()))
+                        }
                     };
                     if let Some((mut rc, ch_us)) = parsed {
+                        if !locked {
+                            probe_valid_streak = probe_valid_streak.saturating_add(1);
+                            if probe_valid_streak >= 3 {
+                                locked = true;
+                            } else {
+                                continue;
+                            }
+                        }
+                        last_valid_at = Some(now_inst);
                         watchdog.feed(&rc);
-                        watchdog.apply(&mut rc, now);
-                        RC_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
-                        rt_loop::publish_rc_input(rc, ch_us);
+                        let _ = watchdog.apply(&mut rc, now);
+                        on_valid_rc_frame(
+                            active_prof.mode_code(),
+                            rc,
+                            ch_us,
+                            now_inst,
+                            &mut stick_handler,
+                        );
                     }
                 }
             }
-            _ => {
-                let now = TimestampUs(Instant::now().as_micros());
-                if watchdog.is_failsafe(now) {
-                    rt_loop::mark_rc_failsafe();
-                }
+            _ => {}
+        }
+
+        let now_inst = Instant::now();
+        check_shared_rc_failsafe(now_inst);
+
+        // 未锁定时每 1200 ms 自动切换下一组极性/协议；已锁定但持续断联 > 10 s 后恢复扫描
+        let should_rotate = if !locked {
+            profile_len > 1
+                && now_inst.saturating_duration_since(probe_started_at)
+                    >= Duration::from_millis(1200)
+        } else if let Some(last_ok) = last_valid_at {
+            profile_len > 1
+                && now_inst.saturating_duration_since(last_ok) >= Duration::from_secs(10)
+        } else {
+            false
+        };
+
+        if should_rotate {
+            locked = false;
+            probe_valid_streak = 0;
+            if RC_LINK_MODE.load(Ordering::Relaxed) != 4 {
+                RC_LINK_MODE.store(0, Ordering::Relaxed);
             }
+            prof_idx = (prof_idx + 1) % profile_len;
+            active_prof = profiles[prof_idx];
+            sbus.reset();
+            crsf.reset();
+            let _ = rx.set_config(&active_prof.uart_config());
+            let mut drain = [0u8; 64];
+            let _ = with_timeout(Duration::from_millis(2), rx.read(&mut drain)).await;
+            probe_started_at = Instant::now();
         }
     }
 }

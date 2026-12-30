@@ -15,7 +15,8 @@ pub mod fat32;
 pub use blackbox::{BlackboxStore, SCRIPT_MAX_BYTES};
 pub use fat32::{
     format_83_name, format_log_filename_83, format_minimal_fat32, format_minimal_fat32_at,
-    parse_log_filename_83, BlockDevice512, Fat32Error, Fat32FileHandle, Fat32Volume, FatName83,
+    parse_log_filename_83, AsyncBlockDevice512, BlockDevice512, Fat32Error, Fat32FileHandle,
+    Fat32Volume, FatName83,
 };
 
 use rp_ap_compat::{

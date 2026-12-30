@@ -23,8 +23,8 @@ use rp_params::{crc32_ieee, CoreParams};
 
 use crate::DataFlashRing;
 
-/// SDMMC 512 字节扇区暂存环默认容量（8 个扇区 = 4096 字节）
-const SD_STAGE_CAP: usize = 4096;
+/// SDMMC 512 字节扇区暂存环默认容量（16 个扇区 = 8192 字节，覆盖开机头 + SD 卡挂载期零丢包）
+const SD_STAGE_CAP: usize = 8192;
 
 /// 虚拟文件 `/SYS/BOARD.TXT` 最大长度
 const BOARD_INFO_CAP: usize = 256;

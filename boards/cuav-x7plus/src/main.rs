@@ -24,6 +24,7 @@ mod periph;
 mod power_adc;
 #[allow(dead_code)]
 mod pwm;
+mod rcin_pb4;
 mod rt_loop;
 mod safety_buzzer;
 mod sdlog;
@@ -45,7 +46,10 @@ use embassy_stm32::rcc::{
 };
 use embassy_stm32::spi::{Config as SpiConfig, Mode as SpiMode, Phase, Polarity, Spi};
 use embassy_stm32::time::Hertz;
-use embassy_stm32::usart::{self, BufferedUart, Config as UartConfig, Uart};
+use embassy_stm32::usart::{
+    self, BufferedUart, BufferedUartRx, BufferedUartTx, Config as UartConfig, DataBits, Parity,
+    StopBits, Uart,
+};
 use embassy_stm32::usb::{Config as UsbDriverConfig, Driver as UsbDriver};
 use embassy_stm32::{bind_interrupts, peripherals, sdmmc, usb};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -55,6 +59,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, Sender as CdcSender, State as CdcState};
 use embassy_usb::{Builder as UsbBuilder, Config as UsbConfig};
+use embedded_io_async::{Read as AsyncIoRead, Write as AsyncIoWrite};
 use heapless::String;
 use static_cell::StaticCell;
 
@@ -111,6 +116,7 @@ bind_interrupts!(pub(crate) struct Irqs {
     FDCAN1_IT0 => can::IT0InterruptHandler<peripherals::FDCAN1>;
     FDCAN1_IT1 => can::IT1InterruptHandler<peripherals::FDCAN1>;
     USART1 => usart::BufferedInterruptHandler<peripherals::USART1>;
+    USART2 => usart::BufferedInterruptHandler<peripherals::USART2>;
     UART8 => usart::BufferedInterruptHandler<peripherals::UART8>;
 });
 
@@ -155,6 +161,9 @@ static FRAM_SAVE_SEQ: AtomicU32 = AtomicU32::new(0);
 static SD_MODE_CARD: AtomicBool = AtomicBool::new(false);
 static PENDING_PARAM_DUMP: AtomicBool = AtomicBool::new(false);
 static PENDING_PARAM_IDX: AtomicU8 = AtomicU8::new(0xFF);
+static TELEM1_PARAM_DUMP: AtomicBool = AtomicBool::new(false);
+static TELEM1_PARAM_IDX: AtomicU8 = AtomicU8::new(0xFF);
+static TELEM1_RX_FRAMES: AtomicU32 = AtomicU32::new(0);
 static PENDING_REBOOT_MODE: AtomicU8 = AtomicU8::new(0);
 static USB_RX_BYTES: AtomicU32 = AtomicU32::new(0);
 static USB_RX_FRAMES: AtomicU32 = AtomicU32::new(0);
@@ -194,7 +203,14 @@ struct MavReplyFrame {
     len: usize,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MavLinkSink {
+    Usb,
+    Telem1,
+}
+
 static MAV_REPLY_CH: Channel<CriticalSectionRawMutex, MavReplyFrame, 16> = Channel::new();
+static TELEM1_REPLY_CH: Channel<CriticalSectionRawMutex, MavReplyFrame, 8> = Channel::new();
 static REPLY_SEQ_COUNTER: AtomicU8 = AtomicU8::new(192);
 
 /// 供 `periph::script_sandbox_task` 零锁拷贝已上传的 `/APM/SCRIPTS/MAIN.WASM` 脚本字节
@@ -214,10 +230,22 @@ fn push_reply(buf: [u8; 280], len: usize) {
     let _ = MAV_REPLY_CH.try_send(MavReplyFrame { buf, len });
 }
 
+fn push_reply_to(sink: MavLinkSink, buf: [u8; 280], len: usize) {
+    match sink {
+        MavLinkSink::Usb => {
+            let _ = MAV_REPLY_CH.try_send(MavReplyFrame { buf, len });
+        }
+        MavLinkSink::Telem1 => {
+            let _ = TELEM1_REPLY_CH.try_send(MavReplyFrame { buf, len });
+        }
+    }
+}
+
 fn push_statustext(severity: u8, text: &str) {
     let mut buf = [0u8; 280];
     if let Some(n) = encode_statustext(1, 1, next_async_reply_seq(), severity, text, &mut buf) {
         push_reply(buf, n);
+        let _ = TELEM1_REPLY_CH.try_send(MavReplyFrame { buf, len: n });
     }
 }
 
@@ -692,12 +720,42 @@ async fn blackbox_sd_task(
     let mut session = sdlog::SdLogSession::init_default(&mut sdmmc).await;
     SD_MODE_CARD.store(session.is_sd_ready(), Ordering::Relaxed);
 
+    // 若成功挂载 FAT32 卡，立即刷出开机头（FMT/PARM/MSG）并尝试加载卡上 `/APM/SCRIPTS/MAIN.WSM`
+    if session.is_sd_ready() {
+        for _ in 0..16 {
+            let next_sec = {
+                let mut bb = BLACKBOX.lock().await;
+                let mut sec = [0u8; 512];
+                bb.drain_block_512(&mut sec).then_some(sec)
+            };
+            let Some(sec) = next_sec else {
+                break;
+            };
+            if !session.write_sector_512(&sec).await {
+                break;
+            }
+        }
+        session.sync_metadata_if_dirty().await;
+        SD_MODE_CARD.store(session.is_sd_ready(), Ordering::Relaxed);
+
+        let mut wasm_buf = [0u8; 4096];
+        if let Some(n) = session.try_read_boot_wasm_script(&mut wasm_buf).await {
+            if n >= 8 && &wasm_buf[0..4] == b"\0asm" {
+                let rev = {
+                    let mut bb = BLACKBOX.lock().await;
+                    let _ = bb.set_script_bytes(&wasm_buf[..n]);
+                    bb.script_revision()
+                };
+                periph::notify_wasm_hot_reload(rev);
+            }
+        }
+    }
+
     let mut sample_count: u32 = 0;
     loop {
         let s = rt_loop::recv_blackbox().await;
         sample_count = sample_count.wrapping_add(1);
 
-        let mut pending_sector: Option<[u8; 512]> = None;
         {
             let mut bb = BLACKBOX.lock().await;
             bb.log_att(s.time_us, 0.0, s.roll_deg, 0.0, s.pitch_deg, 0.0, s.yaw_deg);
@@ -715,18 +773,265 @@ async fn blackbox_sd_task(
                 );
                 bb.log_vibe(s.time_us, s.vibe_mps2, s.clip_count);
             }
-            if session.is_sd_ready() {
-                let mut sec = [0u8; 512];
-                if bb.drain_block_512(&mut sec) {
-                    pending_sector = Some(sec);
-                }
+            if !session.is_sd_ready() {
+                bb.clear_sd_stage();
             }
         }
-        if let Some(sec) = pending_sector {
-            let _ = session.write_sector_512(&sec).await;
+
+        if session.is_sd_ready() {
+            for _ in 0..4 {
+                let next_sec = {
+                    let mut bb = BLACKBOX.lock().await;
+                    let mut sec = [0u8; 512];
+                    bb.drain_block_512(&mut sec).then_some(sec)
+                };
+                let Some(sec) = next_sec else {
+                    break;
+                };
+                if !session.write_sector_512(&sec).await {
+                    break;
+                }
+            }
+            if sample_count.is_multiple_of(100) {
+                session.sync_metadata_if_dirty().await;
+            }
             SD_MODE_CARD.store(session.is_sd_ready(), Ordering::Relaxed);
         }
     }
+}
+
+/// USART2 (PD5 TX / PD6 RX, 57.6 kbps) TELEM1 双向 MAVLink v2 数传链路任务
+#[embassy_executor::task]
+async fn telem1_mavlink_task(
+    mut tx: BufferedUartTx<'static>,
+    mut rx: BufferedUartRx<'static>,
+) -> ! {
+    let tx_fut = async {
+        let mut next_tick = Instant::now() + Duration::from_millis(200); // 5 Hz 基准适配 57.6k 数传
+        let mut tick_idx: u32 = 0;
+        let mut seq: u8 = 0;
+        let mut pkt = [0u8; 280];
+
+        loop {
+            while let Ok(reply) = TELEM1_REPLY_CH.try_receive() {
+                let _ = tx.write_all(&reply.buf[..reply.len]).await;
+            }
+
+            match select(TELEM1_REPLY_CH.receive(), Timer::at(next_tick)).await {
+                Either::First(reply) => {
+                    let _ = tx.write_all(&reply.buf[..reply.len]).await;
+                    continue;
+                }
+                Either::Second(()) => {
+                    let now = Instant::now();
+                    next_tick += Duration::from_millis(200);
+                    if next_tick <= now {
+                        next_tick = now + Duration::from_millis(200);
+                    }
+                }
+            }
+
+            let snap = rt_loop::read_snapshot();
+            let pwr = power_adc::read_power_readings();
+            let boot_ms = (Instant::now().as_micros() / 1000) as u32;
+
+            // 5 Hz ATTITUDE
+            if let Some(n) = encode_attitude(
+                1,
+                1,
+                seq,
+                boot_ms,
+                snap.roll_rad,
+                snap.pitch_rad,
+                snap.yaw_rad,
+                snap.gyro_rad_s[0],
+                snap.gyro_rad_s[1],
+                snap.gyro_rad_s[2],
+                &mut pkt,
+            ) {
+                seq = seq.wrapping_add(1);
+                let _ = tx.write_all(&pkt[..n]).await;
+            }
+
+            // 1 Hz HEARTBEAT + POWER_STATUS + VFR_HUD + RC_CHANNELS + GPS_RAW_INT
+            if tick_idx % 5 == 0 {
+                if let Some(n) = encode_heartbeat(
+                    1,
+                    1,
+                    seq,
+                    snap.vehicle_class,
+                    snap.mode,
+                    snap.armed,
+                    &mut pkt,
+                ) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+
+                let mut pwr_flags = MAV_POWER_STATUS_USB_CONNECTED;
+                if pwr.batt_healthy {
+                    pwr_flags |= MAV_POWER_STATUS_BRICK_VALID;
+                }
+                if pwr.vservo_v >= 4.0 {
+                    pwr_flags |= MAV_POWER_STATUS_SERVO_VALID;
+                }
+                let power_msg = PowerStatus {
+                    vcc_mv: (pwr.vdd_5v_v * 1000.0).clamp(0.0, 65535.0) as u16,
+                    vservo_mv: (pwr.vservo_v * 1000.0).clamp(0.0, 65535.0) as u16,
+                    flags: pwr_flags,
+                };
+                if let Some(n) = encode_power_status(1, 1, seq, &power_msg, &mut pkt) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+
+                let mut hdg_deg = snap.yaw_rad * (180.0 / core::f32::consts::PI);
+                if hdg_deg < 0.0 {
+                    hdg_deg += 360.0;
+                }
+                let hud = VfrHud {
+                    airspeed: 0.0,
+                    groundspeed: snap.gps_groundspeed_mps,
+                    alt: snap.alt_m,
+                    climb: -snap.vel_ned[2],
+                    heading: (hdg_deg as i16).clamp(0, 360),
+                    throttle: if snap.armed {
+                        ((snap.pwm_us[0].saturating_sub(1000)) / 10).min(100)
+                    } else {
+                        0
+                    },
+                };
+                if let Some(n) = encode_vfr_hud(1, 1, seq, &hud, &mut pkt) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+
+                let mut chan18 = [u16::MAX; 18];
+                chan18[..16].copy_from_slice(&snap.rc_channels_us);
+                let rc_msg = RcChannels {
+                    time_boot_ms: boot_ms,
+                    chan_raw: chan18,
+                    chancount: 16,
+                    rssi: snap.rc_rssi,
+                };
+                if let Some(n) = encode_rc_channels(1, 1, seq, &rc_msg, &mut pkt) {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+            }
+
+            if TELEM1_PARAM_DUMP.swap(false, Ordering::Relaxed) {
+                let params = *SHARED_PARAMS.lock().await;
+                for idx in 0..CoreParams::param_count() {
+                    if let Some(n) = encode_param_value(1, 1, seq, &params, idx, &mut pkt) {
+                        seq = seq.wrapping_add(1);
+                        let _ = tx.write_all(&pkt[..n]).await;
+                    }
+                }
+            }
+
+            let single_idx = TELEM1_PARAM_IDX.swap(0xFF, Ordering::Relaxed);
+            if single_idx != 0xFF {
+                let params = *SHARED_PARAMS.lock().await;
+                if let Some(n) =
+                    encode_param_value(1, 1, seq, &params, single_idx as usize, &mut pkt)
+                {
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.write_all(&pkt[..n]).await;
+                }
+            }
+
+            tick_idx = tick_idx.wrapping_add(1);
+        }
+    };
+
+    let rx_fut = async {
+        let mut rx_buf = [0u8; 64];
+        let mut acc = [0u8; 280];
+        let mut acc_len: usize = 0;
+        let mut last_rx = Instant::now();
+        let mut reply_seq: u8 = 64;
+
+        let resync_next_stx = |buf: &mut [u8; 280], len: &mut usize, skip: usize| {
+            let start = skip.min(*len);
+            if let Some(rel) = buf[start..*len]
+                .iter()
+                .position(|&x| x == rp_ap_compat::MAVLINK_V2_STX)
+            {
+                let pos = start + rel;
+                let rem = *len - pos;
+                buf.copy_within(pos..*len, 0);
+                *len = rem;
+            } else {
+                *len = 0;
+            }
+        };
+
+        loop {
+            match rx.read(&mut rx_buf).await {
+                Ok(0) => continue,
+                Ok(n) => {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(last_rx) > Duration::from_millis(200) {
+                        acc_len = 0;
+                    }
+                    last_rx = now;
+                    for &b in &rx_buf[..n] {
+                        if acc_len == 0 && b != rp_ap_compat::MAVLINK_V2_STX {
+                            continue;
+                        }
+                        if acc_len < acc.len() {
+                            acc[acc_len] = b;
+                            acc_len += 1;
+                        } else {
+                            resync_next_stx(&mut acc, &mut acc_len, 1);
+                            if acc_len < acc.len() {
+                                acc[acc_len] = b;
+                                acc_len += 1;
+                            }
+                        }
+                        loop {
+                            if acc_len < 3 {
+                                break;
+                            }
+                            if (acc[2] & !0x01) != 0 {
+                                resync_next_stx(&mut acc, &mut acc_len, 1);
+                                continue;
+                            }
+                            let sig_len = if (acc[2] & 0x01) != 0 { 13 } else { 0 };
+                            let expect = 12 + (acc[1] as usize) + sig_len;
+                            if expect > acc.len() {
+                                resync_next_stx(&mut acc, &mut acc_len, 1);
+                                continue;
+                            }
+                            if acc_len < expect {
+                                break;
+                            }
+                            let mut frame_copy = [0u8; 280];
+                            frame_copy[..expect].copy_from_slice(&acc[..expect]);
+                            if let Some(parsed) = decode_gcs_mavlink_v2(&frame_copy[..expect]) {
+                                TELEM1_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                                handle_gcs_frame(
+                                    parsed,
+                                    &frame_copy[..expect],
+                                    &mut reply_seq,
+                                    MavLinkSink::Telem1,
+                                )
+                                .await;
+                                resync_next_stx(&mut acc, &mut acc_len, expect);
+                            } else {
+                                resync_next_stx(&mut acc, &mut acc_len, 1);
+                            }
+                        }
+                    }
+                }
+                Err(_) => Timer::after_millis(10).await,
+            }
+        }
+    };
+
+    join(tx_fut, rx_fut).await;
+    unreachable!()
 }
 
 #[embassy_executor::task]
@@ -754,7 +1059,7 @@ async fn usb_mavlink_task(
                 1,
                 seq,
                 MAV_SEVERITY_INFO,
-                "RustPilot X7+ v0.4 First-Flight Ready",
+                "RustPilot X7+ v0.6 Pre-Flight RC1 Ready",
                 &mut pkt,
             ) {
                 seq = seq.wrapping_add(1);
@@ -1173,8 +1478,13 @@ async fn usb_mavlink_task(
                                 frame_copy[..expect].copy_from_slice(&acc[..expect]);
                                 if let Some(parsed) = decode_gcs_mavlink_v2(&frame_copy[..expect]) {
                                     USB_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
-                                    handle_gcs_frame(parsed, &frame_copy[..expect], &mut reply_seq)
-                                        .await;
+                                    handle_gcs_frame(
+                                        parsed,
+                                        &frame_copy[..expect],
+                                        &mut reply_seq,
+                                        MavLinkSink::Usb,
+                                    )
+                                    .await;
                                     resync_next_stx(&mut acc, &mut acc_len, expect);
                                 } else {
                                     resync_next_stx(&mut acc, &mut acc_len, 1);
@@ -1192,11 +1502,17 @@ async fn usb_mavlink_task(
     }
 }
 
-async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &mut u8) {
+async fn handle_gcs_frame(
+    frame: GcsInboundFrame,
+    raw_frame: &[u8],
+    reply_seq: &mut u8,
+    sink: MavLinkSink,
+) {
     match frame {
-        GcsInboundFrame::ParamRequestList { .. } => {
-            PENDING_PARAM_DUMP.store(true, Ordering::Relaxed);
-        }
+        GcsInboundFrame::ParamRequestList { .. } => match sink {
+            MavLinkSink::Usb => PENDING_PARAM_DUMP.store(true, Ordering::Relaxed),
+            MavLinkSink::Telem1 => TELEM1_PARAM_DUMP.store(true, Ordering::Relaxed),
+        },
         GcsInboundFrame::ParamRequestRead(req) => {
             let idx_opt = if req.param_index >= 0 {
                 let i = req.param_index as usize;
@@ -1215,7 +1531,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                 let mut buf = [0u8; 280];
                 if let Some(n) = encode_param_value(1, 1, *reply_seq, &params, idx, &mut buf) {
                     *reply_seq = reply_seq.wrapping_add(1);
-                    push_reply(buf, n);
+                    push_reply_to(sink, buf, n);
                 }
             }
         }
@@ -1245,7 +1561,10 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                         safety_buzzer::set_safety_engaged(new_params.brd_safety_deflt);
                     }
                     FRAM_SAVE_SIGNAL.signal(new_params);
-                    PENDING_PARAM_IDX.store(idx as u8, Ordering::Relaxed);
+                    match sink {
+                        MavLinkSink::Usb => PENDING_PARAM_IDX.store(idx as u8, Ordering::Relaxed),
+                        MavLinkSink::Telem1 => TELEM1_PARAM_IDX.store(idx as u8, Ordering::Relaxed),
+                    }
                 }
             }
         }
@@ -1374,7 +1693,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                         if message_id == MSG_ID_AUTOPILOT_VERSION_U32 {
                             let ver = AutopilotVersion::rustpilot(
                                 0,
-                                4,
+                                6,
                                 0,
                                 0x1209,
                                 0x5740,
@@ -1385,7 +1704,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                                 encode_autopilot_version(1, 1, *reply_seq, &ver, &mut buf)
                             {
                                 *reply_seq = reply_seq.wrapping_add(1);
-                                push_reply(buf, n);
+                                push_reply_to(sink, buf, n);
                             }
                         }
                         MAV_RESULT_ACCEPTED
@@ -1394,7 +1713,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                         if command == MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES {
                             let ver = AutopilotVersion::rustpilot(
                                 0,
-                                4,
+                                6,
                                 0,
                                 0x1209,
                                 0x5740,
@@ -1405,7 +1724,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                                 encode_autopilot_version(1, 1, *reply_seq, &ver, &mut buf)
                             {
                                 *reply_seq = reply_seq.wrapping_add(1);
-                                push_reply(buf, n);
+                                push_reply_to(sink, buf, n);
                             }
                             MAV_RESULT_ACCEPTED
                         } else if command == MAV_CMD_DO_SET_MODE {
@@ -1440,7 +1759,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                 &mut buf,
             ) {
                 *reply_seq = reply_seq.wrapping_add(1);
-                push_reply(buf, n);
+                push_reply_to(sink, buf, n);
             }
         }
         GcsInboundFrame::MissionRequestList(req) => {
@@ -1466,7 +1785,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                 &mut buf,
             ) {
                 *reply_seq = reply_seq.wrapping_add(1);
-                push_reply(buf, n);
+                push_reply_to(sink, buf, n);
             }
         }
         GcsInboundFrame::MissionRequestInt(req) => {
@@ -1503,7 +1822,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                 let mut buf = [0u8; 280];
                 if let Some(n) = encode_mission_item_int(1, 1, *reply_seq, &wire, &mut buf) {
                     *reply_seq = reply_seq.wrapping_add(1);
-                    push_reply(buf, n);
+                    push_reply_to(sink, buf, n);
                 }
             }
         }
@@ -1521,7 +1840,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                     &mut buf,
                 ) {
                     *reply_seq = reply_seq.wrapping_add(1);
-                    push_reply(buf, n);
+                    push_reply_to(sink, buf, n);
                 }
                 return;
             }
@@ -1553,7 +1872,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                     &mut buf,
                 ) {
                     *reply_seq = reply_seq.wrapping_add(1);
-                    push_reply(buf, n);
+                    push_reply_to(sink, buf, n);
                 }
             } else if let Some(n) = encode_mission_request_int(
                 1,
@@ -1566,7 +1885,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                 &mut buf,
             ) {
                 *reply_seq = reply_seq.wrapping_add(1);
-                push_reply(buf, n);
+                push_reply_to(sink, buf, n);
             }
         }
         GcsInboundFrame::MissionItemInt(item) => {
@@ -1618,7 +1937,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                         &mut buf,
                     ) {
                         *reply_seq = reply_seq.wrapping_add(1);
-                        push_reply(buf, n);
+                        push_reply_to(sink, buf, n);
                     }
                 }
                 Ok(None) => {
@@ -1633,7 +1952,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                         &mut buf,
                     ) {
                         *reply_seq = reply_seq.wrapping_add(1);
-                        push_reply(buf, n);
+                        push_reply_to(sink, buf, n);
                     }
                 }
                 Err(code) => {
@@ -1648,7 +1967,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                         &mut buf,
                     ) {
                         *reply_seq = reply_seq.wrapping_add(1);
-                        push_reply(buf, n);
+                        push_reply_to(sink, buf, n);
                     }
                 }
             }
@@ -1674,7 +1993,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
                 &mut buf,
             ) {
                 *reply_seq = reply_seq.wrapping_add(1);
-                push_reply(buf, n);
+                push_reply_to(sink, buf, n);
             }
         }
         GcsInboundFrame::FileTransferProtocol { .. } => {
@@ -1699,7 +2018,7 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
             }
             if let Some(n) = n_opt {
                 *reply_seq = reply_seq.wrapping_add(1);
-                push_reply(buf, n);
+                push_reply_to(sink, buf, n);
             }
         }
     }
@@ -1709,7 +2028,9 @@ async fn handle_gcs_frame(frame: GcsInboundFrame, raw_frame: &[u8], reply_seq: &
 async fn usb_secondary_console_task(
     mut class: CdcAcmClass<'static, UsbDriver<'static, peripherals::USB_OTG_FS>>,
 ) {
-    let mut line: String<288> = String::new();
+    let mut line: String<352> = String::new();
+    let mut rc_tag: String<64> = String::new();
+    let mut sd_tag: String<64> = String::new();
     loop {
         class.wait_connection().await;
         {
@@ -1725,36 +2046,79 @@ async fn usb_secondary_console_task(
             let snap = rt_loop::read_snapshot();
             let pwr = power_adc::read_power_readings();
             let rad2deg = 180.0 / core::f32::consts::PI;
-            let fram_seq = FRAM_SAVE_SEQ.load(Ordering::Relaxed);
-            let sd_str = if SD_MODE_CARD.load(Ordering::Relaxed) {
-                "SD"
+
+            rc_tag.clear();
+            let rc_mode = periph::rc_link_mode_str();
+            let rc_frames = periph::RC_FRAMES_RX.load(Ordering::Relaxed);
+            if rc_frames > 0 {
+                let _ = write!(
+                    rc_tag,
+                    "{}({},{},{},{},{}{})",
+                    rc_mode,
+                    snap.rc_channels_us[0],
+                    snap.rc_channels_us[1],
+                    snap.rc_channels_us[2],
+                    snap.rc_channels_us[3],
+                    snap.rc_channels_us[4],
+                    if snap.rc_failsafe { ",FS" } else { "" },
+                );
             } else {
-                "RAM"
-            };
+                let _ = write!(
+                    rc_tag,
+                    "{}(pb4E={},pb4B={},u8B={})",
+                    rc_mode,
+                    rcin_pb4::PB4_EDGES_RX.load(Ordering::Relaxed),
+                    rcin_pb4::PB4_BYTES_RX.load(Ordering::Relaxed),
+                    periph::RC_RAW_BYTES.load(Ordering::Relaxed)
+                );
+            }
+
+            sd_tag.clear();
+            let sd_code = sdlog::SD_MODE_CODE.load(Ordering::Relaxed);
+            if sd_code == 1 {
+                let log_num = sdlog::SD_LOG_FILE_NUM.load(Ordering::Relaxed);
+                let kb = sdlog::SD_BLOCKS_WRITTEN.load(Ordering::Relaxed) / 2;
+                let mb = sdlog::SD_CAPACITY_MB.load(Ordering::Relaxed);
+                let err = sdlog::SD_WRITE_ERRORS.load(Ordering::Relaxed);
+                let _ = write!(
+                    sd_tag,
+                    "FAT32:{:08}.BIN({}KB,{}MB,e{})",
+                    log_num, kb, mb, err
+                );
+            } else if sd_code == 2 {
+                let reason = sdlog::SdFallbackReason::from_u8(
+                    sdlog::SD_FALLBACK_CODE.load(Ordering::Relaxed),
+                )
+                .short_label();
+                let mb = sdlog::SD_CAPACITY_MB.load(Ordering::Relaxed);
+                if mb > 0 {
+                    let _ = write!(sd_tag, "RAM({},{}MB)", reason, mb);
+                } else {
+                    let _ = write!(sd_tag, "RAM({})", reason);
+                }
+            } else {
+                let _ = write!(sd_tag, "INIT");
+            }
+
             line.clear();
             let _ = writeln!(
                 line,
-                "[X7+ v0.5-4k] P1={} P2={} imu={}({:03b}) rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m 5V={:.2}V safe={} dshot={} p1_jit={}us p1={}/{}us p2_eskf={}us wasm=r{}:{}/{}f fram#{} log={}\r",
+                "[X7+ v0.6-RC1] P1={} P2={} rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m 5V={:.2}V arm={} dshot={} jit={}us p1={}/{}us p2={}us rc={} sd={}\r",
                 snap.loop_count,
                 snap.p2_loop_count,
-                snap.active_imu,
-                snap.imu_healthy_mask,
                 snap.roll_rad * rad2deg,
                 snap.pitch_rad * rad2deg,
                 snap.yaw_rad * rad2deg,
                 snap.alt_m,
                 pwr.vdd_5v_v,
-                snap.safety_engaged as u8,
+                snap.armed as u8,
                 snap.dshot_rate_khz,
                 snap.max_jitter_us,
                 snap.p1_max_cpu_us,
                 snap.max_exec_us,
                 snap.p2_max_exec_us,
-                periph::WASM_ACTIVE_REV.load(Ordering::Relaxed),
-                periph::WASM_STEPS.load(Ordering::Relaxed),
-                periph::WASM_LAST_FUEL.load(Ordering::Relaxed),
-                fram_seq,
-                sd_str
+                rc_tag,
+                sd_tag
             );
             let mut failed = false;
             for chunk in line.as_bytes().chunks(60) {
@@ -1889,7 +2253,7 @@ async fn main(spawner: Spawner) {
     format_stm32_uid(&mut uid_str);
     uart_print(
         &mut dbg_uart,
-        "\r\n=== RustPilot v0.4 | CUAV X7+ First-Flight Loop (86 Params + Cal + ADC + Safety/Buzzer + DShot + Wasm HotReload) ===\r\n",
+        "\r\n=== RustPilot v0.6-RC1 | CUAV X7+ (4kHz P1 + 500Hz Sparse ESKF + FAT32 SD + SBUS AutoInv + TELEM1) ===\r\n",
     );
 
     Timer::after_millis(80).await;
@@ -2078,12 +2442,15 @@ async fn main(spawner: Spawner) {
     let mut i2c3 = I2c::new_blocking(p.I2C3, p.PH7, p.PH8, i2c3_cfg);
     let i2c_mag_kind = periph::probe_i2c_compass(&mut i2c3);
 
-    // 10. 启动外设总线：UART8 RC(CRSF/SBUS) + USART1 GPS(UBX) + FDCAN1 DroneCAN + USART6 OSD
+    // 10. 启动外设总线：UART8 RC(SBUS 8E2 反相自适应 + CRSF) + USART2 TELEM1 + USART1 GPS + FDCAN1 + USART6 OSD
     static RC_TX_BUF: StaticCell<[u8; 64]> = StaticCell::new();
     static RC_RX_BUF: StaticCell<[u8; 128]> = StaticCell::new();
-    let use_sbus = (boot_params.rc_protocols & 0x01) != 0 && (boot_params.rc_protocols & 0x200) == 0;
     let mut rc_cfg = UartConfig::default();
-    rc_cfg.baudrate = if use_sbus { 100_000 } else { 420_000 };
+    rc_cfg.baudrate = 100_000;
+    rc_cfg.data_bits = DataBits::DataBits8;
+    rc_cfg.parity = Parity::ParityEven;
+    rc_cfg.stop_bits = StopBits::STOP2;
+    rc_cfg.invert_rx = true;
     let rc_uart = BufferedUart::new(
         p.UART8,
         p.PE0,
@@ -2095,6 +2462,22 @@ async fn main(spawner: Spawner) {
     )
     .unwrap();
     let (_rc_tx, rc_rx) = rc_uart.split();
+
+    static TELEM1_TX_BUF: StaticCell<[u8; 256]> = StaticCell::new();
+    static TELEM1_RX_BUF: StaticCell<[u8; 256]> = StaticCell::new();
+    let mut telem1_cfg = UartConfig::default();
+    telem1_cfg.baudrate = 57_600;
+    let telem1_uart = BufferedUart::new(
+        p.USART2,
+        p.PD6,
+        p.PD5,
+        TELEM1_TX_BUF.init([0u8; 256]),
+        TELEM1_RX_BUF.init([0u8; 256]),
+        Irqs,
+        telem1_cfg,
+    )
+    .unwrap();
+    let (telem1_tx, telem1_rx) = telem1_uart.split();
 
     static GPS_TX_BUF: StaticCell<[u8; 64]> = StaticCell::new();
     static GPS_RX_BUF: StaticCell<[u8; 256]> = StaticCell::new();
@@ -2124,13 +2507,13 @@ async fn main(spawner: Spawner) {
     let mut rep_str: String<896> = String::new();
     let _ = writeln!(
         rep_str,
-        "\r\n=== RustPilot v0.5-4kHz | CUAV X7+ Dual-Rate Preemptive (P1=4kHz SPI-DMA+DTCM | P2=500Hz Sparse-ESKF) ===\r\n\
+        "\r\n=== RustPilot v0.6-RC1 | CUAV X7+ (P1=4kHz+DLPF+Idle | P2=500Hz Sparse-ESKF | FAT32 SD | SBUS AutoInv | TELEM1) ===\r\n\
          UID={} | FRAM={} ({}, seq={}, PARAMS={}, WPNAV_SPEED={:.0}cm/s)\r\n\
          [IMU ] ICM42688P=0x{:02X}({},4kHz@15M) | ICM20689#1=0x{:02X}({},8kG) | ICM20689#2=0x{:02X}({},8kG/BDMA)\r\n\
          [BARO] MS5611_IMU C1={} crc4={} | MS5611_BRD C1={}\r\n\
          [MAG ] SPI1_RM3100=0x{:02X}({}) | SPI2_RM3100=0x{:02X}({}) | I2C3={}\r\n\
          [PWR ] 5V={:.2}V | 3V3={:.2}V | VServo={:.2}V | Batt={:.2}V ({}) | Safe={} | Buzz={}\r\n\
-         [BUS ] UART8={} | USART1=UBX_115k | FDCAN1=DroneCAN_1M | USART6=MSP_OSD | WASM=HotReload\r\n\
+         [BUS ] RCIN=PB4(TIM3+DMA2)+UART8 | USART2=TELEM1_57k | USART1=UBX_115k | FDCAN1=1M | SDMMC1=FAT32\r\n\
          [OUT ] {}\r",
         uid_str,
         if fram_ok { "FM25V02A" } else { "SPI2_FRAM" },
@@ -2159,7 +2542,6 @@ async fn main(spawner: Spawner) {
         if boot_pwr.batt_healthy { "BATT" } else { "USB" },
         boot_params.brd_safety_deflt as u8,
         boot_params.ntf_buzz_types,
-        if use_sbus { "SBUS_100k" } else { "CRSF_420k" },
         output_desc,
     );
     uart_print(&mut dbg_uart, &rep_str);
@@ -2171,7 +2553,7 @@ async fn main(spawner: Spawner) {
     {
         let mut bb = BLACKBOX.lock().await;
         bb.set_board_info(&rep_str);
-        bb.write_boot_header(&boot_params, "RustPilot X7+ v0.4 First-Flight");
+        bb.write_boot_header(&boot_params, "RustPilot X7+ v0.6 Pre-Flight RC1");
     }
 
     if icm42688_ok || icm20689_1_ok || icm20689_2_ok {
@@ -2239,7 +2621,9 @@ async fn main(spawner: Spawner) {
         blackbox_sd_task(p.SDMMC1, p.PC12, p.PD2, p.PC8, p.PC9, p.PC10, p.PC11).unwrap(),
     );
     spawner.spawn(periph::i2c3_compass_task(i2c3, i2c_mag_kind).unwrap());
-    spawner.spawn(periph::rc_uart8_task(rc_rx, use_sbus).unwrap());
+    spawner.spawn(rcin_pb4::rcin_pb4_task(p.PB4, p.TIM3, p.DMA2_CH0).unwrap());
+    spawner.spawn(periph::rc_uart8_task(rc_rx, boot_params.rc_protocols).unwrap());
+    spawner.spawn(telem1_mavlink_task(telem1_tx, telem1_rx).unwrap());
     spawner.spawn(periph::gps_ubx_task(gps_rx).unwrap());
     spawner.spawn(periph::dronecan_task(can1).unwrap());
     spawner.spawn(periph::osd_displayport_task(osd_uart).unwrap());

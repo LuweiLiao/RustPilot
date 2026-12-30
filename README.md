@@ -9,19 +9,19 @@
 - **目标硬件**：`STM32H743/H753`（首块参考实板 **CUAV X7+ Rev V @ 480 MHz** 全链路实测通过）、`NXP i.MX RT1062` / 双核 `i.MX RT1176`、`GD32H757`、`Linux/PC SITL`
 - **全机型支持**：多旋翼（QuadX / HexaX / OctoX）、倾转三旋翼、固定翼（L1 + TECS）、VTOL（QuadPlane / Tiltrotor 过渡）、直升机（120° CCPM）、无人车 / 无人船（差速 / 阿克曼）、6-DOF 水下机器人、天线跟踪器
 
-## CUAV X7+ 双速率超 1 kHz 实机基准（v0.5 实板已验证）
+## CUAV X7+ 实飞预备版（v0.6 Pre-Flight RC1 实板全链路已验证）
 
 | 指标 | 实测值 |
 | :--- | :--- |
-| **`P1` 4 kHz 硬实时控制环 (`TIM7`)** | 精确 **4,000 Hz**（`250 μs` 周期），**抖动 `1–2 μs`**；`DTCM (0x2000_0000)` 热路径纯 CPU 耗时 **`21 μs`（仅 8.4% CPU）**；含三总线并行 SPI DMA + `DShot600` 总壁钟 `109 μs / 250 μs` |
-| **`P2` 500 Hz 稀疏 ESKF 环 (`TIM6_DAC`)** | 精确 **500 Hz**（`2,000 μs` 周期），稀疏对称 15 态 Joseph ESKF + 50 Hz 气压/罗盘 + 64 点 FFT 驻留 `DTCM`，被 `P1` 实时抢占 4 次后最坏单拍峰值 **`1,021–1,115 μs / 2,000 μs`**，零丢拍 |
-| **三总线并行硬件 SPI DMA** | `SPI4` (`ICM-42688-P` 4 kHz @ 15 MHz, `DMA1_CH1/2`) + `SPI1` (`ICM-20689#1` 8 kHz 陀螺, `DMA1_CH3/4`) + `SPI6` (`ICM-20689#2` 8 kHz 陀螺, `BDMA_CH0/1` 专用 `SRAM4 0x3800_0000`) 三路并行 `join3`（`3/3` TMR 健康） |
-| **硬件 `DShot600` DMA 与电机测试** | `MOT_PWM_TYPE=6` 启用 `TIM5 + DMA1_CH0` 4 路同步 **DShot600（`30 μs` 突发）**，4 kHz 下稳定运行且 `DO_MOTOR_TEST (209)` 受 `!armed && !safety_engaged` 严格门禁保护 |
-| **在线标定、磁罗盘与 86 项 FRAM 参数** | 板载 `SPI2 RM3100 (0x22)` 50 Hz 实时融合；静止陀螺零偏 + 6 面/水平加计 + 3D 磁罗盘 Kasa/LM 标定经 32 KB FRAM A/B CRC32 掉电持久化（水平角收敛 `≤ 0.01°`） |
-| **电源监测、安全开关与蜂鸣器** | `ADC1` 5 路电源监测（`PA0/PA1/PC5/PC1/PB1` → `POWER_STATUS` + `SYS_STATUS`）+ `PE10`/`PE12` 物理安全开关 + `TIM15_CH1` (`PE5`) ArduPilot 旋律蜂鸣器 |
-| **并发 MAVFTP 与 Wasm 热重载** | 4 kHz `DShot600` + 500 Hz ESKF 满载下 MAVFTP 下载 `.bin` 达 **`343.5 KB/s`** 且 `p1_jit = 1 μs`；上传 `/APM/SCRIPTS/MAIN.WASM` 免重启热加载，异常自动回退 |
-| **存储与内存占用（保留 128 KB BL）** | **Flash `396.3 KiB / 1,920 KiB`**，**AXI SRAM `90.5 KiB / 512 KiB`**，**`DTCM` `8.1 KiB / 128 KiB`**，**`SRAM4` `32 B / 64 KiB`**，`heap = 0 B` |
-| **自动化测试与静态检查** | **156 passed / 0 failed**，`cargo clippy --workspace --all-targets -- -D warnings` 0 警告 |
+| **`P1` 4 kHz 硬实时控制环 (`TIM7`)** | 精确 **4,000 Hz**（`250 μs` 周期），**抖动 `1–2 μs`**；`DTCM (0x2000_0000)` 热路径纯 CPU 耗时 **`21–22 μs`（8.8% CPU）**；含三总线并行 SPI DMA + 4 kHz D 项 20 Hz 一阶低通 + `MOT_SPIN_ARM/MIN` 地面怠速保护 + `DShot600` 总壁钟 `112–113 μs / 250 μs` |
+| **`P2` 500 Hz 稀疏 ESKF 环 (`TIM6_DAC`)** | 精确 **500 Hz**（`2,000 μs` 周期），稀疏对称 15 态 Joseph ESKF + 50 Hz 气压/罗盘 + 64 点 FFT 驻留 `DTCM`，被 `P1` 实时抢占 4 次后单拍峰值 **`1,205–1,211 μs / 2,000 μs`**，零丢拍 |
+| **真机 `SDMMC1` 4-bit 异步 FAT32 黑匣子** | 纯 `no_std` 异步 FAT32（`FSInfo` O(1) 簇分配，绝不写裸 LBA 2048，非 FAT32 自动零写入降级 `RamOnly`）；实板挂载 8 GB microSD 卡自动创建并顺序递增 `/APM/LOGS/00000001.BIN` → `00000002.BIN`，50 Hz 持续刷盘 **`0` 写错**且 `P1` 抖动保持 **`1–2 μs`** |
+| **零中断硬件 DMA `PB4` SBUS + `UART8` RCIN** | 严格对齐 `CUAV-X7/hwdef.dat`：`PB4 (TIM3_CH1)` → `DMAMUX1` → `DMA2_Stream0` 循环捕获 100 kbps 8E2 SoftSerial SBUS（**每边沿 0 次 CPU 中断**，正反相通用）+ `UART8` (`PE0/PE1`) 硬件 `RXINV` 自适应 SBUS/CRSF；实板锁存 16 通道（`rssi=100`），支持低油门偏航 1.5 s 摇杆解锁/上锁与 CH5 三段模式切换 |
+| **三总线并行硬件 SPI DMA & 磁罗盘/标定** | `SPI4` (`ICM-42688-P` 4 kHz @ 15 MHz) + `SPI1` (`ICM-20689#1` 8 kHz 陀螺) + `SPI6` (`ICM-20689#2` 8 kHz 陀螺, `BDMA/SRAM4`) 三路并行 `join3`；板载 `SPI2 RM3100 (0x22)` 50 Hz 融合；陀螺/6 面加计/3D 罗盘标定经 32 KB FRAM A/B CRC32 持久化（86 项标准参数） |
+| **数传、电源、安全开关与 `DShot600`** | `USART2` (`PD5/PD6`, 57.6 kbps) TELEM1 双向 MAVLink v2 + 双 USB CDC；`ADC1` 5 路电源监测（`POWER_STATUS`）+ `PE10/PE12` 安全开关 + `PE5` 蜂鸣器；`TIM5 + DMA1_CH0` 4 路同步 `DShot600` + `DO_MOTOR_TEST (209)` 安全门禁 |
+| **并发 MAVFTP 与 Wasm 热重载** | 4 kHz `DShot600` + 500 Hz ESKF 满载下 MAVFTP 下载 `.bin` 达 **`343.5 KB/s`**（`p1_jit = 1 μs`）；支持 MAVFTP 上传或 SD 卡 `/APM/SCRIPTS/MAIN.WSM` 启动加载至 `RustPilotWasmVm<2048>` |
+| **存储与内存占用（保留 128 KB BL）** | **Flash `429.1 KiB / 1,920 KiB`**，**AXI SRAM `104.3 KiB / 512 KiB`**，**`DTCM` `8.1 KiB / 128 KiB`**，**`SRAM4` `32 B / 64 KiB`**，`heap = 0 B` |
+| **自动化测试与静态检查** | **160 passed / 0 failed**，`cargo clippy --workspace --all-targets -- -D warnings` 0 警告 |
 
 ## 快速构建与验证
 
@@ -31,7 +31,7 @@
 # 安装 ARM Cortex-M7 硬浮点编译目标
 rustup target add thumbv7em-none-eabihf
 
-# 运行全工作空间单元测试（156 项）与 Clippy 静态检查
+# 运行全工作空间单元测试（160 项）与 Clippy 静态检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
