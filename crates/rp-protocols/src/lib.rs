@@ -4,6 +4,10 @@
 //! RustPilot 外部总线与通信协议层（纯 `no_std`）：
 //! DroneCAN / VESC CAN / CRSF-ELRS / SBUS / u-blox UBX / MSP DisplayPort。
 
+pub mod dronecan;
+pub mod rc;
+pub mod ubx;
+
 use rp_bus::{RcInput, TimestampUs};
 use rp_pal::CanFrame;
 

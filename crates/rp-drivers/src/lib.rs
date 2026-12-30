@@ -9,6 +9,7 @@
 //! - [`ms5611`]：TE Connectivity MS5611 气压计（官方二阶温度补偿 + ISA 气压高度）
 //! - [`rm3100`]：PNI RM3100 工业级三轴地磁传感器
 
+pub mod ext_sensors;
 pub mod icm20689;
 pub mod icm42688p;
 pub mod ms5611;
