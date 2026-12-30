@@ -1,11 +1,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! RustPilot 100% 纯 Rust 燃料受控安全脚本沙箱契约层（全仓零 C 代码、零 `unsafe`）。
+//! RustPilot 100% 纯 Rust 燃料受控安全脚本沙箱契约层与零堆 Wasm MVP 解释器（全仓零 C 代码、零 `unsafe`）。
 //!
-//! Phase 5 将在本层统一 `ScriptEngine` Trait 下挂载：
-//! - 主引擎：`wasmi`（纯 Rust `no_std` WebAssembly 解释器，支持燃料计量与线性内存硬隔离）
-//! - 轻量引擎：`piccolo`（纯 Rust 无栈协作式脚本 VM）
+//! 统一 `ScriptEngine` Trait 下挂载：
+//! - 内置零堆 `no_std` WebAssembly MVP 解释器：`RustPilotWasmVm`（`vm` 模块）
+//! - 预置飞控安全与云台示例字节码：`samples` 模块
+//! - 确定性空沙箱：`NoopScriptEngine`
+
+pub mod samples;
+pub mod vm;
+
+pub use samples::{WASM_BATT_RTL_GUARD, WASM_GIMBAL_STABILIZE, WASM_INFINITE_LOOP};
+pub use vm::RustPilotWasmVm;
 
 use rp_bus::{BatteryStatus, TimestampUs, VehicleState};
 use rp_params::CoreParams;

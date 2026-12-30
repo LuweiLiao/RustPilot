@@ -46,9 +46,10 @@ impl ParamMeta {
     }
 }
 
-/// 飞控内核强类型 SI 参数快照（热路径直接 O(1) 内存读取）
+/// 飞控内核强类型 SI 参数快照（热路径直接 O(1) 内存读取，共 64 项 ArduPilot 兼容参数）
 #[derive(Copy, Clone, Debug)]
 pub struct CoreParams {
+    // --- 0..20: 核心姿态/导航/滤波/构型/脚本/电池（严格保持既有字段与索引顺序） ---
     // --- 姿态与角速率内环 (ATC_*) ---
     pub roll_rate_kp: f32,
     pub roll_rate_ki: f32,
@@ -80,11 +81,69 @@ pub struct CoreParams {
     // --- 电池保护 (BATT_*) ---
     pub batt_low_volt: f32,
     pub batt_crt_volt: f32,
+
+    // --- 20..25: 偏航角速率/角度与油门混控 (ATC_* / MOT_*) ---
+    pub yaw_rate_ki: f32,
+    pub yaw_rate_kd: f32,
+    pub yaw_angle_kp: f32,
+    pub atc_thr_mix_man: f32,
+    pub mot_thst_hover: f32,
+
+    // --- 25..35: 位置/高度/航线/返航/降落/悬停 (WPNAV_* / PSC_* / RTL_* / LAND_* / LOIT_*) ---
+    pub wpnav_speed_up_mps: f32,
+    pub wpnav_speed_dn_mps: f32,
+    pub wpnav_accel_mps2: f32,
+    pub psc_posz_p: f32,
+    pub psc_velz_p: f32,
+    pub psc_posxy_p: f32,
+    pub psc_velxy_p: f32,
+    pub rtl_alt_m: f32,
+    pub land_speed_mps: f32,
+    pub loit_speed_mps: f32,
+
+    // --- 35..45: 固定翼 L1/TECS/空速与垂起 QuadPlane/VTOL (NAVL1_* / TECS_* / ARSPD_* / Q_*) ---
+    pub navl1_period_s: f32,
+    pub navl1_damping: f32,
+    pub tecs_cruise_thr: f32,
+    pub tecs_clmb_max_mps: f32,
+    pub tecs_sink_max_mps: f32,
+    pub arspd_fbw_min_mps: f32,
+    pub arspd_fbw_max_mps: f32,
+    pub q_enable: bool,
+    pub q_transition_s: f32,
+    pub q_assist_speed_mps: f32,
+
+    // --- 45..51: 电子围栏与集结点 (FENCE_* / RALLY_*) ---
+    pub fence_enable: bool,
+    pub fence_type: u8,
+    pub fence_action: u8,
+    pub fence_alt_max_m: f32,
+    pub fence_radius_m: f32,
+    pub rally_limit_m: f32,
+
+    // --- 51..58: 动态谐波陷波与 AHRS/EKF3 (INS_HNTCH_* / AHRS_* / EK3_*) ---
+    pub ins_hntch_freq_hz: f32,
+    pub ins_hntch_bw_hz: f32,
+    pub ins_hntch_hmncs: u8,
+    pub ins_hntch_att_db: f32,
+    pub ahrs_trim_x_rad: f32,
+    pub ahrs_trim_y_rad: f32,
+    pub ek3_enable: bool,
+
+    // --- 58..64: 外设 / 遥控 / GPS / CAN / 安全门禁 ---
+    pub frame_type: u8,
+    pub rc_protocols: u16,
+    pub gps_type: u8,
+    pub can_p1_driver: u8,
+    pub fs_thr_enable: u8,
+    pub arming_check: u32,
 }
 
-impl Default for CoreParams {
-    fn default() -> Self {
+impl CoreParams {
+    /// 编译期常量默认构造（供嵌入式固件 `static SHARED_PARAMS: Mutex<..., CoreParams>` 零开销静态初始化）
+    pub const fn const_default() -> Self {
         Self {
+            // 0..20
             roll_rate_kp: 0.135,
             roll_rate_ki: 0.135,
             roll_rate_kd: 0.0036,
@@ -105,12 +164,69 @@ impl Default for CoreParams {
             scr_vm_i_count: 10_000,
             batt_low_volt: 21.6,
             batt_crt_volt: 20.4,
+            // 20..25 Attitude/Yaw & Throttle Mix
+            yaw_rate_ki: 0.018,
+            yaw_rate_kd: 0.0,
+            yaw_angle_kp: 4.5,
+            atc_thr_mix_man: 0.5,
+            mot_thst_hover: 0.35,
+            // 25..35 Position/Alt/Nav
+            wpnav_speed_up_mps: 2.5,
+            wpnav_speed_dn_mps: 1.5,
+            wpnav_accel_mps2: 2.5,
+            psc_posz_p: 1.0,
+            psc_velz_p: 5.0,
+            psc_posxy_p: 1.0,
+            psc_velxy_p: 2.0,
+            rtl_alt_m: 15.0,
+            land_speed_mps: 0.5,
+            loit_speed_mps: 12.5,
+            // 35..45 Fixed-Wing & VTOL
+            navl1_period_s: 17.0,
+            navl1_damping: 0.75,
+            tecs_cruise_thr: 0.45,
+            tecs_clmb_max_mps: 5.0,
+            tecs_sink_max_mps: 5.0,
+            arspd_fbw_min_mps: 9.0,
+            arspd_fbw_max_mps: 22.0,
+            q_enable: false,
+            q_transition_s: 5.0,
+            q_assist_speed_mps: 12.0,
+            // 45..51 GeoFence & Rally
+            fence_enable: false,
+            fence_type: 7,
+            fence_action: 1,
+            fence_alt_max_m: 100.0,
+            fence_radius_m: 300.0,
+            rally_limit_m: 5000.0,
+            // 51..58 Harmonic Notch & AHRS/EKF
+            ins_hntch_freq_hz: 80.0,
+            ins_hntch_bw_hz: 40.0,
+            ins_hntch_hmncs: 1,
+            ins_hntch_att_db: 40.0,
+            ahrs_trim_x_rad: 0.0,
+            ahrs_trim_y_rad: 0.0,
+            ek3_enable: true,
+            // 58..64 Peripherals / RC / GPS / CAN / Safety
+            frame_type: 1,
+            rc_protocols: 1,
+            gps_type: 1,
+            can_p1_driver: 1,
+            fs_thr_enable: 1,
+            arming_check: 1,
         }
     }
 }
 
-/// 静态 ArduPilot 兼容参数元数据表（按索引一一对应 MAVLink PARAM 协议）
+impl Default for CoreParams {
+    fn default() -> Self {
+        Self::const_default()
+    }
+}
+
+/// 静态 ArduPilot 兼容参数元数据表（64 项，按索引一一对应 MAVLink PARAM 协议）
 pub const PARAM_TABLE: &[ParamMeta] = &[
+    // --- 0..20: 既有核心参数（严格保持索引与字段顺序不变） ---
     ParamMeta {
         ap_name: "ATC_RAT_RLL_P",
         group: "ATC",
@@ -311,7 +427,456 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
         default_ap: 20.4,
         scale_to_si: 1.0,
     },
+    // --- 20..25: Attitude/Yaw & Throttle Mix ---
+    ParamMeta {
+        ap_name: "ATC_RAT_YAW_I",
+        group: "ATC",
+        description: "Yaw axis rate controller I gain",
+        ap_units: "",
+        min: 0.0,
+        max: 1.0,
+        default_ap: 0.018,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "ATC_RAT_YAW_D",
+        group: "ATC",
+        description: "Yaw axis rate controller D gain",
+        ap_units: "",
+        min: 0.0,
+        max: 0.05,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "ATC_ANG_YAW_P",
+        group: "ATC",
+        description: "Yaw axis angle controller P gain",
+        ap_units: "",
+        min: 1.0,
+        max: 12.0,
+        default_ap: 4.5,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "ATC_THR_MIX_MAN",
+        group: "ATC",
+        description: "Throttle vs attitude control prioritisation in manual modes",
+        ap_units: "",
+        min: 0.1,
+        max: 0.9,
+        default_ap: 0.5,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "MOT_THST_HOVER",
+        group: "MOT",
+        description: "Motor thrust hover estimate (normalized throttle)",
+        ap_units: "",
+        min: 0.125,
+        max: 0.8,
+        default_ap: 0.35,
+        scale_to_si: 1.0,
+    },
+    // --- 25..35: Position/Alt/Nav ---
+    ParamMeta {
+        ap_name: "WPNAV_SPEED_UP",
+        group: "WPNAV",
+        description: "Vertical climb speed in auto/guided (ArduPilot cm/s -> SI m/s)",
+        ap_units: "cm/s",
+        min: 10.0,
+        max: 1000.0,
+        default_ap: 250.0,
+        scale_to_si: 0.01,
+    },
+    ParamMeta {
+        ap_name: "WPNAV_SPEED_DN",
+        group: "WPNAV",
+        description: "Vertical descent speed in auto/guided (ArduPilot cm/s -> SI m/s)",
+        ap_units: "cm/s",
+        min: 10.0,
+        max: 500.0,
+        default_ap: 150.0,
+        scale_to_si: 0.01,
+    },
+    ParamMeta {
+        ap_name: "WPNAV_ACCEL",
+        group: "WPNAV",
+        description: "Horizontal waypoint acceleration (ArduPilot cm/s^2 -> SI m/s^2)",
+        ap_units: "cm/s/s",
+        min: 50.0,
+        max: 1000.0,
+        default_ap: 250.0,
+        scale_to_si: 0.01,
+    },
+    ParamMeta {
+        ap_name: "PSC_POSZ_P",
+        group: "PSC",
+        description: "Vertical position controller P gain",
+        ap_units: "1/s",
+        min: 0.1,
+        max: 5.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "PSC_VELZ_P",
+        group: "PSC",
+        description: "Vertical velocity controller P gain",
+        ap_units: "",
+        min: 1.0,
+        max: 10.0,
+        default_ap: 5.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "PSC_POSXY_P",
+        group: "PSC",
+        description: "Horizontal position controller P gain",
+        ap_units: "1/s",
+        min: 0.1,
+        max: 5.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "PSC_VELXY_P",
+        group: "PSC",
+        description: "Horizontal velocity controller P gain",
+        ap_units: "",
+        min: 0.1,
+        max: 6.0,
+        default_ap: 2.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "RTL_ALT",
+        group: "RTL",
+        description: "Return-to-launch minimum altitude (ArduPilot cm -> SI m)",
+        ap_units: "cm",
+        min: 0.0,
+        max: 80000.0,
+        default_ap: 1500.0,
+        scale_to_si: 0.01,
+    },
+    ParamMeta {
+        ap_name: "LAND_SPEED",
+        group: "LAND",
+        description: "Final descent speed during landing (ArduPilot cm/s -> SI m/s)",
+        ap_units: "cm/s",
+        min: 20.0,
+        max: 200.0,
+        default_ap: 50.0,
+        scale_to_si: 0.01,
+    },
+    ParamMeta {
+        ap_name: "LOIT_SPEED",
+        group: "LOIT",
+        description: "Maximum horizontal speed in Loiter mode (ArduPilot cm/s -> SI m/s)",
+        ap_units: "cm/s",
+        min: 20.0,
+        max: 3500.0,
+        default_ap: 1250.0,
+        scale_to_si: 0.01,
+    },
+    // --- 35..45: Fixed-Wing & VTOL ---
+    ParamMeta {
+        ap_name: "NAVL1_PERIOD",
+        group: "NAVL1",
+        description: "L1 lateral navigation controller period",
+        ap_units: "s",
+        min: 1.0,
+        max: 60.0,
+        default_ap: 17.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "NAVL1_DAMPING",
+        group: "NAVL1",
+        description: "L1 lateral navigation controller damping ratio",
+        ap_units: "",
+        min: 0.5,
+        max: 1.0,
+        default_ap: 0.75,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "TECS_CRUISE_THR",
+        group: "TECS",
+        description: "TECS cruise throttle percentage (ArduPilot % -> SI 0..1)",
+        ap_units: "%",
+        min: 0.0,
+        max: 100.0,
+        default_ap: 45.0,
+        scale_to_si: 0.01,
+    },
+    ParamMeta {
+        ap_name: "TECS_CLMB_MAX",
+        group: "TECS",
+        description: "TECS maximum climb rate",
+        ap_units: "m/s",
+        min: 0.1,
+        max: 20.0,
+        default_ap: 5.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "TECS_SINK_MAX",
+        group: "TECS",
+        description: "TECS maximum sink rate",
+        ap_units: "m/s",
+        min: 0.1,
+        max: 20.0,
+        default_ap: 5.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "ARSPD_FBW_MIN",
+        group: "ARSPD",
+        description: "Minimum airspeed in fly-by-wire and autonomous modes",
+        ap_units: "m/s",
+        min: 3.0,
+        max: 100.0,
+        default_ap: 9.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "ARSPD_FBW_MAX",
+        group: "ARSPD",
+        description: "Maximum airspeed in fly-by-wire and autonomous modes",
+        ap_units: "m/s",
+        min: 5.0,
+        max: 150.0,
+        default_ap: 22.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "Q_ENABLE",
+        group: "Q",
+        description: "Enable QuadPlane / VTOL hybrid flight controller",
+        ap_units: "",
+        min: 0.0,
+        max: 1.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "Q_TRANSITION_MS",
+        group: "Q",
+        description: "VTOL forward transition duration (ArduPilot ms -> SI s)",
+        ap_units: "ms",
+        min: 0.0,
+        max: 30000.0,
+        default_ap: 5000.0,
+        scale_to_si: 0.001,
+    },
+    ParamMeta {
+        ap_name: "Q_ASSIST_SPEED",
+        group: "Q",
+        description: "Airspeed threshold below which VTOL rotors assist fixed-wing flight",
+        ap_units: "m/s",
+        min: 0.0,
+        max: 100.0,
+        default_ap: 12.0,
+        scale_to_si: 1.0,
+    },
+    // --- 45..51: GeoFence & Rally ---
+    ParamMeta {
+        ap_name: "FENCE_ENABLE",
+        group: "FENCE",
+        description: "Enable GeoFence safety boundary checking",
+        ap_units: "",
+        min: 0.0,
+        max: 1.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "FENCE_TYPE",
+        group: "FENCE",
+        description: "Enabled GeoFence types bitmask (1=AltMax, 2=Circle, 4=Polygon, 8=AltMin)",
+        ap_units: "",
+        min: 0.0,
+        max: 15.0,
+        default_ap: 7.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "FENCE_ACTION",
+        group: "FENCE",
+        description: "Action on GeoFence breach (0=Report, 1=RTL/Land, 2=Land, 3=SmartRTL, 4=Brake)",
+        ap_units: "",
+        min: 0.0,
+        max: 4.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "FENCE_ALT_MAX",
+        group: "FENCE",
+        description: "Maximum altitude allowed by GeoFence",
+        ap_units: "m",
+        min: 10.0,
+        max: 1000.0,
+        default_ap: 100.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "FENCE_RADIUS",
+        group: "FENCE",
+        description: "Circular GeoFence radius around home",
+        ap_units: "m",
+        min: 30.0,
+        max: 10000.0,
+        default_ap: 300.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "RALLY_LIMIT_KM",
+        group: "RALLY",
+        description: "Maximum distance to rally point (ArduPilot km -> SI m)",
+        ap_units: "km",
+        min: 0.0,
+        max: 100.0,
+        default_ap: 5.0,
+        scale_to_si: 1000.0,
+    },
+    // --- 51..58: Harmonic Notch & AHRS/EKF ---
+    ParamMeta {
+        ap_name: "INS_HNTCH_FREQ",
+        group: "INS",
+        description: "Dynamic harmonic notch base center frequency",
+        ap_units: "Hz",
+        min: 10.0,
+        max: 500.0,
+        default_ap: 80.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_HNTCH_BW",
+        group: "INS",
+        description: "Dynamic harmonic notch filter bandwidth",
+        ap_units: "Hz",
+        min: 5.0,
+        max: 250.0,
+        default_ap: 40.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_HNTCH_HMNCS",
+        group: "INS",
+        description: "Harmonic notch filter harmonics bitmask",
+        ap_units: "",
+        min: 1.0,
+        max: 255.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_HNTCH_ATT",
+        group: "INS",
+        description: "Harmonic notch filter attenuation",
+        ap_units: "dB",
+        min: 5.0,
+        max: 60.0,
+        default_ap: 40.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "AHRS_TRIM_X",
+        group: "AHRS",
+        description: "Board roll trim angle",
+        ap_units: "rad",
+        min: -0.1745,
+        max: 0.1745,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "AHRS_TRIM_Y",
+        group: "AHRS",
+        description: "Board pitch trim angle",
+        ap_units: "rad",
+        min: -0.1745,
+        max: 0.1745,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "EK3_ENABLE",
+        group: "EK3",
+        description: "Enable 24-state Extended Kalman Filter (EKF3)",
+        ap_units: "",
+        min: 0.0,
+        max: 1.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    // --- 58..64: Peripherals / RC / GPS / CAN / Safety ---
+    ParamMeta {
+        ap_name: "FRAME_TYPE",
+        group: "FRAME",
+        description: "Vehicle frame subtype (0=Plus, 1=X, 2=V, 3=H, 12=BetaFlightX)",
+        ap_units: "",
+        min: 0.0,
+        max: 31.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "RC_PROTOCOLS",
+        group: "RC",
+        description: "Enabled RC receiver protocol bitmask (1=All, SBUS/CRSF/PPM/DSM)",
+        ap_units: "",
+        min: 0.0,
+        max: 65535.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "GPS_TYPE",
+        group: "GPS",
+        description: "Primary GNSS receiver driver type (0=None, 1=Auto, 2=uBlox, 9=DroneCAN)",
+        ap_units: "",
+        min: 0.0,
+        max: 26.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "CAN_P1_DRIVER",
+        group: "CAN",
+        description: "CAN bus port 1 driver assignment (0=Disabled, 1=DroneCAN1, 2=DroneCAN2)",
+        ap_units: "",
+        min: 0.0,
+        max: 2.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "FS_THR_ENABLE",
+        group: "FS",
+        description: "Throttle RC failsafe action (0=Disabled, 1=Always RTL, 2=Continue Auto, 3=Always Land)",
+        ap_units: "",
+        min: 0.0,
+        max: 5.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "ARMING_CHECK",
+        group: "ARMING",
+        description: "Pre-arm safety checks bitmask (0=Disabled, 1=All checks)",
+        ap_units: "",
+        min: 0.0,
+        max: 16777215.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
 ];
+
+/// 编译期校验参数表条目数恒为 64
+const _: () = assert!(PARAM_TABLE.len() == 64);
 
 /// 参数访问错误
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -354,6 +919,56 @@ impl CoreParams {
             17 => self.scr_vm_i_count as f32,
             18 => self.batt_low_volt,
             19 => self.batt_crt_volt,
+            // 20..25 Attitude/Yaw
+            20 => self.yaw_rate_ki,
+            21 => self.yaw_rate_kd,
+            22 => self.yaw_angle_kp,
+            23 => self.atc_thr_mix_man,
+            24 => self.mot_thst_hover,
+            // 25..35 Position/Alt/Nav
+            25 => self.wpnav_speed_up_mps,
+            26 => self.wpnav_speed_dn_mps,
+            27 => self.wpnav_accel_mps2,
+            28 => self.psc_posz_p,
+            29 => self.psc_velz_p,
+            30 => self.psc_posxy_p,
+            31 => self.psc_velxy_p,
+            32 => self.rtl_alt_m,
+            33 => self.land_speed_mps,
+            34 => self.loit_speed_mps,
+            // 35..45 Fixed-Wing & VTOL
+            35 => self.navl1_period_s,
+            36 => self.navl1_damping,
+            37 => self.tecs_cruise_thr,
+            38 => self.tecs_clmb_max_mps,
+            39 => self.tecs_sink_max_mps,
+            40 => self.arspd_fbw_min_mps,
+            41 => self.arspd_fbw_max_mps,
+            42 => if self.q_enable { 1.0 } else { 0.0 },
+            43 => self.q_transition_s,
+            44 => self.q_assist_speed_mps,
+            // 45..51 GeoFence & Rally
+            45 => if self.fence_enable { 1.0 } else { 0.0 },
+            46 => self.fence_type as f32,
+            47 => self.fence_action as f32,
+            48 => self.fence_alt_max_m,
+            49 => self.fence_radius_m,
+            50 => self.rally_limit_m,
+            // 51..58 Harmonic Notch & AHRS/EKF
+            51 => self.ins_hntch_freq_hz,
+            52 => self.ins_hntch_bw_hz,
+            53 => self.ins_hntch_hmncs as f32,
+            54 => self.ins_hntch_att_db,
+            55 => self.ahrs_trim_x_rad,
+            56 => self.ahrs_trim_y_rad,
+            57 => if self.ek3_enable { 1.0 } else { 0.0 },
+            // 58..64 Peripherals / RC / GPS / CAN / Safety
+            58 => self.frame_type as f32,
+            59 => self.rc_protocols as f32,
+            60 => self.gps_type as f32,
+            61 => self.can_p1_driver as f32,
+            62 => self.fs_thr_enable as f32,
+            63 => self.arming_check as f32,
             _ => return None,
         };
         Some((meta, meta.si_to_ap(si)))
@@ -391,6 +1006,56 @@ impl CoreParams {
             17 => self.scr_vm_i_count = si as u32,
             18 => self.batt_low_volt = si,
             19 => self.batt_crt_volt = si,
+            // 20..25 Attitude/Yaw
+            20 => self.yaw_rate_ki = si,
+            21 => self.yaw_rate_kd = si,
+            22 => self.yaw_angle_kp = si,
+            23 => self.atc_thr_mix_man = si,
+            24 => self.mot_thst_hover = si,
+            // 25..35 Position/Alt/Nav
+            25 => self.wpnav_speed_up_mps = si,
+            26 => self.wpnav_speed_dn_mps = si,
+            27 => self.wpnav_accel_mps2 = si,
+            28 => self.psc_posz_p = si,
+            29 => self.psc_velz_p = si,
+            30 => self.psc_posxy_p = si,
+            31 => self.psc_velxy_p = si,
+            32 => self.rtl_alt_m = si,
+            33 => self.land_speed_mps = si,
+            34 => self.loit_speed_mps = si,
+            // 35..45 Fixed-Wing & VTOL
+            35 => self.navl1_period_s = si,
+            36 => self.navl1_damping = si,
+            37 => self.tecs_cruise_thr = si,
+            38 => self.tecs_clmb_max_mps = si,
+            39 => self.tecs_sink_max_mps = si,
+            40 => self.arspd_fbw_min_mps = si,
+            41 => self.arspd_fbw_max_mps = si,
+            42 => self.q_enable = si >= 0.5,
+            43 => self.q_transition_s = si,
+            44 => self.q_assist_speed_mps = si,
+            // 45..51 GeoFence & Rally
+            45 => self.fence_enable = si >= 0.5,
+            46 => self.fence_type = si as u8,
+            47 => self.fence_action = si as u8,
+            48 => self.fence_alt_max_m = si,
+            49 => self.fence_radius_m = si,
+            50 => self.rally_limit_m = si,
+            // 51..58 Harmonic Notch & AHRS/EKF
+            51 => self.ins_hntch_freq_hz = si,
+            52 => self.ins_hntch_bw_hz = si,
+            53 => self.ins_hntch_hmncs = si as u8,
+            54 => self.ins_hntch_att_db = si,
+            55 => self.ahrs_trim_x_rad = si,
+            56 => self.ahrs_trim_y_rad = si,
+            57 => self.ek3_enable = si >= 0.5,
+            // 58..64 Peripherals / RC / GPS / CAN / Safety
+            58 => self.frame_type = si as u8,
+            59 => self.rc_protocols = si as u16,
+            60 => self.gps_type = si as u8,
+            61 => self.can_p1_driver = si as u8,
+            62 => self.fs_thr_enable = si as u8,
+            63 => self.arming_check = si as u32,
             _ => return Err(ParamError::NotFound),
         }
         Ok(idx)
@@ -419,6 +1084,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn param_table_has_exact_64_unique_entries_and_preserves_first_20() {
+        assert_eq!(CoreParams::param_count(), 64);
+        assert_eq!(PARAM_TABLE.len(), 64);
+
+        let expected_first_20 = [
+            "ATC_RAT_RLL_P",
+            "ATC_RAT_RLL_I",
+            "ATC_RAT_RLL_D",
+            "ATC_RAT_PIT_P",
+            "ATC_RAT_PIT_I",
+            "ATC_RAT_PIT_D",
+            "ATC_RAT_YAW_P",
+            "ATC_ANG_RLL_P",
+            "ATC_ANG_PIT_P",
+            "WPNAV_SPEED",
+            "WPNAV_RADIUS",
+            "INS_GYRO_FILTER",
+            "INS_HNTCH_ENABLE",
+            "FRAME_CLASS",
+            "ALLOC_MODE",
+            "SCR_ENABLE",
+            "SCR_HEAP_SIZE",
+            "SCR_VM_I_COUNT",
+            "BATT_LOW_VOLT",
+            "BATT_CRT_VOLT",
+        ];
+        for (i, &name) in expected_first_20.iter().enumerate() {
+            assert_eq!(PARAM_TABLE[i].ap_name, name, "index {i} changed");
+        }
+
+        // 无重名检查
+        for (i, a) in PARAM_TABLE.iter().enumerate() {
+            for (j, b) in PARAM_TABLE.iter().enumerate().skip(i + 1) {
+                assert_ne!(a.ap_name, b.ap_name, "duplicate param at {i} and {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn const_default_matches_all_64_table_defaults() {
+        const STATIC_DEFAULTS: CoreParams = CoreParams::const_default();
+        let dyn_defaults = CoreParams::default();
+
+        for idx in 0..CoreParams::param_count() {
+            let (meta_c, val_c) = STATIC_DEFAULTS.get_ap_by_index(idx).unwrap();
+            let (_, val_d) = dyn_defaults.get_ap_by_index(idx).unwrap();
+            assert!((val_c - val_d).abs() < 1e-6, "const vs default mismatch at {idx}");
+            assert!(
+                (val_c - meta_c.default_ap).abs() <= 1e-3 * meta_c.default_ap.abs().max(1.0),
+                "param {} default mismatch: got {}, expected {}",
+                meta_c.ap_name,
+                val_c,
+                meta_c.default_ap
+            );
+            assert!(
+                meta_c.default_ap >= meta_c.min && meta_c.default_ap <= meta_c.max,
+                "param {} default {} outside [{}, {}]",
+                meta_c.ap_name,
+                meta_c.default_ap,
+                meta_c.min,
+                meta_c.max
+            );
+        }
+    }
+
+    #[test]
     fn ap_unit_conversion_keeps_kernel_pure_si() {
         let mut p = CoreParams::default();
         assert!((p.wpnav_speed_mps - 5.0).abs() < 1e-6);
@@ -426,24 +1157,105 @@ mod tests {
         assert!((p.wpnav_speed_mps - 8.5).abs() < 1e-6);
         let (_, ap_val) = p.get_ap_by_index(idx).unwrap();
         assert!((ap_val - 850.0).abs() < 1e-4);
+
+        // 验证新增参数的 cm/s, cm/s^2, cm, %, ms, km -> SI 换算
+        p.set_ap_by_name("WPNAV_SPEED_UP", 350.0).unwrap();
+        assert!((p.wpnav_speed_up_mps - 3.5).abs() < 1e-6);
+
+        p.set_ap_by_name("WPNAV_SPEED_DN", 220.0).unwrap();
+        assert!((p.wpnav_speed_dn_mps - 2.2).abs() < 1e-6);
+
+        p.set_ap_by_name("WPNAV_ACCEL", 400.0).unwrap();
+        assert!((p.wpnav_accel_mps2 - 4.0).abs() < 1e-6);
+
+        p.set_ap_by_name("RTL_ALT", 3500.0).unwrap();
+        assert!((p.rtl_alt_m - 35.0).abs() < 1e-5);
+
+        p.set_ap_by_name("LAND_SPEED", 75.0).unwrap();
+        assert!((p.land_speed_mps - 0.75).abs() < 1e-6);
+
+        p.set_ap_by_name("LOIT_SPEED", 1800.0).unwrap();
+        assert!((p.loit_speed_mps - 18.0).abs() < 1e-5);
+
+        p.set_ap_by_name("TECS_CRUISE_THR", 60.0).unwrap();
+        assert!((p.tecs_cruise_thr - 0.60).abs() < 1e-6);
+
+        p.set_ap_by_name("Q_TRANSITION_MS", 7500.0).unwrap();
+        assert!((p.q_transition_s - 7.5).abs() < 1e-5);
+
+        p.set_ap_by_name("RALLY_LIMIT_KM", 12.5).unwrap();
+        assert!((p.rally_limit_m - 12500.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn all_64_params_roundtrip_and_range_checks() {
+        let mut p = CoreParams::default();
+        for (idx, meta) in PARAM_TABLE.iter().enumerate() {
+            // 越界拒绝
+            let below = meta.min - 1.0;
+            assert_eq!(
+                p.set_ap_by_name(meta.ap_name, below),
+                Err(ParamError::OutOfRange),
+                "param {} should reject below min {}",
+                meta.ap_name,
+                below
+            );
+            let above = meta.max + 1.0;
+            assert_eq!(
+                p.set_ap_by_name(meta.ap_name, above),
+                Err(ParamError::OutOfRange),
+                "param {} should reject above max {}",
+                meta.ap_name,
+                above
+            );
+            // 写入边界 min 与 max 均应成功回读
+            for &target in &[meta.min, meta.max] {
+                let written_idx = p.set_ap_by_name(meta.ap_name, target).unwrap();
+                assert_eq!(written_idx, idx);
+                let (_, got) = p.get_ap_by_index(idx).unwrap();
+                let tol = 1e-3 * target.abs().max(1.0);
+                assert!(
+                    (got - target).abs() <= tol,
+                    "param {} roundtrip failed: wrote {}, got {}",
+                    meta.ap_name,
+                    target,
+                    got
+                );
+            }
+        }
     }
 
     #[test]
     fn ap_names_respect_mavlink_16_byte_limit() {
         for meta in PARAM_TABLE {
             assert!(
-                meta.ap_name.len() <= 16,
-                "param {} exceeds 16 bytes",
+                !meta.ap_name.is_empty() && meta.ap_name.len() <= 16,
+                "param {} violates 1..=16 byte limit",
                 meta.ap_name
             );
+            assert!(meta.ap_name.is_ascii(), "param {} must be ASCII", meta.ap_name);
         }
     }
 
     #[test]
     fn rejects_nan_and_out_of_range() {
         let mut p = CoreParams::default();
-        assert_eq!(p.set_ap_by_name("ATC_RAT_RLL_P", f32::NAN), Err(ParamError::NonFinite));
-        assert_eq!(p.set_ap_by_name("ATC_RAT_RLL_P", 5.0), Err(ParamError::OutOfRange));
+        assert_eq!(
+            p.set_ap_by_name("ATC_RAT_RLL_P", f32::NAN),
+            Err(ParamError::NonFinite)
+        );
+        assert_eq!(
+            p.set_ap_by_name("FENCE_ALT_MAX", f32::INFINITY),
+            Err(ParamError::NonFinite)
+        );
+        assert_eq!(
+            p.set_ap_by_name("ATC_RAT_RLL_P", 5.0),
+            Err(ParamError::OutOfRange)
+        );
+        assert_eq!(
+            p.set_ap_by_name("NO_SUCH_PARAM", 1.0),
+            Err(ParamError::NotFound)
+        );
     }
 
     #[test]
