@@ -40,20 +40,20 @@ pub const RECORD_LEN: usize = RECORD_NAME_LEN + 4;
 /// 帧尾 IEEE CRC32 字节数
 pub const CRC_LEN: usize = 4;
 
-/// 通用默认 A/B 槽位布局（每槽 4 KiB，共 8 KiB，可容纳 204 条参数）
+/// 通用默认 A/B 槽位布局（每槽 8 KiB，共 16 KiB，可容纳 408 条参数）
 pub const DEFAULT_SLOT_A_OFFSET: usize = 0;
-pub const DEFAULT_SLOT_B_OFFSET: usize = 4096;
-pub const DEFAULT_SLOT_SIZE: usize = 4096;
+pub const DEFAULT_SLOT_B_OFFSET: usize = 8192;
+pub const DEFAULT_SLOT_SIZE: usize = 8192;
 
 /// CUAV X7+ 32 KiB FRAM (`FM25V02A`) 推荐 A/B 槽位布局（每槽 16 KiB，可容纳 818 条参数）
 pub const FRAM_32K_SLOT_A_OFFSET: usize = 0;
 pub const FRAM_32K_SLOT_B_OFFSET: usize = 16_384;
 pub const FRAM_32K_SLOT_SIZE: usize = 16_384;
 
-/// 当前 108 项参数表完整单帧字节数（12B 头 + 108×20B 记录 + 4B CRC32 = 2176B）
+/// 当前 248 项参数表完整单帧字节数（12B 头 + 248×20B 记录 + 4B CRC32 = 4976B）
 pub const CURRENT_FRAME_LEN: usize = HEADER_LEN + crate::PARAM_TABLE.len() * RECORD_LEN + CRC_LEN;
 
-const _: () = assert!(CURRENT_FRAME_LEN == 2176);
+const _: () = assert!(CURRENT_FRAME_LEN == 4976);
 const _: () = assert!(CURRENT_FRAME_LEN <= DEFAULT_SLOT_SIZE);
 const _: () = assert!(CURRENT_FRAME_LEN <= FRAM_32K_SLOT_SIZE);
 
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn save_and_load_roundtrip_preserves_all_params() {
-        let mut mem = MemStorage::<8192>::new(0xFF);
+        let mut mem = MemStorage::<16384>::new(0xFF);
         let storage = ParamStorage::default();
 
         let mut saved = CoreParams::default();
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn alternating_saves_select_highest_seq() {
-        let mut mem = MemStorage::<8192>::new(0x00);
+        let mut mem = MemStorage::<16384>::new(0x00);
         let storage = ParamStorage::default();
 
         let expected_slots = [SlotId::A, SlotId::B, SlotId::A, SlotId::B, SlotId::A];
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn corrupted_newer_slot_falls_back_to_intact_other_slot() {
-        let mut mem = MemStorage::<8192>::new(0xFF);
+        let mut mem = MemStorage::<16384>::new(0xFF);
         let storage = ParamStorage::default();
 
         let mut v1 = CoreParams::default();
@@ -570,7 +570,7 @@ mod tests {
         let frame_len = ParamStorage::frame_len(CoreParams::param_count());
         // 在帧头中途、记录中途、CRC 中途多个断电点逐一验证
         for cut_at in [2usize, 8, HEADER_LEN + 5, HEADER_LEN + 123, frame_len - 2] {
-            let mut mem = MemStorage::<8192>::new(0xFF);
+            let mut mem = MemStorage::<16384>::new(0xFF);
             let storage = ParamStorage::default();
 
             // 先正常写 Slot A (seq=1) 和 Slot B (seq=2)
@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn load_ignores_unknown_legacy_params_and_keeps_defaults_for_missing_params() {
-        let mut mem = MemStorage::<8192>::new(0xFF);
+        let mut mem = MemStorage::<16384>::new(0xFF);
         let storage = ParamStorage::default();
 
         // 手工构造一帧仅含 2 条记录的有效帧：1 条旧版废弃参数 + 1 条现存参数
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn blank_storage_and_undersized_slot_return_expected_errors() {
-        let mut mem = MemStorage::<8192>::new(0xFF);
+        let mut mem = MemStorage::<16384>::new(0xFF);
         let storage = ParamStorage::default();
         let mut params = CoreParams {
             roll_rate_kp: 0.222,
@@ -673,8 +673,8 @@ mod tests {
         let mut fram = MemStorage::<32_768>::new(0xFF);
         let storage = ParamStorage::for_fram_32k();
 
-        assert_eq!(CoreParams::param_count(), 108);
-        assert_eq!(CURRENT_FRAME_LEN, 2176);
+        assert_eq!(CoreParams::param_count(), 248);
+        assert_eq!(CURRENT_FRAME_LEN, 4976);
         assert_eq!(
             ParamStorage::frame_len(CoreParams::param_count()),
             CURRENT_FRAME_LEN
@@ -682,9 +682,9 @@ mod tests {
         const { assert!(CURRENT_FRAME_LEN < DEFAULT_SLOT_SIZE) };
         const { assert!(CURRENT_FRAME_LEN < FRAM_32K_SLOT_SIZE) };
 
-        // 将全部 108 项参数改写为与默认值不同的合法值
+        // 将全部 248 项参数改写为与默认值不同的合法值
         let mut customized = CoreParams::const_default();
-        let mut expected_ap = [0.0f32; 108];
+        let mut expected_ap = [0.0f32; 248];
         for (idx, meta) in crate::PARAM_TABLE.iter().enumerate() {
             let candidate = if (meta.max - meta.default_ap).abs() > 1e-4 {
                 meta.max
@@ -706,8 +706,8 @@ mod tests {
         let l1 = storage.load(&mut fram, &mut reloaded).unwrap();
         assert_eq!(l1.slot, SlotId::A);
         assert_eq!(l1.seq, 1);
-        assert_eq!(l1.record_count, 108);
-        assert_eq!(l1.applied, 108);
+        assert_eq!(l1.record_count, 248);
+        assert_eq!(l1.applied, 248);
         assert_eq!(l1.ignored, 0);
 
         for (idx, &want) in expected_ap.iter().enumerate() {
@@ -743,7 +743,7 @@ mod tests {
         let l2 = storage.load(&mut fram, &mut after_cut).unwrap();
         assert_eq!(l2.slot, SlotId::A);
         assert_eq!(l2.seq, 1);
-        assert_eq!(l2.applied, 108);
+        assert_eq!(l2.applied, 248);
         assert!((after_cut.fence_radius_m - expected_ap[49]).abs() < 1e-3);
         assert!((after_cut.ins_accoffs_x - expected_ap[64]).abs() < 1e-3);
 
@@ -756,7 +756,7 @@ mod tests {
         let l3 = storage.load(&mut fram, &mut final_params).unwrap();
         assert_eq!(l3.slot, SlotId::B);
         assert_eq!(l3.seq, 2);
-        assert_eq!(l3.applied, 108);
+        assert_eq!(l3.applied, 248);
         assert!((final_params.fence_radius_m - 555.0).abs() < 1e-3);
         assert!((final_params.q_transition_s - 9.0).abs() < 1e-4);
         assert!((final_params.ins_accoffs_x - (-0.42)).abs() < 1e-4);

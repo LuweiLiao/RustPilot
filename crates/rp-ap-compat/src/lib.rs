@@ -184,6 +184,10 @@ pub fn encode_mavlink_v2(
     Some(total)
 }
 
+pub const MAV_STATE_CALIBRATING: u8 = 2;
+pub const MAV_STATE_STANDBY: u8 = 3;
+pub const MAV_STATE_ACTIVE: u8 = 4;
+
 /// 编码 ArduPilot 兼容 `HEARTBEAT`（Mission Planner / QGC 首包握手核心）
 pub fn encode_heartbeat(
     sys_id: u8,
@@ -194,17 +198,38 @@ pub fn encode_heartbeat(
     armed: bool,
     out: &mut [u8],
 ) -> Option<usize> {
+    let sys_state = if armed {
+        MAV_STATE_ACTIVE
+    } else {
+        MAV_STATE_STANDBY
+    };
+    encode_heartbeat_with_state(sys_id, comp_id, seq, vehicle, mode, armed, sys_state, out)
+}
+
+/// 编码带显式 `MAV_STATE_*` 的 ArduPilot 兼容 `HEARTBEAT`（支持标定态 `MAV_STATE_CALIBRATING`）
+#[allow(clippy::too_many_arguments)]
+pub fn encode_heartbeat_with_state(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    vehicle: VehicleClass,
+    mode: FlightMode,
+    armed: bool,
+    system_status: u8,
+    out: &mut [u8],
+) -> Option<usize> {
     let custom_mode = to_ardupilot_custom_mode(vehicle, mode);
-    let mut base_mode = 0x01u8 | 0x04 | 0x10 | 0x40; // CUSTOM | AUTO | STABILIZE | MANUAL
+    // CUSTOM(0x01) | GUIDED(0x08) | STABILIZE(0x10) | MANUAL(0x40) = 0x59 (ArduCopter 标准)
+    let mut base_mode = 0x01u8 | 0x08 | 0x10 | 0x40;
     if armed {
-        base_mode |= 0x80; // MAV_MODE_FLAG_SAFETY_ARMED
+        base_mode |= 0x80; // MAV_MODE_FLAG_SAFETY_ARMED (0xD9)
     }
     let mut payload = [0u8; 9];
     payload[0..4].copy_from_slice(&custom_mode.to_le_bytes());
     payload[4] = vehicle.mav_type();
     payload[5] = MAV_AUTOPILOT_ARDUPILOTMEGA;
     payload[6] = base_mode;
-    payload[7] = if armed { 4 } else { 3 }; // MAV_STATE_ACTIVE / STANDBY
+    payload[7] = system_status;
     payload[8] = 3; // mavlink_version
     encode_mavlink_v2(
         sys_id,

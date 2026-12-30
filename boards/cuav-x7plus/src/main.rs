@@ -27,7 +27,7 @@ mod sdlog;
 use core::cell::Cell;
 use core::fmt::Write as FmtWrite;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
@@ -62,16 +62,21 @@ use static_cell::StaticCell;
 
 use rp_ap_compat::mavftp::MavFtpServer;
 use rp_ap_compat::mavlink_ardupilot::{
-    encode_ahrs, encode_ahrs2, encode_battery_status, encode_home_position, encode_hwstatus,
-    encode_local_position_ned, encode_meminfo, encode_nav_controller_output,
+    encode_ahrs, encode_ahrs2, encode_attitude_target, encode_battery_status,
+    encode_gps_global_origin, encode_home_position, encode_hwstatus, encode_local_position_ned,
+    encode_log_data, encode_log_entry, encode_meminfo, encode_nav_controller_output,
     encode_protocol_version, encode_raw_imu, encode_scaled_imu2, encode_scaled_imu3,
-    encode_scaled_pressure2, encode_system_time, encode_vibration, Ahrs2Status, AhrsStatus,
-    LocalPositionNed, MavBatteryStatus, MavHomePosition, NavControllerOutput, RawImu,
-    VibrationReport, MAVLINK_V1_STX, MAV_CMD_DO_SEND_BANNER, MAV_CMD_DO_SET_HOME,
-    MAV_CMD_SET_MESSAGE_INTERVAL, MSG_ID_HOME_POSITION, MSG_ID_PROTOCOL_VERSION,
+    encode_scaled_pressure2, encode_sensor_offsets, encode_system_time, encode_timesync,
+    encode_vibration, Ahrs2Status, AhrsStatus, AttitudeTargetMsg, LocalPositionNed, LogEntryMsg,
+    MavBatteryStatus, MavHomePosition, NavControllerOutput, RawImu, SensorOffsets, VibrationReport,
+    MAVLINK_V1_STX, MAV_CMD_DO_CHANGE_SPEED, MAV_CMD_DO_SEND_BANNER, MAV_CMD_DO_SET_HOME,
+    MAV_CMD_DO_SET_SERVO, MAV_CMD_MISSION_START, MAV_CMD_NAV_LAND, MAV_CMD_NAV_RETURN_TO_LAUNCH,
+    MAV_CMD_NAV_TAKEOFF, MAV_CMD_PREFLIGHT_STORAGE, MAV_CMD_SET_MESSAGE_INTERVAL,
+    MSG_ID_ATTITUDE_TARGET, MSG_ID_GPS_GLOBAL_ORIGIN, MSG_ID_HOME_POSITION,
+    MSG_ID_PROTOCOL_VERSION, MSG_ID_SENSOR_OFFSETS,
 };
 use rp_ap_compat::mavlink_ext::{
-    encode_command_ack_targeted, encode_scaled_imu, encode_scaled_pressure,
+    encode_command_ack_targeted, encode_command_long, encode_scaled_imu, encode_scaled_pressure,
     encode_servo_output_raw, encode_statustext, encode_sys_status, ParsedCommandLong,
     RebootAction, ScaledImu, SysStatus, MAV_RESULT_ACCEPTED, MAV_RESULT_DENIED,
     MAV_RESULT_UNSUPPORTED, MAV_SEVERITY_ERROR, MAV_SEVERITY_INFO, MAV_SEVERITY_NOTICE,
@@ -92,11 +97,14 @@ use rp_ap_compat::mavlink_gcs::{
     GpsRawInt, MagCalProgress as MavMagCalProgress, MagCalReport as MavMagCalReport,
     MissionItemInt, PowerStatus, RcChannels, V04Command, VfrHud, EKF_ATTITUDE, EKF_POS_HORIZ_ABS,
     EKF_POS_VERT_ABS, EKF_VELOCITY_HORIZ, EKF_VELOCITY_VERT, MAG_CAL_FAILED,
-    MAG_CAL_RUNNING_STEP_ONE, MAG_CAL_SUCCESS, MAV_MISSION_ACCEPTED, MAV_MISSION_INVALID_SEQUENCE,
-    MAV_MISSION_NO_SPACE, MAV_MISSION_TYPE_MISSION, MAV_POWER_STATUS_BRICK_VALID,
-    MAV_POWER_STATUS_SERVO_VALID, MAV_POWER_STATUS_USB_CONNECTED,
+    MAG_CAL_RUNNING_STEP_ONE, MAG_CAL_SUCCESS, MAV_CMD_ACCELCAL_VEHICLE_POS, MAV_MISSION_ACCEPTED,
+    MAV_MISSION_INVALID_SEQUENCE, MAV_MISSION_NO_SPACE, MAV_MISSION_TYPE_MISSION,
+    MAV_POWER_STATUS_BRICK_VALID, MAV_POWER_STATUS_SERVO_VALID, MAV_POWER_STATUS_USB_CONNECTED,
 };
-use rp_ap_compat::{encode_attitude, encode_heartbeat, encode_param_value};
+use rp_ap_compat::{
+    encode_attitude, encode_heartbeat_with_state, encode_param_value, MAV_STATE_ACTIVE,
+    MAV_STATE_CALIBRATING, MAV_STATE_STANDBY,
+};
 use rp_bus::TimestampUs;
 use rp_drivers::ms5611::Ms5611Prom;
 use rp_drivers::{icm20689, icm42688p, rm3100, SensorRotation};
@@ -105,8 +113,9 @@ use rp_flight_core::{
     MissionItem, MissionStore, MotorTestRequest, MotorTestThrottleType,
 };
 use rp_logger::BlackboxStore;
+use rp_math::{BodyFrd, EulerRpy, Quat, WorldNed};
 use rp_params::{devid, CoreParams};
-use rp_vehicles::{from_ardupilot_custom_mode, to_ardupilot_custom_mode};
+use rp_vehicles::{from_ardupilot_custom_mode, to_ardupilot_custom_mode, FlightMode};
 
 use dshot_dma::{DShotMode, X7DShotOutputs};
 use power_adc::X7PowerAdc;
@@ -171,9 +180,27 @@ static LED_STATE: AtomicU8 = AtomicU8::new(NotifyLedState::Initializing as u8);
 static FRAM_SAVE_SEQ: AtomicU32 = AtomicU32::new(0);
 static SD_MODE_CARD: AtomicBool = AtomicBool::new(false);
 static PENDING_PARAM_DUMP: AtomicBool = AtomicBool::new(false);
-static PENDING_PARAM_IDX: AtomicU8 = AtomicU8::new(0xFF);
+static PENDING_PARAM_IDX: AtomicU16 = AtomicU16::new(u16::MAX);
 static TELEM1_PARAM_DUMP: AtomicBool = AtomicBool::new(false);
-static TELEM1_PARAM_IDX: AtomicU8 = AtomicU8::new(0xFF);
+static TELEM1_PARAM_IDX: AtomicU16 = AtomicU16::new(u16::MAX);
+static MAG_CAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PENDING_ACCEL_FACE: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Copy, Clone)]
+struct LogDownloadJob {
+    active: bool,
+    id: u16,
+    next_ofs: u32,
+    end_ofs: u32,
+}
+
+static LOG_DL_JOB: CriticalSectionMutex<Cell<LogDownloadJob>> =
+    CriticalSectionMutex::new(Cell::new(LogDownloadJob {
+        active: false,
+        id: 1,
+        next_ofs: 0,
+        end_ofs: 0,
+    }));
 static TELEM1_RX_FRAMES: AtomicU32 = AtomicU32::new(0);
 static PENDING_REBOOT_MODE: AtomicU8 = AtomicU8::new(0);
 static USB_RX_BYTES: AtomicU32 = AtomicU32::new(0);
@@ -338,7 +365,7 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
         sys_id,
         seq,
         MAV_SEVERITY_INFO,
-        "ArduCopter V4.6.0-RustPilot (v0.7.0)",
+        "ArduCopter V4.6.0-RustPilot (v0.8.0)",
     );
     push_statustext_to(
         sink,
@@ -425,7 +452,7 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
 fn send_autopilot_version(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
     let mut ver = AutopilotVersion::rustpilot(4, 6, 0, 0x1209, 0x5740, stm32_uid_u64())
         .with_board_and_uid2(devid::AP_HW_CUAV_X7_PRO, read_stm32_uid_words());
-    ver.flight_custom_version = *b"rp-v0.70";
+    ver.flight_custom_version = *b"rp-v0.80";
     let mut buf = [0u8; 280];
     if let Some(n) = encode_autopilot_version(sys_id, 1, *seq, &ver, &mut buf) {
         *seq = seq.wrapping_add(1);
@@ -454,6 +481,83 @@ fn send_home_position(sink: MavLinkSink, sys_id: u8, seq: &mut u8, snap: &rt_loo
     if let Some(n) = encode_home_position(sys_id, 1, *seq, &home, &mut buf) {
         *seq = seq.wrapping_add(1);
         push_reply_to(sink, buf, n);
+    }
+    if let Some(n) = encode_gps_global_origin(
+        sys_id,
+        1,
+        *seq,
+        snap.home_lat_e7,
+        snap.home_lon_e7,
+        snap.home_alt_mm,
+        snap.timestamp_us,
+        &mut buf,
+    ) {
+        *seq = seq.wrapping_add(1);
+        push_reply_to(sink, buf, n);
+    }
+}
+
+fn send_sensor_offsets(
+    sink: MavLinkSink,
+    sys_id: u8,
+    seq: &mut u8,
+    snap: &rt_loop::RtSnapshot,
+    params: &CoreParams,
+) {
+    let ofs = SensorOffsets {
+        mag_declination_rad: params.compass_dec_rad,
+        raw_press_pa: snap.pressure_pa as i32,
+        raw_temp_cdeg: (snap.baro_temp_c * 100.0) as i32,
+        gyro_cal: [params.ins_gyroffs_x, params.ins_gyroffs_y, params.ins_gyroffs_z],
+        accel_cal: [params.ins_accoffs_x, params.ins_accoffs_y, params.ins_accoffs_z],
+        mag_ofs: [
+            params.compass_ofs_x as i16,
+            params.compass_ofs_y as i16,
+            params.compass_ofs_z as i16,
+        ],
+    };
+    let mut buf = [0u8; 280];
+    if let Some(n) = encode_sensor_offsets(sys_id, 1, *seq, &ofs, &mut buf) {
+        *seq = seq.wrapping_add(1);
+        push_reply_to(sink, buf, n);
+    }
+}
+
+fn send_attitude_target(
+    sink: MavLinkSink,
+    sys_id: u8,
+    seq: &mut u8,
+    boot_ms: u32,
+    snap: &rt_loop::RtSnapshot,
+) {
+    let q: Quat<BodyFrd, WorldNed> = Quat::from_euler(EulerRpy {
+        roll: snap.target_euler[0],
+        pitch: snap.target_euler[1],
+        yaw: snap.target_euler[2],
+    });
+    let msg = AttitudeTargetMsg {
+        time_boot_ms: boot_ms,
+        q: q.wxyz,
+        body_roll_rate: snap.gyro_rad_s[0],
+        body_pitch_rate: snap.gyro_rad_s[1],
+        body_yaw_rate: snap.gyro_rad_s[2],
+        thrust: snap.target_thrust.clamp(0.0, 1.0),
+        type_mask: 0,
+    };
+    let mut buf = [0u8; 280];
+    if let Some(n) = encode_attitude_target(sys_id, 1, *seq, &msg, &mut buf) {
+        *seq = seq.wrapping_add(1);
+        push_reply_to(sink, buf, n);
+    }
+}
+
+fn heartbeat_sys_state(snap: &rt_loop::RtSnapshot) -> u8 {
+    if snap.armed {
+        MAV_STATE_ACTIVE
+    } else if snap.cal_active || MAG_CAL_ACTIVE.load(Ordering::Relaxed) {
+        MAV_STATE_CALIBRATING
+    } else {
+        MAV_STATE_STANDBY
     }
 }
 
@@ -786,9 +890,28 @@ async fn handle_rt_cal_event(ev: CalEvent) {
             push_statustext(MAV_SEVERITY_INFO, "Gyro cal complete, saved to FRAM");
         }
         CalEvent::AccelFacePrompt(face) => {
+            PENDING_ACCEL_FACE.store(face.mavlink_pos(), Ordering::Relaxed);
+            // Mission Planner 六面加计校准向导要求飞控主动下发 COMMAND_LONG(42429, p1=1..6) 触发 "Click when Done"
+            let sys_id = active_sys_id();
+            let mut buf = [0u8; 280];
+            if let Some(n) = encode_command_long(
+                sys_id,
+                1,
+                next_async_reply_seq(),
+                0,
+                0,
+                MAV_CMD_ACCELCAL_VEHICLE_POS,
+                0,
+                [face.mavlink_pos() as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                &mut buf,
+            ) {
+                push_reply(buf, n);
+                let _ = TELEM1_REPLY_CH.try_send(MavReplyFrame { buf, len: n });
+            }
             push_statustext(MAV_SEVERITY_INFO, face_prompt_text(face));
         }
         CalEvent::AccelSolveFaces(faces) => {
+            PENDING_ACCEL_FACE.store(0, Ordering::Relaxed);
             let mut solver = AccelCalibrator::new();
             for (idx, avg) in faces.iter().enumerate() {
                 if let Some(f) = AccelFace::from_index(idx as u8) {
@@ -832,6 +955,7 @@ async fn handle_rt_cal_event(ev: CalEvent) {
             push_statustext(MAV_SEVERITY_INFO, msg);
         }
         CalEvent::Failed(msg) => {
+            PENDING_ACCEL_FACE.store(0, Ordering::Relaxed);
             safety_buzzer::play_tone(TonePattern::CalFail);
             push_statustext(MAV_SEVERITY_WARNING, msg);
         }
@@ -843,6 +967,7 @@ async fn handle_mag_cal_cmd(cmd: MagCalCmd, mag_cal: &mut MagCalibrator, autosav
         MagCalCmd::Start { autosave: save } => {
             *autosave = save;
             mag_cal.start();
+            MAG_CAL_ACTIVE.store(true, Ordering::Relaxed);
             push_statustext(MAV_SEVERITY_INFO, "Mag 3D cal started: rotate in all axes");
         }
         MagCalCmd::Accept => {
@@ -850,6 +975,7 @@ async fn handle_mag_cal_cmd(cmd: MagCalCmd, mag_cal: &mut MagCalibrator, autosav
         }
         MagCalCmd::Cancel => {
             mag_cal.stop();
+            MAG_CAL_ACTIVE.store(false, Ordering::Relaxed);
             push_statustext(MAV_SEVERITY_INFO, "Mag cal cancelled");
         }
     }
@@ -857,6 +983,7 @@ async fn handle_mag_cal_cmd(cmd: MagCalCmd, mag_cal: &mut MagCalibrator, autosav
 
 async fn finish_mag_cal(mag_cal: &mut MagCalibrator, save: bool) {
     mag_cal.stop();
+    MAG_CAL_ACTIVE.store(false, Ordering::Relaxed);
     match mag_cal.solve() {
         Ok(res) => {
             if save {
@@ -928,9 +1055,9 @@ async fn blackbox_sd_task(
     let mut session = sdlog::SdLogSession::init_default(&mut sdmmc).await;
     SD_MODE_CARD.store(session.is_sd_ready(), Ordering::Relaxed);
 
-    // 若成功挂载 FAT32 卡，立即刷出开机头（FMT/PARM/MSG）并尝试加载卡上 `/APM/SCRIPTS/MAIN.WSM`
+    // 若成功挂载 FAT32 卡，立即刷出完整开机头（FMT + 248 PARM + MSG）并尝试加载卡上 `/APM/SCRIPTS/MAIN.WSM`
     if session.is_sd_ready() {
-        for _ in 0..16 {
+        for _ in 0..32 {
             let next_sec = {
                 let mut bb = BLACKBOX.lock().await;
                 let mut sec = [0u8; 512];
@@ -1064,13 +1191,14 @@ async fn telem1_mavlink_task(
 
             // 1 Hz HEARTBEAT + POWER_STATUS + VFR_HUD + RC_CHANNELS
             if tick_idx.is_multiple_of(5) {
-                if let Some(n) = encode_heartbeat(
+                if let Some(n) = encode_heartbeat_with_state(
                     sys_id,
                     1,
                     seq,
                     snap.vehicle_class,
                     snap.mode,
                     snap.armed,
+                    heartbeat_sys_state(&snap),
                     &mut pkt,
                 ) {
                     seq = seq.wrapping_add(1);
@@ -1139,8 +1267,8 @@ async fn telem1_mavlink_task(
                 }
             }
 
-            let single_idx = TELEM1_PARAM_IDX.swap(0xFF, Ordering::Relaxed);
-            if single_idx != 0xFF {
+            let single_idx = TELEM1_PARAM_IDX.swap(u16::MAX, Ordering::Relaxed);
+            if single_idx != u16::MAX {
                 let params = *SHARED_PARAMS.lock().await;
                 if let Some(n) =
                     encode_param_value(sys_id, 1, seq, &params, single_idx as usize, &mut pkt)
@@ -1407,15 +1535,16 @@ async fn usb_mavlink_task(
                 }
 
                 // 1 Hz: HEARTBEAT + SYS_STATUS + SYSTEM_TIME + POWER_STATUS + BATTERY_STATUS
-                //       + MEMINFO + HWSTATUS + EKF_STATUS_REPORT + MISSION_CURRENT
+                //       + SENSOR_OFFSETS + MEMINFO + HWSTATUS + EKF_STATUS_REPORT + MISSION_CURRENT
                 if tick_idx.is_multiple_of(20) {
-                    if let Some(n) = encode_heartbeat(
+                    if let Some(n) = encode_heartbeat_with_state(
                         sys_id,
                         1,
                         seq,
                         snap.vehicle_class,
                         snap.mode,
                         snap.armed,
+                        heartbeat_sys_state(&snap),
                         &mut pkt,
                     ) {
                         seq = seq.wrapping_add(1);
@@ -1602,9 +1731,38 @@ async fn usb_mavlink_task(
                             break;
                         }
                     }
+
+                    let sensor_ofs = SensorOffsets {
+                        mag_declination_rad: params_now.compass_dec_rad,
+                        raw_press_pa: snap.pressure_pa as i32,
+                        raw_temp_cdeg: (snap.baro_temp_c * 100.0) as i32,
+                        gyro_cal: [
+                            params_now.ins_gyroffs_x,
+                            params_now.ins_gyroffs_y,
+                            params_now.ins_gyroffs_z,
+                        ],
+                        accel_cal: [
+                            params_now.ins_accoffs_x,
+                            params_now.ins_accoffs_y,
+                            params_now.ins_accoffs_z,
+                        ],
+                        mag_ofs: [
+                            params_now.compass_ofs_x as i16,
+                            params_now.compass_ofs_y as i16,
+                            params_now.compass_ofs_z as i16,
+                        ],
+                    };
+                    if let Some(n) =
+                        encode_sensor_offsets(sys_id, 1, seq, &sensor_ofs, &mut pkt)
+                    {
+                        seq = seq.wrapping_add(1);
+                        if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
+                            break;
+                        }
+                    }
                 }
 
-                // 0.2 Hz: HOME_POSITION (242)
+                // 0.2 Hz: HOME_POSITION (242) + GPS_GLOBAL_ORIGIN (49)
                 if tick_idx % 100 == 10 {
                     let home = MavHomePosition {
                         latitude_e7: snap.home_lat_e7,
@@ -1615,6 +1773,21 @@ async fn usb_mavlink_task(
                         approach_xyz: [0.0, 0.0, -1.0],
                     };
                     if let Some(n) = encode_home_position(sys_id, 1, seq, &home, &mut pkt) {
+                        seq = seq.wrapping_add(1);
+                        if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    if let Some(n) = encode_gps_global_origin(
+                        sys_id,
+                        1,
+                        seq,
+                        snap.home_lat_e7,
+                        snap.home_lon_e7,
+                        snap.home_alt_mm,
+                        snap.timestamp_us,
+                        &mut pkt,
+                    ) {
                         seq = seq.wrapping_add(1);
                         if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
                             break;
@@ -1932,9 +2105,83 @@ async fn usb_mavlink_task(
                             break;
                         }
                     }
+                    let tgt_q: Quat<BodyFrd, WorldNed> = Quat::from_euler(EulerRpy {
+                        roll: snap.target_euler[0],
+                        pitch: snap.target_euler[1],
+                        yaw: snap.target_euler[2],
+                    });
+                    let att_tgt = AttitudeTargetMsg {
+                        time_boot_ms: boot_ms,
+                        q: tgt_q.wxyz,
+                        body_roll_rate: snap.gyro_rad_s[0],
+                        body_pitch_rate: snap.gyro_rad_s[1],
+                        body_yaw_rate: snap.gyro_rad_s[2],
+                        thrust: snap.target_thrust.clamp(0.0, 1.0),
+                        type_mask: 0,
+                    };
+                    if let Some(n) =
+                        encode_attitude_target(sys_id, 1, seq, &att_tgt, &mut pkt)
+                    {
+                        seq = seq.wrapping_add(1);
+                        if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
+                            break;
+                        }
+                    }
                 }
 
-                // PARAM_REQUEST_LIST 全表下发（108 项 ArduPilot 标准参数含 24-bit DEVID/HWID）
+                // 经典 MAVLink LOG_DATA 流式分块下载（每 50ms 推送至多 8×90B = 720B，适配 MP "Download DataFlash Log Via Mavlink"）
+                let mut dl_job = LOG_DL_JOB.lock(|c| c.get());
+                if dl_job.active {
+                    let mut chunks = [[0u8; 90]; 8];
+                    let mut chunk_ofs = [0u32; 8];
+                    let mut chunk_len = [0usize; 8];
+                    let mut chunk_cnt = 0usize;
+                    {
+                        let bb = BLACKBOX.lock().await;
+                        let data = bb.ram_bytes();
+                        let total = data.len() as u32;
+                        while chunk_cnt < 8 && dl_job.next_ofs < dl_job.end_ofs {
+                            if dl_job.next_ofs >= total {
+                                chunk_ofs[chunk_cnt] = dl_job.next_ofs;
+                                chunk_len[chunk_cnt] = 0;
+                                chunk_cnt += 1;
+                                dl_job.active = false;
+                                break;
+                            }
+                            let rem_req = (dl_job.end_ofs - dl_job.next_ofs) as usize;
+                            let rem_buf = (total - dl_job.next_ofs) as usize;
+                            let n = rem_req.min(rem_buf).min(90);
+                            let s = dl_job.next_ofs as usize;
+                            chunks[chunk_cnt][..n].copy_from_slice(&data[s..s + n]);
+                            chunk_ofs[chunk_cnt] = dl_job.next_ofs;
+                            chunk_len[chunk_cnt] = n;
+                            chunk_cnt += 1;
+                            dl_job.next_ofs = dl_job.next_ofs.saturating_add(n as u32);
+                            if dl_job.next_ofs >= dl_job.end_ofs {
+                                dl_job.active = false;
+                            }
+                        }
+                    }
+                    LOG_DL_JOB.lock(|c| c.set(dl_job));
+                    for i in 0..chunk_cnt {
+                        if let Some(n) = encode_log_data(
+                            sys_id,
+                            1,
+                            seq,
+                            dl_job.id,
+                            chunk_ofs[i],
+                            &chunks[i][..chunk_len[i]],
+                            &mut pkt,
+                        ) {
+                            seq = seq.wrapping_add(1);
+                            if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // PARAM_REQUEST_LIST 全表下发（248 项 ArduPilot 标准参数含 MP 全页面参数与 24-bit HWID）
                 if PENDING_PARAM_DUMP.swap(false, Ordering::Relaxed) {
                     let params = *SHARED_PARAMS.lock().await;
                     for idx in 0..CoreParams::param_count() {
@@ -1949,8 +2196,8 @@ async fn usb_mavlink_task(
                 }
 
                 // 单条 PARAM_SET / PARAM_REQUEST_READ 回包
-                let single_idx = PENDING_PARAM_IDX.swap(0xFF, Ordering::Relaxed);
-                if single_idx != 0xFF {
+                let single_idx = PENDING_PARAM_IDX.swap(u16::MAX, Ordering::Relaxed);
+                if single_idx != u16::MAX {
                     let params = *SHARED_PARAMS.lock().await;
                     if let Some(n) =
                         encode_param_value(sys_id, 1, seq, &params, single_idx as usize, &mut pkt)
@@ -2160,8 +2407,10 @@ async fn handle_gcs_frame(
                     }
                     FRAM_SAVE_SIGNAL.signal(new_params);
                     match sink {
-                        MavLinkSink::Usb => PENDING_PARAM_IDX.store(idx as u8, Ordering::Relaxed),
-                        MavLinkSink::Telem1 => TELEM1_PARAM_IDX.store(idx as u8, Ordering::Relaxed),
+                        MavLinkSink::Usb => PENDING_PARAM_IDX.store(idx as u16, Ordering::Relaxed),
+                        MavLinkSink::Telem1 => {
+                            TELEM1_PARAM_IDX.store(idx as u16, Ordering::Relaxed)
+                        }
                     }
                 }
             }
@@ -2300,9 +2549,19 @@ async fn handle_gcs_frame(
                             MSG_ID_PROTOCOL_VERSION => {
                                 send_protocol_version(sink, sys_id, reply_seq);
                             }
-                            MSG_ID_HOME_POSITION => {
+                            MSG_ID_HOME_POSITION | MSG_ID_GPS_GLOBAL_ORIGIN => {
                                 let snap = rt_loop::read_snapshot();
                                 send_home_position(sink, sys_id, reply_seq, &snap);
+                            }
+                            MSG_ID_SENSOR_OFFSETS => {
+                                let snap = rt_loop::read_snapshot();
+                                let cur = rt_loop::read_current_params();
+                                send_sensor_offsets(sink, sys_id, reply_seq, &snap, &cur);
+                            }
+                            MSG_ID_ATTITUDE_TARGET => {
+                                let snap = rt_loop::read_snapshot();
+                                let boot_ms = (Instant::now().as_micros() / 1000) as u32;
+                                send_attitude_target(sink, sys_id, reply_seq, boot_ms, &snap);
                             }
                             MSG_ID_STATUSTEXT => {
                                 send_ardupilot_banner(sink, sys_id, reply_seq);
@@ -2337,6 +2596,62 @@ async fn handle_gcs_frame(
                             home_snap.home_lon_e7 = lon_e7;
                             home_snap.home_alt_mm = (alt_m * 1000.0) as i32;
                             send_home_position(sink, sys_id, reply_seq, &home_snap);
+                            MAV_RESULT_ACCEPTED
+                        } else if command == MAV_CMD_DO_SET_SERVO {
+                            let ch = params[0].max(0.0) as u8;
+                            let pwm = params[1].max(0.0) as u16;
+                            if rt_loop::set_aux_servo_override(ch, pwm) {
+                                MAV_RESULT_ACCEPTED
+                            } else {
+                                MAV_RESULT_DENIED
+                            }
+                        } else if command == MAV_CMD_DO_CHANGE_SPEED {
+                            let spd = params[1];
+                            if spd.is_finite() && (0.5..=25.0).contains(&spd) {
+                                commit_params_update(|p| p.wpnav_speed_mps = spd).await;
+                                MAV_RESULT_ACCEPTED
+                            } else {
+                                MAV_RESULT_DENIED
+                            }
+                        } else if command == MAV_CMD_PREFLIGHT_STORAGE {
+                            let action = params[0].max(0.0) as u8;
+                            match action {
+                                0 => MAV_RESULT_ACCEPTED,
+                                1 => {
+                                    let cur = *SHARED_PARAMS.lock().await;
+                                    FRAM_SAVE_SIGNAL.signal(cur);
+                                    push_statustext(
+                                        MAV_SEVERITY_INFO,
+                                        "Parameters saved to FRAM",
+                                    );
+                                    MAV_RESULT_ACCEPTED
+                                }
+                                2 => {
+                                    commit_params_update(|p| p.reset_preserving_hw_ids()).await;
+                                    push_statustext(
+                                        MAV_SEVERITY_WARNING,
+                                        "Parameters reset to defaults",
+                                    );
+                                    MAV_RESULT_ACCEPTED
+                                }
+                                _ => MAV_RESULT_UNSUPPORTED,
+                            }
+                        } else if command == MAV_CMD_NAV_RETURN_TO_LAUNCH {
+                            rt_loop::request_mode_switch(FlightMode::Rtl);
+                            MAV_RESULT_ACCEPTED
+                        } else if command == MAV_CMD_NAV_LAND {
+                            rt_loop::request_mode_switch(FlightMode::Land);
+                            MAV_RESULT_ACCEPTED
+                        } else if command == MAV_CMD_NAV_TAKEOFF {
+                            if rt_loop::read_snapshot().armed {
+                                rt_loop::request_mode_switch(FlightMode::Guided);
+                                MAV_RESULT_ACCEPTED
+                            } else {
+                                push_statustext(MAV_SEVERITY_ERROR, "PreArm: Vehicle not armed");
+                                MAV_RESULT_DENIED
+                            }
+                        } else if command == MAV_CMD_MISSION_START {
+                            rt_loop::request_mode_switch(FlightMode::Auto);
                             MAV_RESULT_ACCEPTED
                         } else if command == MAV_CMD_DO_SET_MODE {
                             let snap = rt_loop::read_snapshot();
@@ -2374,7 +2689,7 @@ async fn handle_gcs_frame(
             }
         }
         GcsInboundFrame::MissionRequestList(req) => {
-            let count = {
+            let count = if req.mission_type == MAV_MISSION_TYPE_MISSION {
                 let mut guard = GCS_MISSION.lock().await;
                 let st = guard.get_or_insert_with(|| GcsMissionState {
                     store: MissionStore::new(),
@@ -2383,16 +2698,18 @@ async fn handle_gcs_frame(
                     upload_next_seq: 0,
                 });
                 st.store.len() as u16
+            } else {
+                0
             };
             let mut buf = [0u8; 280];
             if let Some(n) = encode_mission_count(
-                1,
+                sys_id,
                 1,
                 *reply_seq,
                 count,
                 req.src_sys_id,
                 req.src_comp_id,
-                MAV_MISSION_TYPE_MISSION,
+                req.mission_type,
                 &mut buf,
             ) {
                 *reply_seq = reply_seq.wrapping_add(1);
@@ -2584,17 +2901,19 @@ async fn handle_gcs_frame(
             }
         }
         GcsInboundFrame::MissionClearAll(clr) => {
-            {
-                let mut guard = GCS_MISSION.lock().await;
-                if let Some(st) = guard.as_mut() {
-                    st.store.clear();
-                    st.upload_active = false;
+            if clr.mission_type == MAV_MISSION_TYPE_MISSION {
+                {
+                    let mut guard = GCS_MISSION.lock().await;
+                    if let Some(st) = guard.as_mut() {
+                        st.store.clear();
+                        st.upload_active = false;
+                    }
                 }
+                rt_loop::push_mission_sync(rt_loop::MissionSyncCmd::Clear);
             }
-            rt_loop::push_mission_sync(rt_loop::MissionSyncCmd::Clear);
             let mut buf = [0u8; 280];
             if let Some(n) = encode_mission_ack(
-                1,
+                sys_id,
                 1,
                 *reply_seq,
                 clr.src_sys_id,
@@ -2606,6 +2925,88 @@ async fn handle_gcs_frame(
                 *reply_seq = reply_seq.wrapping_add(1);
                 push_reply_to(sink, buf, n);
             }
+        }
+        GcsInboundFrame::CommandAck { command, .. } => {
+            if command == MAV_CMD_ACCELCAL_VEHICLE_POS {
+                let pos = PENDING_ACCEL_FACE.swap(0, Ordering::Relaxed);
+                if let Some(face) = AccelFace::from_mavlink_pos(pos) {
+                    rt_loop::request_calibration(CalCommand::AccelFace(face));
+                }
+            }
+        }
+        GcsInboundFrame::SetGpsGlobalOrigin(org) => {
+            rt_loop::request_set_home(
+                org.latitude_e7,
+                org.longitude_e7,
+                org.altitude_mm as f32 * 0.001,
+            );
+            let mut buf = [0u8; 280];
+            if let Some(n) = encode_gps_global_origin(
+                sys_id,
+                1,
+                *reply_seq,
+                org.latitude_e7,
+                org.longitude_e7,
+                org.altitude_mm,
+                Instant::now().as_micros(),
+                &mut buf,
+            ) {
+                *reply_seq = reply_seq.wrapping_add(1);
+                push_reply_to(sink, buf, n);
+            }
+        }
+        GcsInboundFrame::Timesync(ts) => {
+            if ts.tc1 == 0 {
+                let mut buf = [0u8; 280];
+                let local_ns = (Instant::now().as_micros() as i64).saturating_mul(1000);
+                if let Some(n) = encode_timesync(sys_id, 1, *reply_seq, local_ns, ts.ts1, &mut buf)
+                {
+                    *reply_seq = reply_seq.wrapping_add(1);
+                    push_reply_to(sink, buf, n);
+                }
+            }
+        }
+        GcsInboundFrame::LogRequestList(_req) => {
+            let size = BLACKBOX.lock().await.ram_used_bytes() as u32;
+            let id = sdlog::SD_LOG_FILE_NUM.load(Ordering::Relaxed).max(1) as u16;
+            let entry = LogEntryMsg {
+                time_utc: 0,
+                size,
+                id,
+                num_logs: 1,
+                last_log_num: id,
+            };
+            let mut buf = [0u8; 280];
+            if let Some(n) = encode_log_entry(sys_id, 1, *reply_seq, &entry, &mut buf) {
+                *reply_seq = reply_seq.wrapping_add(1);
+                push_reply_to(sink, buf, n);
+            }
+        }
+        GcsInboundFrame::LogRequestData(req) => {
+            let end_ofs = req.ofs.saturating_add(req.count);
+            LOG_DL_JOB.lock(|c| {
+                c.set(LogDownloadJob {
+                    active: true,
+                    id: req.id,
+                    next_ofs: req.ofs,
+                    end_ofs,
+                });
+            });
+        }
+        GcsInboundFrame::LogErase { .. } => {
+            let params = *SHARED_PARAMS.lock().await;
+            {
+                let mut bb = BLACKBOX.lock().await;
+                bb.write_boot_header(&params, "RustPilot X7+ v0.8 Log Reset");
+            }
+            push_statustext(MAV_SEVERITY_INFO, "Logs erased");
+        }
+        GcsInboundFrame::LogRequestEnd { .. } => {
+            LOG_DL_JOB.lock(|c| {
+                let mut job = c.get();
+                job.active = false;
+                c.set(job);
+            });
         }
         GcsInboundFrame::FileTransferProtocol { .. } => {
             let mut buf = [0u8; 280];
@@ -2714,7 +3115,7 @@ async fn usb_secondary_console_task(
             line.clear();
             let _ = writeln!(
                 line,
-                "[X7+ v0.7] P1={} P2={} mode={} rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m 5V={:.2}V arm={} prearm=0x{:02X} jit={}us p1={}/{}us p2={}us rc={} sd={}\r",
+                "[X7+ v0.8] P1={} P2={} mode={} rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m 5V={:.2}V arm={} prearm=0x{:02X} jit={}us p1={}/{}us p2={}us rc={} sd={}\r",
                 snap.loop_count,
                 snap.p2_loop_count,
                 to_ardupilot_custom_mode(snap.vehicle_class, snap.mode),
@@ -2865,7 +3266,7 @@ async fn main(spawner: Spawner) {
     format_stm32_uid(&mut uid_str);
     uart_print(
         &mut dbg_uart,
-        "\r\n=== RustPilot v0.7.0 | CUAV X7+ (ArduPilot MAVLink/HWID/STATUSTEXT Full Parity + 4kHz P1 + 500Hz ESKF) ===\r\n",
+        "\r\n=== RustPilot v0.8.0 | CUAV X7+ (Mission Planner Full UI & Feature Parity + 248 Params) ===\r\n",
     );
 
     Timer::after_millis(80).await;
@@ -3213,7 +3614,7 @@ async fn main(spawner: Spawner) {
     let mut rep_str: String<896> = String::new();
     let _ = writeln!(
         rep_str,
-        "\r\n=== RustPilot v0.7.0 | CUAV X7+ (ArduPilot MAVLink/HWID/STATUSTEXT Full Parity) ===\r\n\
+        "\r\n=== RustPilot v0.8.0 | CUAV X7+ (Mission Planner Full UI Parity | 248 Params | 4kHz P1 + 500Hz ESKF) ===\r\n\
          UID={} | BRD={} | BOOT={} | FRAM={} ({}, seq={}, PARAMS={})\r\n\
          [IMU ] ICM42688P=0x{:02X}(ID={}) | ICM20689#1=0x{:02X}(ID={}) | ICM20689#2=0x{:02X}(ID={})\r\n\
          [BARO] MS5611#1 crc4={}(ID={}) | MS5611#2 crc4={}(ID={})\r\n\
@@ -3260,7 +3661,7 @@ async fn main(spawner: Spawner) {
     {
         let mut bb = BLACKBOX.lock().await;
         bb.set_board_info(&rep_str);
-        bb.write_boot_header(&boot_params, "RustPilot X7+ v0.7 ArduPilot-Compat");
+        bb.write_boot_header(&boot_params, "RustPilot X7+ v0.8 MP-Full-Parity");
     }
 
     if icm42688_ok || icm20689_1_ok || icm20689_2_ok {

@@ -240,6 +240,71 @@ pub struct CoreParams {
     pub mot_spin_min: f32,
     pub atc_rat_rll_fltd: f32,
     pub log_backend_type: u8,
+
+    // --- 108..248: Mission Planner 全页面参数（RC 校准、舵机输出、6 段模式、罗盘、失控、扩展调参、串口）(v0.8) ---
+    pub rcmap: [u8; 4],
+    pub rc_options: u16,
+    pub rc_min: [u16; 8],
+    pub rc_trim: [u16; 8],
+    pub rc_max: [u16; 8],
+    pub rc_rev: [u8; 8],
+    pub servo_func: [i16; 8],
+    pub servo_min: [u16; 8],
+    pub servo_trim: [u16; 8],
+    pub servo_max: [u16; 8],
+    pub servo_rev: [u8; 8],
+    pub fltmode_ch: u8,
+    pub fltmode: [u8; 6],
+    pub simple_modes: u8,
+    pub super_simple: u8,
+    pub compass_enable: bool,
+    pub compass_use2: bool,
+    pub compass_use3: bool,
+    pub compass_prio2_id: u32,
+    pub compass_prio3_id: u32,
+    pub compass_extern: [u8; 3],
+    pub compass_orient: [u8; 3],
+    pub compass_autodec: bool,
+    pub compass_dec_rad: f32,
+    pub compass_learn: u8,
+    pub compass_cal_fit: f32,
+    pub fs_thr_value: u16,
+    pub fs_gcs_enable: u8,
+    pub fs_ekf_action: u8,
+    pub fs_ekf_thresh: f32,
+    pub batt_fs_low_act: u8,
+    pub batt_fs_crt_act: u8,
+    pub batt_capacity_mah: u32,
+    pub batt_arm_volt: f32,
+    pub batt_volt_pin: i8,
+    pub batt_curr_pin: i8,
+    pub log_bitmask: u32,
+    pub angle_max_deg: f32,
+    pub pilot_speed_up_mps: f32,
+    pub pilot_accel_z_mps2: f32,
+    pub pilot_y_rate_dps: f32,
+    pub atc_rat_rll_imax: f32,
+    pub atc_rat_rll_fltt: f32,
+    pub atc_rat_pit_imax: f32,
+    pub atc_rat_pit_fltt: f32,
+    pub atc_rat_pit_fltd: f32,
+    pub atc_rat_yaw_imax: f32,
+    pub atc_rat_yaw_flte: f32,
+    pub psc_accz_p: f32,
+    pub psc_accz_i: f32,
+    pub psc_accz_d: f32,
+    pub mot_spin_max: f32,
+    pub mot_yaw_headroom: u16,
+    pub ins_use: [bool; 3],
+    pub serial0_protocol: i8,
+    pub serial0_baud: u16,
+    pub serial1_protocol: i8,
+    pub serial1_baud: u16,
+    pub serial3_protocol: i8,
+    pub serial3_baud: u16,
+    pub serial4_protocol: i8,
+    pub serial5_protocol: i8,
+    pub osd_type: u8,
 }
 
 impl CoreParams {
@@ -365,7 +430,94 @@ impl CoreParams {
             mot_spin_min: 0.12,
             atc_rat_rll_fltd: 20.0,
             log_backend_type: 1,
+            // 108..248 Mission Planner full UI parameters (v0.8)
+            rcmap: [1, 2, 3, 4],
+            rc_options: 0,
+            rc_min: [1000; 8],
+            rc_trim: [1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500],
+            rc_max: [2000; 8],
+            rc_rev: [0; 8],
+            servo_func: [33, 34, 35, 36, 0, 0, 0, 0],
+            servo_min: [1100; 8],
+            servo_trim: [1500; 8],
+            servo_max: [1900; 8],
+            servo_rev: [0; 8],
+            fltmode_ch: 5,
+            fltmode: [0, 2, 5, 6, 9, 3],
+            simple_modes: 0,
+            super_simple: 0,
+            compass_enable: true,
+            compass_use2: false,
+            compass_use3: false,
+            compass_prio2_id: 0,
+            compass_prio3_id: 0,
+            compass_extern: [0; 3],
+            compass_orient: [0; 3],
+            compass_autodec: true,
+            compass_dec_rad: 0.0,
+            compass_learn: 0,
+            compass_cal_fit: 16.0,
+            fs_thr_value: 975,
+            fs_gcs_enable: 0,
+            fs_ekf_action: 1,
+            fs_ekf_thresh: 0.8,
+            batt_fs_low_act: 2,
+            batt_fs_crt_act: 1,
+            batt_capacity_mah: 5200,
+            batt_arm_volt: 0.0,
+            batt_volt_pin: 14,
+            batt_curr_pin: 15,
+            log_bitmask: 176_126,
+            angle_max_deg: 45.0,
+            pilot_speed_up_mps: 2.5,
+            pilot_accel_z_mps2: 2.5,
+            pilot_y_rate_dps: 200.0,
+            atc_rat_rll_imax: 0.5,
+            atc_rat_rll_fltt: 20.0,
+            atc_rat_pit_imax: 0.5,
+            atc_rat_pit_fltt: 20.0,
+            atc_rat_pit_fltd: 20.0,
+            atc_rat_yaw_imax: 0.5,
+            atc_rat_yaw_flte: 2.5,
+            psc_accz_p: 0.5,
+            psc_accz_i: 1.0,
+            psc_accz_d: 0.0,
+            mot_spin_max: 0.95,
+            mot_yaw_headroom: 200,
+            ins_use: [true, true, true],
+            serial0_protocol: 2,
+            serial0_baud: 115,
+            serial1_protocol: 2,
+            serial1_baud: 57,
+            serial3_protocol: 5,
+            serial3_baud: 115,
+            serial4_protocol: 33,
+            serial5_protocol: 23,
+            osd_type: 5,
         }
+    }
+
+    /// 恢复出厂默认可调参数，同时保留硬件自动探测的 24-bit DEVID、板型与启动计数（对应 MP Reset to Default）
+    pub fn reset_preserving_hw_ids(&mut self) {
+        let mut fresh = Self::const_default();
+        fresh.brd_type = self.brd_type;
+        fresh.brd_serial_num = self.brd_serial_num;
+        fresh.stat_bootcnt = self.stat_bootcnt;
+        fresh.ins_acc_id = self.ins_acc_id;
+        fresh.ins_gyr_id = self.ins_gyr_id;
+        fresh.ins_acc2_id = self.ins_acc2_id;
+        fresh.ins_gyr2_id = self.ins_gyr2_id;
+        fresh.ins_acc3_id = self.ins_acc3_id;
+        fresh.ins_gyr3_id = self.ins_gyr3_id;
+        fresh.compass_dev_id = self.compass_dev_id;
+        fresh.compass_dev_id2 = self.compass_dev_id2;
+        fresh.compass_dev_id3 = self.compass_dev_id3;
+        fresh.compass_prio1_id = self.compass_prio1_id;
+        fresh.compass_prio2_id = self.compass_prio2_id;
+        fresh.compass_prio3_id = self.compass_prio3_id;
+        fresh.baro1_devid = self.baro1_devid;
+        fresh.baro2_devid = self.baro2_devid;
+        *self = fresh;
     }
 }
 
@@ -1472,10 +1624,157 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
         default_ap: 1.0,
         scale_to_si: 1.0,
     },
+    // --- 108..113: RC Channel Mapping & Options ---
+    ParamMeta { ap_name: "RCMAP_ROLL", group: "RCMAP", description: "Roll channel mapping (1..16)", ap_units: "", min: 1.0, max: 16.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RCMAP_PITCH", group: "RCMAP", description: "Pitch channel mapping (1..16)", ap_units: "", min: 1.0, max: 16.0, default_ap: 2.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RCMAP_THROTTLE", group: "RCMAP", description: "Throttle channel mapping (1..16)", ap_units: "", min: 1.0, max: 16.0, default_ap: 3.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RCMAP_YAW", group: "RCMAP", description: "Yaw channel mapping (1..16)", ap_units: "", min: 1.0, max: 16.0, default_ap: 4.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC_OPTIONS", group: "RC", description: "RC input options bitmask", ap_units: "", min: 0.0, max: 65535.0, default_ap: 0.0, scale_to_si: 1.0 },
+    // --- 113..145: RC1..RC8 Calibration (MIN / TRIM / MAX / REVERSED) ---
+    ParamMeta { ap_name: "RC1_MIN", group: "RC1", description: "RC channel 1 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC1_TRIM", group: "RC1", description: "RC channel 1 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC1_MAX", group: "RC1", description: "RC channel 1 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 2000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC1_REVERSED", group: "RC1", description: "RC channel 1 reverse (0=Normal, 1=Reversed)", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC2_MIN", group: "RC2", description: "RC channel 2 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC2_TRIM", group: "RC2", description: "RC channel 2 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC2_MAX", group: "RC2", description: "RC channel 2 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 2000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC2_REVERSED", group: "RC2", description: "RC channel 2 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC3_MIN", group: "RC3", description: "RC channel 3 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC3_TRIM", group: "RC3", description: "RC channel 3 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC3_MAX", group: "RC3", description: "RC channel 3 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 2000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC3_REVERSED", group: "RC3", description: "RC channel 3 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC4_MIN", group: "RC4", description: "RC channel 4 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC4_TRIM", group: "RC4", description: "RC channel 4 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC4_MAX", group: "RC4", description: "RC channel 4 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 2000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC4_REVERSED", group: "RC4", description: "RC channel 4 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC5_MIN", group: "RC5", description: "RC channel 5 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC5_TRIM", group: "RC5", description: "RC channel 5 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC5_MAX", group: "RC5", description: "RC channel 5 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 2000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC5_REVERSED", group: "RC5", description: "RC channel 5 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC6_MIN", group: "RC6", description: "RC channel 6 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC6_TRIM", group: "RC6", description: "RC channel 6 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC6_MAX", group: "RC6", description: "RC channel 6 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 2000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC6_REVERSED", group: "RC6", description: "RC channel 6 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC7_MIN", group: "RC7", description: "RC channel 7 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC7_TRIM", group: "RC7", description: "RC channel 7 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC7_MAX", group: "RC7", description: "RC channel 7 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 2000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC7_REVERSED", group: "RC7", description: "RC channel 7 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC8_MIN", group: "RC8", description: "RC channel 8 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC8_TRIM", group: "RC8", description: "RC channel 8 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC8_MAX", group: "RC8", description: "RC channel 8 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 2000.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC8_REVERSED", group: "RC8", description: "RC channel 8 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    // --- 145..185: SERVO1..SERVO8 Output Table ---
+    ParamMeta { ap_name: "SERVO1_FUNCTION", group: "SERVO1", description: "Servo 1 output function (33=Motor1)", ap_units: "", min: 0.0, max: 160.0, default_ap: 33.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO1_MIN", group: "SERVO1", description: "Servo 1 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1100.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO1_TRIM", group: "SERVO1", description: "Servo 1 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO1_MAX", group: "SERVO1", description: "Servo 1 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1900.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO1_REVERSED", group: "SERVO1", description: "Servo 1 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO2_FUNCTION", group: "SERVO2", description: "Servo 2 output function (34=Motor2)", ap_units: "", min: 0.0, max: 160.0, default_ap: 34.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO2_MIN", group: "SERVO2", description: "Servo 2 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1100.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO2_TRIM", group: "SERVO2", description: "Servo 2 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO2_MAX", group: "SERVO2", description: "Servo 2 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1900.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO2_REVERSED", group: "SERVO2", description: "Servo 2 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO3_FUNCTION", group: "SERVO3", description: "Servo 3 output function (35=Motor3)", ap_units: "", min: 0.0, max: 160.0, default_ap: 35.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO3_MIN", group: "SERVO3", description: "Servo 3 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1100.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO3_TRIM", group: "SERVO3", description: "Servo 3 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO3_MAX", group: "SERVO3", description: "Servo 3 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1900.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO3_REVERSED", group: "SERVO3", description: "Servo 3 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO4_FUNCTION", group: "SERVO4", description: "Servo 4 output function (36=Motor4)", ap_units: "", min: 0.0, max: 160.0, default_ap: 36.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO4_MIN", group: "SERVO4", description: "Servo 4 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1100.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO4_TRIM", group: "SERVO4", description: "Servo 4 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO4_MAX", group: "SERVO4", description: "Servo 4 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1900.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO4_REVERSED", group: "SERVO4", description: "Servo 4 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO5_FUNCTION", group: "SERVO5", description: "Servo 5 output function", ap_units: "", min: 0.0, max: 160.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO5_MIN", group: "SERVO5", description: "Servo 5 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1100.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO5_TRIM", group: "SERVO5", description: "Servo 5 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO5_MAX", group: "SERVO5", description: "Servo 5 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1900.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO5_REVERSED", group: "SERVO5", description: "Servo 5 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO6_FUNCTION", group: "SERVO6", description: "Servo 6 output function", ap_units: "", min: 0.0, max: 160.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO6_MIN", group: "SERVO6", description: "Servo 6 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1100.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO6_TRIM", group: "SERVO6", description: "Servo 6 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO6_MAX", group: "SERVO6", description: "Servo 6 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1900.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO6_REVERSED", group: "SERVO6", description: "Servo 6 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO7_FUNCTION", group: "SERVO7", description: "Servo 7 output function", ap_units: "", min: 0.0, max: 160.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO7_MIN", group: "SERVO7", description: "Servo 7 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1100.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO7_TRIM", group: "SERVO7", description: "Servo 7 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO7_MAX", group: "SERVO7", description: "Servo 7 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1900.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO7_REVERSED", group: "SERVO7", description: "Servo 7 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO8_FUNCTION", group: "SERVO8", description: "Servo 8 output function", ap_units: "", min: 0.0, max: 160.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO8_MIN", group: "SERVO8", description: "Servo 8 minimum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1100.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO8_TRIM", group: "SERVO8", description: "Servo 8 trim PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1500.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO8_MAX", group: "SERVO8", description: "Servo 8 maximum PWM", ap_units: "us", min: 800.0, max: 2200.0, default_ap: 1900.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERVO8_REVERSED", group: "SERVO8", description: "Servo 8 reverse", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    // --- 185..194: Flight Modes ---
+    ParamMeta { ap_name: "FLTMODE_CH", group: "FLTMODE", description: "RC channel used for 6-position flight mode switch", ap_units: "", min: 5.0, max: 16.0, default_ap: 5.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FLTMODE1", group: "FLTMODE", description: "Flight mode 1 (PWM <= 1230)", ap_units: "", min: 0.0, max: 31.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FLTMODE2", group: "FLTMODE", description: "Flight mode 2 (PWM 1231..1360)", ap_units: "", min: 0.0, max: 31.0, default_ap: 2.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FLTMODE3", group: "FLTMODE", description: "Flight mode 3 (PWM 1361..1490)", ap_units: "", min: 0.0, max: 31.0, default_ap: 5.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FLTMODE4", group: "FLTMODE", description: "Flight mode 4 (PWM 1491..1620)", ap_units: "", min: 0.0, max: 31.0, default_ap: 6.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FLTMODE5", group: "FLTMODE", description: "Flight mode 5 (PWM 1621..1749)", ap_units: "", min: 0.0, max: 31.0, default_ap: 9.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FLTMODE6", group: "FLTMODE", description: "Flight mode 6 (PWM >= 1750)", ap_units: "", min: 0.0, max: 31.0, default_ap: 3.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SIMPLE", group: "FLTMODE", description: "Simple mode bitmask for flight modes 1..6", ap_units: "", min: 0.0, max: 63.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SUPER_SIMPLE", group: "FLTMODE", description: "Super simple mode bitmask for flight modes 1..6", ap_units: "", min: 0.0, max: 63.0, default_ap: 0.0, scale_to_si: 1.0 },
+    // --- 194..209: Compass Full UI Cards ---
+    ParamMeta { ap_name: "COMPASS_ENABLE", group: "COMPASS", description: "Enable compass subsystem", ap_units: "", min: 0.0, max: 1.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_USE2", group: "COMPASS", description: "Use compass 2 for yaw", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_USE3", group: "COMPASS", description: "Use compass 3 for yaw", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_PRIO2_ID", group: "COMPASS", description: "Second priority compass 24-bit device ID", ap_units: "", min: 0.0, max: 16_777_215.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_PRIO3_ID", group: "COMPASS", description: "Third priority compass 24-bit device ID", ap_units: "", min: 0.0, max: 16_777_215.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_EXTERN", group: "COMPASS", description: "Compass 1 external flag (0=Internal, 1=External)", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_EXTERN2", group: "COMPASS", description: "Compass 2 external flag", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_EXTERN3", group: "COMPASS", description: "Compass 3 external flag", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_ORIENT", group: "COMPASS", description: "Compass 1 board orientation enum", ap_units: "", min: 0.0, max: 48.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_ORIENT2", group: "COMPASS", description: "Compass 2 board orientation enum", ap_units: "", min: 0.0, max: 48.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_ORIENT3", group: "COMPASS", description: "Compass 3 board orientation enum", ap_units: "", min: 0.0, max: 48.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_AUTODEC", group: "COMPASS", description: "Automatic magnetic declination lookup", ap_units: "", min: 0.0, max: 1.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_DEC", group: "COMPASS", description: "Magnetic declination angle", ap_units: "rad", min: -core::f32::consts::PI, max: core::f32::consts::PI, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_LEARN", group: "COMPASS", description: "In-flight compass offset learning mode", ap_units: "", min: 0.0, max: 3.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "COMPASS_CAL_FIT", group: "COMPASS", description: "Compass calibration maximum fit threshold", ap_units: "mGauss", min: 4.0, max: 64.0, default_ap: 16.0, scale_to_si: 1.0 },
+    // --- 209..220: FailSafe, Battery & Logging ---
+    ParamMeta { ap_name: "FS_THR_VALUE", group: "FS", description: "Throttle PWM below which RC failsafe triggers", ap_units: "us", min: 900.0, max: 1150.0, default_ap: 975.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FS_GCS_ENABLE", group: "FS", description: "GCS heartbeat failsafe action", ap_units: "", min: 0.0, max: 5.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FS_EKF_ACTION", group: "FS", description: "EKF failsafe action (1=Land, 2=AltHold, 3=Land even Stabilize)", ap_units: "", min: 0.0, max: 3.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "FS_EKF_THRESH", group: "FS", description: "EKF innovation variance failsafe threshold", ap_units: "", min: 0.5, max: 1.5, default_ap: 0.8, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "BATT_FS_LOW_ACT", group: "BATT", description: "Low battery failsafe action (0=None, 1=Land, 2=RTL)", ap_units: "", min: 0.0, max: 6.0, default_ap: 2.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "BATT_FS_CRT_ACT", group: "BATT", description: "Critical battery failsafe action (0=None, 1=Land, 2=RTL)", ap_units: "", min: 0.0, max: 6.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "BATT_CAPACITY", group: "BATT", description: "Battery pack nominal capacity", ap_units: "mAh", min: 0.0, max: 100_000.0, default_ap: 5200.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "BATT_ARM_VOLT", group: "BATT", description: "Minimum battery voltage required to arm", ap_units: "V", min: 0.0, max: 60.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "BATT_VOLT_PIN", group: "BATT", description: "Battery voltage ADC pin index", ap_units: "", min: -1.0, max: 32.0, default_ap: 14.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "BATT_CURR_PIN", group: "BATT", description: "Battery current ADC pin index", ap_units: "", min: -1.0, max: 32.0, default_ap: 15.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "LOG_BITMASK", group: "LOG", description: "DataFlash log message group bitmask", ap_units: "", min: 0.0, max: 1_048_575.0, default_ap: 176_126.0, scale_to_si: 1.0 },
+    // --- 220..248: Extended Tuning, INS & Serial/OSD ---
+    ParamMeta { ap_name: "ANGLE_MAX", group: "PILOT", description: "Maximum lean angle in all flight modes", ap_units: "cdeg", min: 1000.0, max: 8000.0, default_ap: 4500.0, scale_to_si: 0.01 },
+    ParamMeta { ap_name: "PILOT_SPEED_UP", group: "PILOT", description: "Maximum pilot vertical climb rate", ap_units: "cm/s", min: 50.0, max: 500.0, default_ap: 250.0, scale_to_si: 0.01 },
+    ParamMeta { ap_name: "PILOT_ACCEL_Z", group: "PILOT", description: "Pilot vertical acceleration", ap_units: "cm/s/s", min: 50.0, max: 500.0, default_ap: 250.0, scale_to_si: 0.01 },
+    ParamMeta { ap_name: "PILOT_Y_RATE", group: "PILOT", description: "Pilot maximum yaw rotation rate", ap_units: "deg/s", min: 20.0, max: 500.0, default_ap: 200.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "ATC_RAT_RLL_IMAX", group: "ATC", description: "Roll rate controller integrator max", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.5, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "ATC_RAT_RLL_FLTT", group: "ATC", description: "Roll rate target low-pass filter", ap_units: "Hz", min: 0.0, max: 100.0, default_ap: 20.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "ATC_RAT_PIT_IMAX", group: "ATC", description: "Pitch rate controller integrator max", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.5, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "ATC_RAT_PIT_FLTT", group: "ATC", description: "Pitch rate target low-pass filter", ap_units: "Hz", min: 0.0, max: 100.0, default_ap: 20.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "ATC_RAT_PIT_FLTD", group: "ATC", description: "Pitch rate D-term low-pass filter", ap_units: "Hz", min: 5.0, max: 200.0, default_ap: 20.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "ATC_RAT_YAW_IMAX", group: "ATC", description: "Yaw rate controller integrator max", ap_units: "", min: 0.0, max: 1.0, default_ap: 0.5, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "ATC_RAT_YAW_FLTE", group: "ATC", description: "Yaw rate error low-pass filter", ap_units: "Hz", min: 0.0, max: 20.0, default_ap: 2.5, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "PSC_ACCZ_P", group: "PSC", description: "Vertical acceleration controller P gain", ap_units: "", min: 0.1, max: 2.0, default_ap: 0.5, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "PSC_ACCZ_I", group: "PSC", description: "Vertical acceleration controller I gain", ap_units: "", min: 0.0, max: 3.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "PSC_ACCZ_D", group: "PSC", description: "Vertical acceleration controller D gain", ap_units: "", min: 0.0, max: 0.4, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "MOT_SPIN_MAX", group: "MOT", description: "Motor maximum normalized thrust", ap_units: "", min: 0.8, max: 1.0, default_ap: 0.95, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "MOT_YAW_HEADROOM", group: "MOT", description: "Motor yaw authority headroom", ap_units: "", min: 0.0, max: 500.0, default_ap: 200.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "INS_USE", group: "INS", description: "Use primary IMU (IMU0)", ap_units: "", min: 0.0, max: 1.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "INS_USE2", group: "INS", description: "Use secondary IMU (IMU1)", ap_units: "", min: 0.0, max: 1.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "INS_USE3", group: "INS", description: "Use tertiary IMU (IMU2)", ap_units: "", min: 0.0, max: 1.0, default_ap: 1.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERIAL0_PROTOCOL", group: "SERIAL", description: "USB Console/MAVLink protocol (2=MAVLink2)", ap_units: "", min: -1.0, max: 50.0, default_ap: 2.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERIAL0_BAUD", group: "SERIAL", description: "USB baud rate code (115=115200)", ap_units: "", min: 1.0, max: 2000.0, default_ap: 115.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERIAL1_PROTOCOL", group: "SERIAL", description: "TELEM1 (USART2) protocol (2=MAVLink2)", ap_units: "", min: -1.0, max: 50.0, default_ap: 2.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERIAL1_BAUD", group: "SERIAL", description: "TELEM1 baud rate code (57=57600)", ap_units: "", min: 1.0, max: 2000.0, default_ap: 57.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERIAL3_PROTOCOL", group: "SERIAL", description: "GPS1 (USART1) protocol (5=GPS)", ap_units: "", min: -1.0, max: 50.0, default_ap: 5.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERIAL3_BAUD", group: "SERIAL", description: "GPS1 baud rate code (115=115200)", ap_units: "", min: 1.0, max: 2000.0, default_ap: 115.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERIAL4_PROTOCOL", group: "SERIAL", description: "OSD (USART6) protocol (33=MSP DisplayPort)", ap_units: "", min: -1.0, max: 50.0, default_ap: 33.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "SERIAL5_PROTOCOL", group: "SERIAL", description: "RCIN (UART8/PB4) protocol (23=RCIN)", ap_units: "", min: -1.0, max: 50.0, default_ap: 23.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "OSD_TYPE", group: "OSD", description: "OSD backend type (5=MSP DisplayPort)", ap_units: "", min: 0.0, max: 5.0, default_ap: 5.0, scale_to_si: 1.0 },
 ];
 
-/// 编译期校验参数表条目数恒为 108
-const _: () = assert!(PARAM_TABLE.len() == 108);
+/// 编译期校验参数表条目数恒为 248
+const _: () = assert!(PARAM_TABLE.len() == 248);
 
 /// 参数访问错误
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1646,6 +1945,86 @@ impl CoreParams {
             105 => self.mot_spin_min,
             106 => self.atc_rat_rll_fltd,
             107 => self.log_backend_type as f32,
+            // 108..113 RC Mapping & Options
+            108..=111 => self.rcmap[idx - 108] as f32,
+            112 => self.rc_options as f32,
+            // 113..145 RC1..RC8 Calibration
+            113..=144 => {
+                let ch = (idx - 113) / 4;
+                match (idx - 113) % 4 {
+                    0 => self.rc_min[ch] as f32,
+                    1 => self.rc_trim[ch] as f32,
+                    2 => self.rc_max[ch] as f32,
+                    _ => self.rc_rev[ch] as f32,
+                }
+            }
+            // 145..185 SERVO1..SERVO8 Output Table
+            145..=184 => {
+                let ch = (idx - 145) / 5;
+                match (idx - 145) % 5 {
+                    0 => self.servo_func[ch] as f32,
+                    1 => self.servo_min[ch] as f32,
+                    2 => self.servo_trim[ch] as f32,
+                    3 => self.servo_max[ch] as f32,
+                    _ => self.servo_rev[ch] as f32,
+                }
+            }
+            // 185..194 Flight Modes
+            185 => self.fltmode_ch as f32,
+            186..=191 => self.fltmode[idx - 186] as f32,
+            192 => self.simple_modes as f32,
+            193 => self.super_simple as f32,
+            // 194..209 Compass Full Cards
+            194 => if self.compass_enable { 1.0 } else { 0.0 },
+            195 => if self.compass_use2 { 1.0 } else { 0.0 },
+            196 => if self.compass_use3 { 1.0 } else { 0.0 },
+            197 => self.compass_prio2_id as f32,
+            198 => self.compass_prio3_id as f32,
+            199..=201 => self.compass_extern[idx - 199] as f32,
+            202..=204 => self.compass_orient[idx - 202] as f32,
+            205 => if self.compass_autodec { 1.0 } else { 0.0 },
+            206 => self.compass_dec_rad,
+            207 => self.compass_learn as f32,
+            208 => self.compass_cal_fit,
+            // 209..220 FailSafe, Battery & Logging
+            209 => self.fs_thr_value as f32,
+            210 => self.fs_gcs_enable as f32,
+            211 => self.fs_ekf_action as f32,
+            212 => self.fs_ekf_thresh,
+            213 => self.batt_fs_low_act as f32,
+            214 => self.batt_fs_crt_act as f32,
+            215 => self.batt_capacity_mah as f32,
+            216 => self.batt_arm_volt,
+            217 => self.batt_volt_pin as f32,
+            218 => self.batt_curr_pin as f32,
+            219 => self.log_bitmask as f32,
+            // 220..248 Extended Tuning, INS & Serial/OSD
+            220 => self.angle_max_deg,
+            221 => self.pilot_speed_up_mps,
+            222 => self.pilot_accel_z_mps2,
+            223 => self.pilot_y_rate_dps,
+            224 => self.atc_rat_rll_imax,
+            225 => self.atc_rat_rll_fltt,
+            226 => self.atc_rat_pit_imax,
+            227 => self.atc_rat_pit_fltt,
+            228 => self.atc_rat_pit_fltd,
+            229 => self.atc_rat_yaw_imax,
+            230 => self.atc_rat_yaw_flte,
+            231 => self.psc_accz_p,
+            232 => self.psc_accz_i,
+            233 => self.psc_accz_d,
+            234 => self.mot_spin_max,
+            235 => self.mot_yaw_headroom as f32,
+            236..=238 => if self.ins_use[idx - 236] { 1.0 } else { 0.0 },
+            239 => self.serial0_protocol as f32,
+            240 => self.serial0_baud as f32,
+            241 => self.serial1_protocol as f32,
+            242 => self.serial1_baud as f32,
+            243 => self.serial3_protocol as f32,
+            244 => self.serial3_baud as f32,
+            245 => self.serial4_protocol as f32,
+            246 => self.serial5_protocol as f32,
+            247 => self.osd_type as f32,
             _ => return None,
         };
         Some((meta, meta.si_to_ap(si)))
@@ -1781,6 +2160,86 @@ impl CoreParams {
             105 => self.mot_spin_min = si,
             106 => self.atc_rat_rll_fltd = si,
             107 => self.log_backend_type = si as u8,
+            // 108..113 RC Mapping & Options
+            108..=111 => self.rcmap[idx - 108] = si as u8,
+            112 => self.rc_options = si as u16,
+            // 113..145 RC1..RC8 Calibration
+            113..=144 => {
+                let ch = (idx - 113) / 4;
+                match (idx - 113) % 4 {
+                    0 => self.rc_min[ch] = si as u16,
+                    1 => self.rc_trim[ch] = si as u16,
+                    2 => self.rc_max[ch] = si as u16,
+                    _ => self.rc_rev[ch] = if si >= 0.5 { 1 } else { 0 },
+                }
+            }
+            // 145..185 SERVO1..SERVO8 Output Table
+            145..=184 => {
+                let ch = (idx - 145) / 5;
+                match (idx - 145) % 5 {
+                    0 => self.servo_func[ch] = si as i16,
+                    1 => self.servo_min[ch] = si as u16,
+                    2 => self.servo_trim[ch] = si as u16,
+                    3 => self.servo_max[ch] = si as u16,
+                    _ => self.servo_rev[ch] = if si >= 0.5 { 1 } else { 0 },
+                }
+            }
+            // 185..194 Flight Modes
+            185 => self.fltmode_ch = si as u8,
+            186..=191 => self.fltmode[idx - 186] = si as u8,
+            192 => self.simple_modes = si as u8,
+            193 => self.super_simple = si as u8,
+            // 194..209 Compass Full Cards
+            194 => self.compass_enable = si >= 0.5,
+            195 => self.compass_use2 = si >= 0.5,
+            196 => self.compass_use3 = si >= 0.5,
+            197 => self.compass_prio2_id = si as u32,
+            198 => self.compass_prio3_id = si as u32,
+            199..=201 => self.compass_extern[idx - 199] = if si >= 0.5 { 1 } else { 0 },
+            202..=204 => self.compass_orient[idx - 202] = si as u8,
+            205 => self.compass_autodec = si >= 0.5,
+            206 => self.compass_dec_rad = si,
+            207 => self.compass_learn = si as u8,
+            208 => self.compass_cal_fit = si,
+            // 209..220 FailSafe, Battery & Logging
+            209 => self.fs_thr_value = si as u16,
+            210 => self.fs_gcs_enable = si as u8,
+            211 => self.fs_ekf_action = si as u8,
+            212 => self.fs_ekf_thresh = si,
+            213 => self.batt_fs_low_act = si as u8,
+            214 => self.batt_fs_crt_act = si as u8,
+            215 => self.batt_capacity_mah = si as u32,
+            216 => self.batt_arm_volt = si,
+            217 => self.batt_volt_pin = si as i8,
+            218 => self.batt_curr_pin = si as i8,
+            219 => self.log_bitmask = si as u32,
+            // 220..248 Extended Tuning, INS & Serial/OSD
+            220 => self.angle_max_deg = si,
+            221 => self.pilot_speed_up_mps = si,
+            222 => self.pilot_accel_z_mps2 = si,
+            223 => self.pilot_y_rate_dps = si,
+            224 => self.atc_rat_rll_imax = si,
+            225 => self.atc_rat_rll_fltt = si,
+            226 => self.atc_rat_pit_imax = si,
+            227 => self.atc_rat_pit_fltt = si,
+            228 => self.atc_rat_pit_fltd = si,
+            229 => self.atc_rat_yaw_imax = si,
+            230 => self.atc_rat_yaw_flte = si,
+            231 => self.psc_accz_p = si,
+            232 => self.psc_accz_i = si,
+            233 => self.psc_accz_d = si,
+            234 => self.mot_spin_max = si,
+            235 => self.mot_yaw_headroom = si as u16,
+            236..=238 => self.ins_use[idx - 236] = si >= 0.5,
+            239 => self.serial0_protocol = si as i8,
+            240 => self.serial0_baud = si as u16,
+            241 => self.serial1_protocol = si as i8,
+            242 => self.serial1_baud = si as u16,
+            243 => self.serial3_protocol = si as i8,
+            244 => self.serial3_baud = si as u16,
+            245 => self.serial4_protocol = si as i8,
+            246 => self.serial5_protocol = si as i8,
+            247 => self.osd_type = si as u8,
             _ => return Err(ParamError::NotFound),
         }
         Ok(idx)
@@ -1809,9 +2268,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn param_table_has_exact_108_unique_entries_and_preserves_first_86() {
-        assert_eq!(CoreParams::param_count(), 108);
-        assert_eq!(PARAM_TABLE.len(), 108);
+    fn param_table_has_exact_248_unique_entries_and_preserves_first_86() {
+        assert_eq!(CoreParams::param_count(), 248);
+        assert_eq!(PARAM_TABLE.len(), 248);
 
         let expected_first_64 = [
             "ATC_RAT_RLL_P",

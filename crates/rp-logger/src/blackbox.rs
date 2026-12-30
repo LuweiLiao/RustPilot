@@ -23,8 +23,8 @@ use rp_params::{crc32_ieee, CoreParams};
 
 use crate::DataFlashRing;
 
-/// SDMMC 512 字节扇区暂存环默认容量（16 个扇区 = 8192 字节，覆盖开机头 + SD 卡挂载期零丢包）
-const SD_STAGE_CAP: usize = 8192;
+/// SDMMC 512 字节扇区暂存环默认容量（32 个扇区 = 16384 字节，覆盖 248 项参数开机头 + SD 卡挂载期零丢包）
+const SD_STAGE_CAP: usize = 16384;
 
 /// 虚拟文件 `/SYS/BOARD.TXT` 最大长度
 const BOARD_INFO_CAP: usize = 256;
@@ -607,12 +607,12 @@ mod tests {
 
     #[test]
     fn blackbox_logs_drains_512b_blocks_and_downloads_via_mavftp() {
-        let mut bb: BlackboxStore<8192> = BlackboxStore::new();
+        let mut bb: BlackboxStore<16384> = BlackboxStore::new();
         bb.set_board_info("CUAV-X7Plus | STM32H743 @ 480MHz | SD=RamOnly\n");
         bb.write_boot_header(&CoreParams::default(), "RustPilot: Boot Ready");
 
         // 写入多类传感器与控制记录（含新增 GPS/MODE/EV/VIBE/XKF1），并模拟异步任务按 512B 扇区边写边刷
-        let mut drained = [0u8; 8192];
+        let mut drained = [0u8; 16384];
         let mut drained_len = 0usize;
         let mut sector = [0u8; 512];
         while bb.drain_block_512(&mut sector) {
@@ -684,7 +684,7 @@ mod tests {
         let expected_size = u32::from_le_bytes(r.data[0..4].try_into().unwrap()) as usize;
         assert_eq!(expected_size, bb.ram_used_bytes());
 
-        let mut downloaded = [0u8; 8192];
+        let mut downloaded = [0u8; 16384];
         let mut offset = 0usize;
         let mut seq = 4u16;
         loop {
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn ram_view_stops_cleanly_at_record_boundary_when_full() {
-        const CAP: usize = 8192;
+        const CAP: usize = 16384;
         let mut bb: BlackboxStore<CAP> = BlackboxStore::new();
         bb.write_boot_header(&CoreParams::default(), "Boot");
         // 开机头占 13*89 + param_count*31 + 75 字节

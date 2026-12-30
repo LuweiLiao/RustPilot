@@ -269,9 +269,21 @@ impl<'d> X7OutputStage<'d> {
         }
     }
 
-    pub async fn apply_normal(&mut self, cmd: &ActuatorCommand) {
+    pub async fn apply_normal(&mut self, cmd: &ActuatorCommand, aux_override: [u16; 4]) {
         match self {
-            Self::Pwm(p) => p.apply_command(cmd),
+            Self::Pwm(p) => {
+                if !cmd.armed && aux_override.iter().any(|&v| v > 0) {
+                    let mut pwm8 = [1000, 1000, 1000, 1000, 1500, 1500, 1500, 1500];
+                    for i in 0..4 {
+                        if aux_override[i] > 0 {
+                            pwm8[4 + i] = aux_override[i].clamp(800, 2200);
+                        }
+                    }
+                    p.apply_motor_test_us(&pwm8);
+                } else {
+                    p.apply_command(cmd);
+                }
+            }
             Self::DShot {
                 dshot,
                 aux,
@@ -279,8 +291,16 @@ impl<'d> X7OutputStage<'d> {
             } => {
                 if !cmd.armed {
                     dshot.send_disarmed_stop(crate::Irqs).await;
-                    aux.apply_us([1500; 4]);
-                    *last_us = [1000, 1000, 1000, 1000, 1500, 1500, 1500, 1500];
+                    let mut aux_us = [1500u16; 4];
+                    for i in 0..4 {
+                        if aux_override[i] > 0 {
+                            aux_us[i] = aux_override[i].clamp(800, 2200);
+                        }
+                    }
+                    aux.apply_us(aux_us);
+                    *last_us = [
+                        1000, 1000, 1000, 1000, aux_us[0], aux_us[1], aux_us[2], aux_us[3],
+                    ];
                 } else {
                     let mut norm4 = [0.0f32; 4];
                     for i in 0..4 {
@@ -383,6 +403,7 @@ struct ImuDecimPacket {
     armed: bool,
     safety_engaged: bool,
     motor_test_active: bool,
+    cal_active: bool,
     dshot_rate_khz: u16,
     pwm_us: [u16; 8],
     p1_loop_count: u32,
@@ -454,6 +475,9 @@ pub struct RtSnapshot {
     pub mag_mgauss: [i16; 3],
     pub temp_c: f32,
     pub prearm_mask: u8,
+    pub cal_active: bool,
+    pub target_euler: [f32; 3],
+    pub target_thrust: f32,
     #[allow(dead_code)]
     pub home_valid: bool,
     pub home_lat_e7: i32,
@@ -527,6 +551,9 @@ impl Default for RtSnapshot {
             mag_mgauss: [0; 3],
             temp_c: 25.0,
             prearm_mask: 0x05,
+            cal_active: false,
+            target_euler: [0.0; 3],
+            target_thrust: 0.0,
             home_valid: false,
             home_lat_e7: 0,
             home_lon_e7: 0,
@@ -716,6 +743,9 @@ static RT_SNAPSHOT: CriticalSectionMutex<Cell<RtSnapshot>> =
         mag_mgauss: [0; 3],
         temp_c: 25.0,
         prearm_mask: 0x05,
+        cal_active: false,
+        target_euler: [0.0; 3],
+        target_thrust: 0.0,
         home_valid: false,
         home_lat_e7: 0,
         home_lon_e7: 0,
@@ -834,6 +864,25 @@ static DIAG_CHANNEL: Channel<CriticalSectionRawMutex, DiagRecord, 4> = Channel::
 static LOG_CHANNEL: Channel<CriticalSectionRawMutex, BlackboxSample, 8> = Channel::new();
 static USB_CONNECTED_HINT: AtomicBool = AtomicBool::new(false);
 static DIAG_DROPPED: AtomicU32 = AtomicU32::new(0);
+static AUX_SERVO_OVERRIDE: CriticalSectionMutex<Cell<[u16; 4]>> =
+    CriticalSectionMutex::new(Cell::new([0; 4]));
+
+/// 供 Mission Planner `MAV_CMD_DO_SET_SERVO (183)` 测试辅助舵机通道 5..=8（仅未解锁且安全开关关闭时生效，绝不触碰主电机 1..=4）
+pub fn set_aux_servo_override(ch_1based: u8, pwm_us: u16) -> bool {
+    if !(5..=8).contains(&ch_1based) || !(800..=2200).contains(&pwm_us) {
+        return false;
+    }
+    let snap = read_snapshot();
+    if snap.armed || safety_buzzer::is_safety_engaged() {
+        return false;
+    }
+    AUX_SERVO_OVERRIDE.lock(|c| {
+        let mut cur = c.get();
+        cur[(ch_1based - 5) as usize] = pwm_us;
+        c.set(cur);
+    });
+    true
+}
 
 #[inline]
 pub fn cal_data_from_params(p: &CoreParams) -> SensorCalibrationData {
@@ -1643,10 +1692,15 @@ pub async fn p1_fast_control_task(
         }
 
         // 8. 硬件输出：DShot600/300/150 DMA（异步不阻塞 CPU）或 400 Hz PWM
+        let aux_ov = if !act_cmd.armed && !safety_engaged {
+            AUX_SERVO_OVERRIDE.lock(|c| c.get())
+        } else {
+            [0u16; 4]
+        };
         if mtest_active {
             output.apply_motor_test(&test_pwm16).await;
         } else {
-            output.apply_normal(&act_cmd).await;
+            output.apply_normal(&act_cmd, aux_ov).await;
         }
         let applied_pwm = output.last_applied_us();
 
@@ -1688,6 +1742,9 @@ pub async fn p1_fast_control_task(
                 armed: act_cmd.armed,
                 safety_engaged,
                 motor_test_active: mtest_active,
+                cal_active: dtcm.gyro_cal.is_active()
+                    || dtcm.accel_cal.is_active()
+                    || accel_simple_active,
                 dshot_rate_khz,
                 pwm_us: applied_pwm,
                 p1_loop_count: loop_count,
@@ -1994,6 +2051,13 @@ pub async fn p2_eskf_fusion_task(
                 mag_mgauss,
                 temp_c: pkt.temp_c,
                 prearm_mask,
+                cal_active: pkt.cal_active,
+                target_euler: [
+                    setpoint.target_euler.roll,
+                    setpoint.target_euler.pitch,
+                    setpoint.target_euler.yaw,
+                ],
+                target_thrust: setpoint.collective_thrust,
                 home_valid: dtcm.mode_mgr.home.valid,
                 home_lat_e7: dtcm.mode_mgr.home.lat_1e7,
                 home_lon_e7: dtcm.mode_mgr.home.lon_1e7,

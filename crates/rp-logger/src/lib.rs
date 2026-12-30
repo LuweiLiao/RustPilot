@@ -158,11 +158,11 @@ mod tests {
 
     #[test]
     fn logger_writes_valid_header_and_drains_cleanly() {
-        let mut ring: DataFlashRing<4096> = DataFlashRing::new();
+        let mut ring: DataFlashRing<16384> = DataFlashRing::new();
         ring.write_header(0, &CoreParams::default());
         assert!(ring.log_attitude(1000, 0.0, 1.0, 0.0, -0.5, 0.0, 10.0));
         assert_eq!(ring.dropped_bytes(), 0);
-        let mut out = [0u8; 4096];
+        let mut out = [0u8; 16384];
         let n = ring.drain_into(&mut out);
         assert!(n > 400);
         assert_eq!(&out[0..3], &[0xA3, 0x95, 0x80]);

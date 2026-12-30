@@ -33,7 +33,7 @@ use rp_scripting::{
     samples::WASM_GIMBAL_STABILIZE, RustPilotWasmVm, ScriptCommand, ScriptEngine,
     ScriptReadSnapshot, ScriptStepOutcome,
 };
-use rp_vehicles::FlightMode;
+use rp_vehicles::{from_ardupilot_custom_mode, FlightMode};
 
 use crate::rt_loop;
 
@@ -124,8 +124,10 @@ impl RcStickHandler {
             self.stick_disarm_latched = false;
         }
 
-        // 3. CH5 三段模式开关（防抖 4 帧后生效，仅在档位变化时触发）
-        let bkt = ch5_bucket(ch_us[4]);
+        // 3. ArduPilot 6 段飞行模式开关（严格读取 FLTMODE_CH 与 FLTMODE1..6，防抖 4 帧后生效）
+        let params = rt_loop::read_current_params();
+        let mode_ch_idx = (params.fltmode_ch.clamp(5, 16) - 1) as usize;
+        let bkt = fltmode_slot(ch_us[mode_ch_idx]);
         match self.last_ch5_bucket {
             None => {
                 self.last_ch5_bucket = Some(bkt);
@@ -138,18 +140,12 @@ impl RcStickHandler {
                         self.pending_ch5_bucket = None;
                         self.ch5_stable_cnt = 0;
                         let snap = rt_loop::read_snapshot();
-                        let new_mode = match bkt {
-                            0 => FlightMode::Stabilize,
-                            1 => FlightMode::AltHold,
-                            _ => {
-                                if snap.gps_fix_type >= 3 {
-                                    FlightMode::Loiter
-                                } else {
-                                    FlightMode::AltHold
-                                }
-                            }
-                        };
-                        rt_loop::request_mode_switch(new_mode);
+                        let custom = params.fltmode[(bkt as usize).min(5)] as u32;
+                        if let Some(new_mode) =
+                            from_ardupilot_custom_mode(snap.vehicle_class, custom)
+                        {
+                            rt_loop::request_mode_switch(new_mode);
+                        }
                     }
                 } else {
                     self.pending_ch5_bucket = Some(bkt);
@@ -164,14 +160,67 @@ impl RcStickHandler {
     }
 }
 
-/// 由 `PB4 RCIN` 或 `UART8` 任一通道解出合法帧后统一调用：刷新链路状态、发布至控制环并驱动摇杆逻辑
+/// 依据 Mission Planner 标定参数 `RCMAP_*` + `RC1..RC8_MIN/TRIM/MAX/REVERSED` + `FS_THR_VALUE` 归一化遥控输入
+fn apply_rc_calibration(
+    ch_us: &[u16; 16],
+    mut rc: rp_bus::RcInput,
+    params: &rp_params::CoreParams,
+) -> rp_bus::RcInput {
+    let norm_axis = |ch_1based: u8, unipolar: bool| -> f32 {
+        let idx = (ch_1based.clamp(1, 16) - 1) as usize;
+        let raw = ch_us[idx] as f32;
+        let (min_v, trim_v, max_v, rev) = if idx < 8 {
+            (
+                params.rc_min[idx] as f32,
+                params.rc_trim[idx] as f32,
+                params.rc_max[idx] as f32,
+                params.rc_rev[idx] != 0,
+            )
+        } else {
+            (1000.0, 1500.0, 2000.0, false)
+        };
+        let span_full = (max_v - min_v).max(100.0);
+        if unipolar {
+            let mut v = ((raw - min_v) / span_full).clamp(0.0, 1.0);
+            if rev {
+                v = 1.0 - v;
+            }
+            v
+        } else {
+            let mut v = if raw >= trim_v {
+                ((raw - trim_v) / (max_v - trim_v).max(50.0)).clamp(0.0, 1.0)
+            } else {
+                -((trim_v - raw) / (trim_v - min_v).max(50.0)).clamp(0.0, 1.0)
+            };
+            if rev {
+                v = -v;
+            }
+            v
+        }
+    };
+
+    rc.roll = norm_axis(params.rcmap[0], false);
+    rc.pitch = norm_axis(params.rcmap[1], false);
+    rc.throttle = norm_axis(params.rcmap[2], true);
+    rc.yaw = norm_axis(params.rcmap[3], false);
+
+    let thr_idx = (params.rcmap[2].clamp(1, 16) - 1) as usize;
+    if params.fs_thr_enable > 0 && ch_us[thr_idx] > 0 && ch_us[thr_idx] < params.fs_thr_value {
+        rc.failsafe = true;
+    }
+    rc
+}
+
+/// 由 `PB4 RCIN` 或 `UART8` 任一通道解出合法帧后统一调用：应用 MP 遥控标定、刷新链路并驱动 6 段模式与摇杆逻辑
 pub fn on_valid_rc_frame(
     mode_code: u8,
-    rc: rp_bus::RcInput,
+    raw_rc: rp_bus::RcInput,
     ch_us: [u16; 16],
     now_inst: Instant,
     stick_handler: &mut RcStickHandler,
 ) {
+    let params = rt_loop::read_current_params();
+    let rc = apply_rc_calibration(&ch_us, raw_rc, &params);
     RC_LINK_MODE.store(mode_code, Ordering::Relaxed);
     RC_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
     RC_FAILSAFE_ACTIVE.store(rc.failsafe, Ordering::Relaxed);
@@ -370,13 +419,20 @@ impl RcProbeProfile {
     }
 }
 
-fn ch5_bucket(ch5_us: u16) -> u8 {
-    if ch5_us < 1250 {
+/// ArduPilot 标准 6 段飞行模式 PWM 区间（与 Mission Planner Flight Modes 页完全一致）
+fn fltmode_slot(pwm_us: u16) -> u8 {
+    if pwm_us <= 1230 {
         0
-    } else if ch5_us <= 1750 {
+    } else if pwm_us <= 1360 {
         1
-    } else {
+    } else if pwm_us <= 1490 {
         2
+    } else if pwm_us <= 1620 {
+        3
+    } else if pwm_us <= 1749 {
+        4
+    } else {
+        5
     }
 }
 

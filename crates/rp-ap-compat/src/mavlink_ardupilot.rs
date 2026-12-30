@@ -20,13 +20,24 @@ pub const MAVLINK_V1_STX: u8 = 0xFE;
 pub const MSG_ID_SYSTEM_TIME: u32 = 2;
 pub const MSG_ID_RAW_IMU: u32 = 27;
 pub const MSG_ID_LOCAL_POSITION_NED: u32 = 32;
+pub const MSG_ID_SET_GPS_GLOBAL_ORIGIN: u32 = 48;
+pub const MSG_ID_GPS_GLOBAL_ORIGIN: u32 = 49;
 pub const MSG_ID_NAV_CONTROLLER_OUTPUT: u32 = 62;
 pub const MSG_ID_REQUEST_DATA_STREAM: u32 = 66;
 pub const MSG_ID_RC_CHANNELS_OVERRIDE: u32 = 70;
+pub const MSG_ID_ATTITUDE_TARGET: u32 = 83;
+pub const MSG_ID_TIMESYNC: u32 = 111;
 pub const MSG_ID_SCALED_IMU2: u32 = 116;
+pub const MSG_ID_LOG_REQUEST_LIST: u32 = 117;
+pub const MSG_ID_LOG_ENTRY: u32 = 118;
+pub const MSG_ID_LOG_REQUEST_DATA: u32 = 119;
+pub const MSG_ID_LOG_DATA: u32 = 120;
+pub const MSG_ID_LOG_ERASE: u32 = 121;
+pub const MSG_ID_LOG_REQUEST_END: u32 = 122;
 pub const MSG_ID_SCALED_IMU3: u32 = 129;
 pub const MSG_ID_SCALED_PRESSURE2: u32 = 137;
 pub const MSG_ID_BATTERY_STATUS: u32 = 147;
+pub const MSG_ID_SENSOR_OFFSETS: u32 = 150;
 pub const MSG_ID_MEMINFO: u32 = 152;
 pub const MSG_ID_AHRS: u32 = 163;
 pub const MSG_ID_HWSTATUS: u32 = 165;
@@ -38,13 +49,24 @@ pub const MSG_ID_PROTOCOL_VERSION: u32 = 300;
 pub const CRC_EXTRA_SYSTEM_TIME: u8 = 137;
 pub const CRC_EXTRA_RAW_IMU: u8 = 144;
 pub const CRC_EXTRA_LOCAL_POSITION_NED: u8 = 185;
+pub const CRC_EXTRA_SET_GPS_GLOBAL_ORIGIN: u8 = 41;
+pub const CRC_EXTRA_GPS_GLOBAL_ORIGIN: u8 = 39;
 pub const CRC_EXTRA_NAV_CONTROLLER_OUTPUT: u8 = 183;
 pub const CRC_EXTRA_REQUEST_DATA_STREAM: u8 = 148;
 pub const CRC_EXTRA_RC_CHANNELS_OVERRIDE: u8 = 124;
+pub const CRC_EXTRA_ATTITUDE_TARGET: u8 = 22;
+pub const CRC_EXTRA_TIMESYNC: u8 = 34;
 pub const CRC_EXTRA_SCALED_IMU2: u8 = 76;
+pub const CRC_EXTRA_LOG_REQUEST_LIST: u8 = 128;
+pub const CRC_EXTRA_LOG_ENTRY: u8 = 56;
+pub const CRC_EXTRA_LOG_REQUEST_DATA: u8 = 116;
+pub const CRC_EXTRA_LOG_DATA: u8 = 134;
+pub const CRC_EXTRA_LOG_ERASE: u8 = 237;
+pub const CRC_EXTRA_LOG_REQUEST_END: u8 = 203;
 pub const CRC_EXTRA_SCALED_IMU3: u8 = 46;
 pub const CRC_EXTRA_SCALED_PRESSURE2: u8 = 195;
 pub const CRC_EXTRA_BATTERY_STATUS: u8 = 154;
+pub const CRC_EXTRA_SENSOR_OFFSETS: u8 = 134;
 pub const CRC_EXTRA_MEMINFO: u8 = 208;
 pub const CRC_EXTRA_AHRS: u8 = 127;
 pub const CRC_EXTRA_HWSTATUS: u8 = 21;
@@ -53,7 +75,14 @@ pub const CRC_EXTRA_VIBRATION: u8 = 90;
 pub const CRC_EXTRA_HOME_POSITION: u8 = 104;
 pub const CRC_EXTRA_PROTOCOL_VERSION: u8 = 217;
 
+pub const MAV_CMD_NAV_RETURN_TO_LAUNCH: u16 = 20;
+pub const MAV_CMD_NAV_LAND: u16 = 21;
+pub const MAV_CMD_NAV_TAKEOFF: u16 = 22;
+pub const MAV_CMD_DO_CHANGE_SPEED: u16 = 178;
 pub const MAV_CMD_DO_SET_HOME: u16 = 179;
+pub const MAV_CMD_DO_SET_SERVO: u16 = 183;
+pub const MAV_CMD_PREFLIGHT_STORAGE: u16 = 245;
+pub const MAV_CMD_MISSION_START: u16 = 300;
 pub const MAV_CMD_SET_MESSAGE_INTERVAL: u16 = 511;
 pub const MAV_CMD_DO_SEND_BANNER: u16 = 42428;
 
@@ -701,6 +730,314 @@ pub fn decode_rc_channels_override(frame: &[u8]) -> Option<RcChannelsOverride> {
     })
 }
 
+// ============================================================================
+// 9. v0.8 Mission Planner 全页面交互扩展：
+//    SENSOR_OFFSETS (150), GPS_GLOBAL_ORIGIN (49) / SET_GPS_GLOBAL_ORIGIN (48),
+//    ATTITUDE_TARGET (83), TIMESYNC (111), LOG_REQUEST_LIST/ENTRY/DATA/ERASE/END (117..122)
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct SensorOffsets {
+    pub mag_declination_rad: f32,
+    pub raw_press_pa: i32,
+    pub raw_temp_cdeg: i32,
+    pub gyro_cal: [f32; 3],
+    pub accel_cal: [f32; 3],
+    pub mag_ofs: [i16; 3],
+}
+
+pub fn encode_sensor_offsets(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    o: &SensorOffsets,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 42];
+    payload[0..4].copy_from_slice(&o.mag_declination_rad.to_le_bytes());
+    payload[4..8].copy_from_slice(&o.raw_press_pa.to_le_bytes());
+    payload[8..12].copy_from_slice(&o.raw_temp_cdeg.to_le_bytes());
+    payload[12..16].copy_from_slice(&o.gyro_cal[0].to_le_bytes());
+    payload[16..20].copy_from_slice(&o.gyro_cal[1].to_le_bytes());
+    payload[20..24].copy_from_slice(&o.gyro_cal[2].to_le_bytes());
+    payload[24..28].copy_from_slice(&o.accel_cal[0].to_le_bytes());
+    payload[28..32].copy_from_slice(&o.accel_cal[1].to_le_bytes());
+    payload[32..36].copy_from_slice(&o.accel_cal[2].to_le_bytes());
+    payload[36..38].copy_from_slice(&o.mag_ofs[0].to_le_bytes());
+    payload[38..40].copy_from_slice(&o.mag_ofs[1].to_le_bytes());
+    payload[40..42].copy_from_slice(&o.mag_ofs[2].to_le_bytes());
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_SENSOR_OFFSETS,
+        CRC_EXTRA_SENSOR_OFFSETS,
+        &payload,
+        out,
+    )
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetGpsGlobalOrigin {
+    pub src_sys_id: u8,
+    pub src_comp_id: u8,
+    pub latitude_e7: i32,
+    pub longitude_e7: i32,
+    pub altitude_mm: i32,
+    pub target_system: u8,
+}
+
+pub fn decode_set_gps_global_origin(frame: &[u8]) -> Option<SetGpsGlobalOrigin> {
+    let (sys, comp, msg_id, payload) =
+        unpack_mavlink_v1_or_v2(frame, CRC_EXTRA_SET_GPS_GLOBAL_ORIGIN)?;
+    if msg_id != MSG_ID_SET_GPS_GLOBAL_ORIGIN {
+        return None;
+    }
+    let mut full = [0u8; 13];
+    let n = payload.len().min(13);
+    full[..n].copy_from_slice(&payload[..n]);
+    Some(SetGpsGlobalOrigin {
+        src_sys_id: sys,
+        src_comp_id: comp,
+        latitude_e7: i32::from_le_bytes([full[0], full[1], full[2], full[3]]),
+        longitude_e7: i32::from_le_bytes([full[4], full[5], full[6], full[7]]),
+        altitude_mm: i32::from_le_bytes([full[8], full[9], full[10], full[11]]),
+        target_system: full[12],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gps_global_origin(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    latitude_e7: i32,
+    longitude_e7: i32,
+    altitude_mm: i32,
+    time_usec: u64,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 20];
+    payload[0..4].copy_from_slice(&latitude_e7.to_le_bytes());
+    payload[4..8].copy_from_slice(&longitude_e7.to_le_bytes());
+    payload[8..12].copy_from_slice(&altitude_mm.to_le_bytes());
+    payload[12..20].copy_from_slice(&time_usec.to_le_bytes());
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_GPS_GLOBAL_ORIGIN,
+        CRC_EXTRA_GPS_GLOBAL_ORIGIN,
+        &payload,
+        out,
+    )
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct AttitudeTargetMsg {
+    pub time_boot_ms: u32,
+    pub q: [f32; 4],
+    pub body_roll_rate: f32,
+    pub body_pitch_rate: f32,
+    pub body_yaw_rate: f32,
+    pub thrust: f32,
+    pub type_mask: u8,
+}
+
+pub fn encode_attitude_target(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    t: &AttitudeTargetMsg,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 37];
+    payload[0..4].copy_from_slice(&t.time_boot_ms.to_le_bytes());
+    payload[4..8].copy_from_slice(&t.q[0].to_le_bytes());
+    payload[8..12].copy_from_slice(&t.q[1].to_le_bytes());
+    payload[12..16].copy_from_slice(&t.q[2].to_le_bytes());
+    payload[16..20].copy_from_slice(&t.q[3].to_le_bytes());
+    payload[20..24].copy_from_slice(&t.body_roll_rate.to_le_bytes());
+    payload[24..28].copy_from_slice(&t.body_pitch_rate.to_le_bytes());
+    payload[28..32].copy_from_slice(&t.body_yaw_rate.to_le_bytes());
+    payload[32..36].copy_from_slice(&t.thrust.to_le_bytes());
+    payload[36] = t.type_mask;
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_ATTITUDE_TARGET,
+        CRC_EXTRA_ATTITUDE_TARGET,
+        &payload,
+        out,
+    )
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimesyncMsg {
+    pub src_sys_id: u8,
+    pub src_comp_id: u8,
+    pub tc1: i64,
+    pub ts1: i64,
+}
+
+pub fn decode_timesync(frame: &[u8]) -> Option<TimesyncMsg> {
+    let (sys, comp, msg_id, payload) = unpack_mavlink_v1_or_v2(frame, CRC_EXTRA_TIMESYNC)?;
+    if msg_id != MSG_ID_TIMESYNC {
+        return None;
+    }
+    let mut full = [0u8; 16];
+    let n = payload.len().min(16);
+    full[..n].copy_from_slice(&payload[..n]);
+    Some(TimesyncMsg {
+        src_sys_id: sys,
+        src_comp_id: comp,
+        tc1: i64::from_le_bytes(full[0..8].try_into().unwrap()),
+        ts1: i64::from_le_bytes(full[8..16].try_into().unwrap()),
+    })
+}
+
+pub fn encode_timesync(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    tc1: i64,
+    ts1: i64,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 16];
+    payload[0..8].copy_from_slice(&tc1.to_le_bytes());
+    payload[8..16].copy_from_slice(&ts1.to_le_bytes());
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_TIMESYNC,
+        CRC_EXTRA_TIMESYNC,
+        &payload,
+        out,
+    )
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogRequestList {
+    pub src_sys_id: u8,
+    pub src_comp_id: u8,
+    pub start: u16,
+    pub end: u16,
+    pub target_system: u8,
+    pub target_component: u8,
+}
+
+pub fn decode_log_request_list(frame: &[u8]) -> Option<LogRequestList> {
+    let (sys, comp, msg_id, payload) =
+        unpack_mavlink_v1_or_v2(frame, CRC_EXTRA_LOG_REQUEST_LIST)?;
+    if msg_id != MSG_ID_LOG_REQUEST_LIST {
+        return None;
+    }
+    let mut full = [0u8; 6];
+    let n = payload.len().min(6);
+    full[..n].copy_from_slice(&payload[..n]);
+    Some(LogRequestList {
+        src_sys_id: sys,
+        src_comp_id: comp,
+        start: u16::from_le_bytes([full[0], full[1]]),
+        end: u16::from_le_bytes([full[2], full[3]]),
+        target_system: full[4],
+        target_component: full[5],
+    })
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogEntryMsg {
+    pub time_utc: u32,
+    pub size: u32,
+    pub id: u16,
+    pub num_logs: u16,
+    pub last_log_num: u16,
+}
+
+pub fn encode_log_entry(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    e: &LogEntryMsg,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 14];
+    payload[0..4].copy_from_slice(&e.time_utc.to_le_bytes());
+    payload[4..8].copy_from_slice(&e.size.to_le_bytes());
+    payload[8..10].copy_from_slice(&e.id.to_le_bytes());
+    payload[10..12].copy_from_slice(&e.num_logs.to_le_bytes());
+    payload[12..14].copy_from_slice(&e.last_log_num.to_le_bytes());
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_LOG_ENTRY,
+        CRC_EXTRA_LOG_ENTRY,
+        &payload,
+        out,
+    )
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogRequestData {
+    pub src_sys_id: u8,
+    pub src_comp_id: u8,
+    pub ofs: u32,
+    pub count: u32,
+    pub id: u16,
+    pub target_system: u8,
+    pub target_component: u8,
+}
+
+pub fn decode_log_request_data(frame: &[u8]) -> Option<LogRequestData> {
+    let (sys, comp, msg_id, payload) =
+        unpack_mavlink_v1_or_v2(frame, CRC_EXTRA_LOG_REQUEST_DATA)?;
+    if msg_id != MSG_ID_LOG_REQUEST_DATA {
+        return None;
+    }
+    let mut full = [0u8; 12];
+    let n = payload.len().min(12);
+    full[..n].copy_from_slice(&payload[..n]);
+    Some(LogRequestData {
+        src_sys_id: sys,
+        src_comp_id: comp,
+        ofs: u32::from_le_bytes([full[0], full[1], full[2], full[3]]),
+        count: u32::from_le_bytes([full[4], full[5], full[6], full[7]]),
+        id: u16::from_le_bytes([full[8], full[9]]),
+        target_system: full[10],
+        target_component: full[11],
+    })
+}
+
+pub fn encode_log_data(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    id: u16,
+    ofs: u32,
+    chunk: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let n = chunk.len().min(90);
+    let mut payload = [0u8; 97];
+    payload[0..4].copy_from_slice(&ofs.to_le_bytes());
+    payload[4..6].copy_from_slice(&id.to_le_bytes());
+    payload[6] = n as u8;
+    payload[7..7 + n].copy_from_slice(&chunk[..n]);
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_LOG_DATA,
+        CRC_EXTRA_LOG_DATA,
+        &payload,
+        out,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,6 +1286,133 @@ mod tests {
                     ("uint16_t", "max_version", 0),
                     ("uint8_t", "spec_version_hash", 8),
                     ("uint8_t", "library_version_hash", 8),
+                ]
+            )
+        );
+        // v0.8 Mission Planner 交互消息 CRC_EXTRA 全量校验
+        assert_eq!(
+            CRC_EXTRA_SET_GPS_GLOBAL_ORIGIN,
+            compute_crc_extra(
+                "SET_GPS_GLOBAL_ORIGIN",
+                &[
+                    ("int32_t", "latitude", 0),
+                    ("int32_t", "longitude", 0),
+                    ("int32_t", "altitude", 0),
+                    ("uint8_t", "target_system", 0),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_GPS_GLOBAL_ORIGIN,
+            compute_crc_extra(
+                "GPS_GLOBAL_ORIGIN",
+                &[
+                    ("int32_t", "latitude", 0),
+                    ("int32_t", "longitude", 0),
+                    ("int32_t", "altitude", 0),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_ATTITUDE_TARGET,
+            compute_crc_extra(
+                "ATTITUDE_TARGET",
+                &[
+                    ("uint32_t", "time_boot_ms", 0),
+                    ("float", "q", 4),
+                    ("float", "body_roll_rate", 0),
+                    ("float", "body_pitch_rate", 0),
+                    ("float", "body_yaw_rate", 0),
+                    ("float", "thrust", 0),
+                    ("uint8_t", "type_mask", 0),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_TIMESYNC,
+            compute_crc_extra("TIMESYNC", &[("int64_t", "tc1", 0), ("int64_t", "ts1", 0)])
+        );
+        assert_eq!(
+            CRC_EXTRA_LOG_REQUEST_LIST,
+            compute_crc_extra(
+                "LOG_REQUEST_LIST",
+                &[
+                    ("uint16_t", "start", 0),
+                    ("uint16_t", "end", 0),
+                    ("uint8_t", "target_system", 0),
+                    ("uint8_t", "target_component", 0),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_LOG_ENTRY,
+            compute_crc_extra(
+                "LOG_ENTRY",
+                &[
+                    ("uint32_t", "time_utc", 0),
+                    ("uint32_t", "size", 0),
+                    ("uint16_t", "id", 0),
+                    ("uint16_t", "num_logs", 0),
+                    ("uint16_t", "last_log_num", 0),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_LOG_REQUEST_DATA,
+            compute_crc_extra(
+                "LOG_REQUEST_DATA",
+                &[
+                    ("uint32_t", "ofs", 0),
+                    ("uint32_t", "count", 0),
+                    ("uint16_t", "id", 0),
+                    ("uint8_t", "target_system", 0),
+                    ("uint8_t", "target_component", 0),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_LOG_DATA,
+            compute_crc_extra(
+                "LOG_DATA",
+                &[
+                    ("uint32_t", "ofs", 0),
+                    ("uint16_t", "id", 0),
+                    ("uint8_t", "count", 0),
+                    ("uint8_t", "data", 90),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_LOG_ERASE,
+            compute_crc_extra(
+                "LOG_ERASE",
+                &[("uint8_t", "target_system", 0), ("uint8_t", "target_component", 0)]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_LOG_REQUEST_END,
+            compute_crc_extra(
+                "LOG_REQUEST_END",
+                &[("uint8_t", "target_system", 0), ("uint8_t", "target_component", 0)]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_SENSOR_OFFSETS,
+            compute_crc_extra(
+                "SENSOR_OFFSETS",
+                &[
+                    ("float", "mag_declination", 0),
+                    ("int32_t", "raw_press", 0),
+                    ("int32_t", "raw_temp", 0),
+                    ("float", "gyro_cal_x", 0),
+                    ("float", "gyro_cal_y", 0),
+                    ("float", "gyro_cal_z", 0),
+                    ("float", "accel_cal_x", 0),
+                    ("float", "accel_cal_y", 0),
+                    ("float", "accel_cal_z", 0),
+                    ("int16_t", "mag_ofs_x", 0),
+                    ("int16_t", "mag_ofs_y", 0),
+                    ("int16_t", "mag_ofs_z", 0),
                 ]
             )
         );

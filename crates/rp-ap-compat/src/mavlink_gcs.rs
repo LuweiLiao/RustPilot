@@ -15,14 +15,20 @@
 //!   `ACCELCAL_VEHICLE_POS` 42429）
 
 use crate::mavlink_ardupilot::{
-    decode_rc_channels_override, decode_request_data_stream, unpack_mavlink_v1_or_v2,
-    RcChannelsOverride, RequestDataStream, CRC_EXTRA_RC_CHANNELS_OVERRIDE,
-    CRC_EXTRA_REQUEST_DATA_STREAM, MAVLINK_V1_STX, MSG_ID_RC_CHANNELS_OVERRIDE,
-    MSG_ID_REQUEST_DATA_STREAM,
+    decode_log_request_data, decode_log_request_list, decode_rc_channels_override,
+    decode_request_data_stream, decode_set_gps_global_origin, decode_timesync,
+    unpack_mavlink_v1_or_v2, LogRequestData, LogRequestList, RcChannelsOverride,
+    RequestDataStream, SetGpsGlobalOrigin, TimesyncMsg, CRC_EXTRA_LOG_ERASE,
+    CRC_EXTRA_LOG_REQUEST_DATA, CRC_EXTRA_LOG_REQUEST_END, CRC_EXTRA_LOG_REQUEST_LIST,
+    CRC_EXTRA_RC_CHANNELS_OVERRIDE, CRC_EXTRA_REQUEST_DATA_STREAM,
+    CRC_EXTRA_SET_GPS_GLOBAL_ORIGIN, CRC_EXTRA_TIMESYNC, MAVLINK_V1_STX, MSG_ID_LOG_ERASE,
+    MSG_ID_LOG_REQUEST_DATA, MSG_ID_LOG_REQUEST_END, MSG_ID_LOG_REQUEST_LIST,
+    MSG_ID_RC_CHANNELS_OVERRIDE, MSG_ID_REQUEST_DATA_STREAM, MSG_ID_SET_GPS_GLOBAL_ORIGIN,
+    MSG_ID_TIMESYNC,
 };
 use crate::mavlink_ext::{
     decode_mavlink_v2_frame, CommandLong, FileTransferProtocol, InboundMavFrame,
-    CRC_EXTRA_COMMAND_LONG, MSG_ID_COMMAND_LONG,
+    CRC_EXTRA_COMMAND_ACK, CRC_EXTRA_COMMAND_LONG, MSG_ID_COMMAND_ACK, MSG_ID_COMMAND_LONG,
 };
 use crate::{
     encode_mavlink_v2, mavlink_crc_bytes, CRC_EXTRA_HEARTBEAT, CRC_EXTRA_PARAM_REQUEST_LIST,
@@ -1287,6 +1293,24 @@ pub enum GcsInboundFrame {
     },
     RequestDataStream(RequestDataStream),
     RcChannelsOverride(RcChannelsOverride),
+    CommandAck {
+        src_sys_id: u8,
+        src_comp_id: u8,
+        command: u16,
+        result: u8,
+    },
+    SetGpsGlobalOrigin(SetGpsGlobalOrigin),
+    Timesync(TimesyncMsg),
+    LogRequestList(LogRequestList),
+    LogRequestData(LogRequestData),
+    LogErase {
+        src_sys_id: u8,
+        src_comp_id: u8,
+    },
+    LogRequestEnd {
+        src_sys_id: u8,
+        src_comp_id: u8,
+    },
 }
 
 fn validate_frame(frame: &[u8], expected_msg_id: u32, crc_extra: u8) -> Option<(u8, u8, &[u8])> {
@@ -1369,8 +1393,15 @@ pub fn decode_gcs_mavlink_v2(frame: &[u8]) -> Option<GcsInboundFrame> {
             MSG_ID_MISSION_REQUEST_INT => CRC_EXTRA_MISSION_REQUEST_INT,
             MSG_ID_MISSION_ITEM_INT => CRC_EXTRA_MISSION_ITEM_INT,
             MSG_ID_MISSION_CLEAR_ALL => CRC_EXTRA_MISSION_CLEAR_ALL,
+            MSG_ID_SET_GPS_GLOBAL_ORIGIN => CRC_EXTRA_SET_GPS_GLOBAL_ORIGIN,
             MSG_ID_REQUEST_DATA_STREAM => CRC_EXTRA_REQUEST_DATA_STREAM,
             MSG_ID_RC_CHANNELS_OVERRIDE => CRC_EXTRA_RC_CHANNELS_OVERRIDE,
+            MSG_ID_COMMAND_ACK => CRC_EXTRA_COMMAND_ACK,
+            MSG_ID_TIMESYNC => CRC_EXTRA_TIMESYNC,
+            MSG_ID_LOG_REQUEST_LIST => CRC_EXTRA_LOG_REQUEST_LIST,
+            MSG_ID_LOG_REQUEST_DATA => CRC_EXTRA_LOG_REQUEST_DATA,
+            MSG_ID_LOG_ERASE => CRC_EXTRA_LOG_ERASE,
+            MSG_ID_LOG_REQUEST_END => CRC_EXTRA_LOG_REQUEST_END,
             _ => return None,
         };
         let rx_crc = u16::from_le_bytes([frame[10 + len], frame[11 + len]]);
@@ -1394,9 +1425,16 @@ pub fn decode_gcs_mavlink_v2(frame: &[u8]) -> Option<GcsInboundFrame> {
             MSG_ID_MISSION_REQUEST_INT => CRC_EXTRA_MISSION_REQUEST_INT,
             MSG_ID_MISSION_ITEM_INT => CRC_EXTRA_MISSION_ITEM_INT,
             MSG_ID_MISSION_CLEAR_ALL => CRC_EXTRA_MISSION_CLEAR_ALL,
+            MSG_ID_SET_GPS_GLOBAL_ORIGIN => CRC_EXTRA_SET_GPS_GLOBAL_ORIGIN,
             MSG_ID_REQUEST_DATA_STREAM => CRC_EXTRA_REQUEST_DATA_STREAM,
             MSG_ID_RC_CHANNELS_OVERRIDE => CRC_EXTRA_RC_CHANNELS_OVERRIDE,
             MSG_ID_COMMAND_LONG => CRC_EXTRA_COMMAND_LONG,
+            MSG_ID_COMMAND_ACK => CRC_EXTRA_COMMAND_ACK,
+            MSG_ID_TIMESYNC => CRC_EXTRA_TIMESYNC,
+            MSG_ID_LOG_REQUEST_LIST => CRC_EXTRA_LOG_REQUEST_LIST,
+            MSG_ID_LOG_REQUEST_DATA => CRC_EXTRA_LOG_REQUEST_DATA,
+            MSG_ID_LOG_ERASE => CRC_EXTRA_LOG_ERASE,
+            MSG_ID_LOG_REQUEST_END => CRC_EXTRA_LOG_REQUEST_END,
             _ => return None,
         };
         unpack_mavlink_v1_or_v2(frame, crc_extra)?
@@ -1484,6 +1522,35 @@ pub fn decode_gcs_mavlink_v2(frame: &[u8]) -> Option<GcsInboundFrame> {
         MSG_ID_RC_CHANNELS_OVERRIDE => {
             decode_rc_channels_override(frame).map(GcsInboundFrame::RcChannelsOverride)
         }
+        MSG_ID_COMMAND_ACK => {
+            let mut full = [0u8; 3];
+            let cpy = payload.len().min(3);
+            full[..cpy].copy_from_slice(&payload[..cpy]);
+            Some(GcsInboundFrame::CommandAck {
+                src_sys_id,
+                src_comp_id,
+                command: u16::from_le_bytes([full[0], full[1]]),
+                result: full[2],
+            })
+        }
+        MSG_ID_SET_GPS_GLOBAL_ORIGIN => {
+            decode_set_gps_global_origin(frame).map(GcsInboundFrame::SetGpsGlobalOrigin)
+        }
+        MSG_ID_TIMESYNC => decode_timesync(frame).map(GcsInboundFrame::Timesync),
+        MSG_ID_LOG_REQUEST_LIST => {
+            decode_log_request_list(frame).map(GcsInboundFrame::LogRequestList)
+        }
+        MSG_ID_LOG_REQUEST_DATA => {
+            decode_log_request_data(frame).map(GcsInboundFrame::LogRequestData)
+        }
+        MSG_ID_LOG_ERASE => Some(GcsInboundFrame::LogErase {
+            src_sys_id,
+            src_comp_id,
+        }),
+        MSG_ID_LOG_REQUEST_END => Some(GcsInboundFrame::LogRequestEnd {
+            src_sys_id,
+            src_comp_id,
+        }),
         _ => None,
     }
 }
