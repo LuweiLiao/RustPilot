@@ -50,7 +50,7 @@ fn parse_frame_class(name: &str) -> u8 {
 
 fn print_help() {
     println!(
-        "RustPilot ArduPilot-Parity SITL (v0.9.0)\n\
+        "RustPilot ArduPilot-Parity SITL (v1.0.0 Euler-Free SO3/SE3)\n\
          \n\
          MODES:\n\
          \x20 --tcp <HOST:PORT>            Bind Mission Planner TCP MAVLink port (default: 0.0.0.0:5760 when interactive)\n\

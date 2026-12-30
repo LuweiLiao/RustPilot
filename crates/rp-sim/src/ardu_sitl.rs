@@ -375,9 +375,9 @@ impl ArduSitl {
 
         let mut blackbox: BlackboxStore<65536> = BlackboxStore::new();
         blackbox.set_board_info(
-            "RustPilot SITL v0.9.0\nBoard: CUAV-X7Plus-SITL (248 Params)\nLogFormat: ArduPilot DataFlash .bin\n",
+            "RustPilot SITL v1.0.0 (Euler-Free SO3/SE3)\nBoard: CUAV-X7Plus-SITL (248 Params)\nLogFormat: ArduPilot DataFlash .bin\n",
         );
-        blackbox.write_boot_header(&params, "RustPilot SITL v0.9.0 Boot");
+        blackbox.write_boot_header(&params, "RustPilot SITL v1.0.0 Boot");
 
         let mut rc_channels_us = [1500u16; 16];
         rc_channels_us[2] = 1000; // 油门最低，安全可解锁
@@ -699,17 +699,18 @@ impl ArduSitl {
         }
         self.bus.battery.timestamp = now;
 
-        // 5. 50 Hz DataFlash `.bin` 黑匣子记录
+        // 5. 50 Hz DataFlash `.bin` 黑匣子记录（欧拉角仅在外部日志边界转换）
         if self.step_count.is_multiple_of(10) {
             let e = self.bus.state.att_b2n.to_euler();
+            let tgt_e = target.target_euler_for_telemetry();
             let rad2deg = 180.0 / core::f32::consts::PI;
             self.blackbox.log_att(
                 self.sim_time_us,
-                target.target_euler.roll * rad2deg,
+                tgt_e.roll * rad2deg,
                 e.roll * rad2deg,
-                target.target_euler.pitch * rad2deg,
+                tgt_e.pitch * rad2deg,
                 e.pitch * rad2deg,
-                target.target_euler.yaw * rad2deg,
+                tgt_e.yaw * rad2deg,
                 e.yaw * rad2deg,
             );
             self.blackbox.log_rcou(self.sim_time_us, &self.bus.actuators.pwm_us);
@@ -1477,7 +1478,7 @@ impl ArduSitl {
     }
 
     fn send_ardupilot_banner(&mut self) {
-        self.push_statustext(MAV_SEVERITY_INFO, "ArduCopter V4.6.0-RustPilot (v0.9.0 SITL)");
+        self.push_statustext(MAV_SEVERITY_INFO, "ArduCopter V4.6.0-RustPilot (v1.0.0 SITL)");
         let b2 = format!("SITL Backend: {} | 500Hz ESKF", self.backend.name());
         self.push_statustext(MAV_SEVERITY_INFO, &b2);
         self.push_statustext(MAV_SEVERITY_INFO, "CUAV-X7Plus-SITL 51710001 52500900 00000001");
@@ -1496,7 +1497,7 @@ impl ArduSitl {
     fn send_autopilot_version(&mut self) {
         let mut ver = AutopilotVersion::rustpilot(4, 6, 0, 0x1209, 0x5740, 0x5171_0001_5250_0900)
             .with_board_and_uid2(devid::AP_HW_CUAV_X7_PRO, (0x5171_0001, 0x5250_0900, 1));
-        ver.flight_custom_version = *b"rp-v0.90";
+        ver.flight_custom_version = *b"rp-v1.00";
         let mut pkt = [0u8; 280];
         let seq = self.next_seq();
         if let Some(n) = encode_autopilot_version(self.sys_id(), 1, seq, &ver, &mut pkt) {
@@ -1575,10 +1576,9 @@ impl ArduSitl {
 
     fn send_attitude_target(&mut self) {
         let boot_ms = (self.sim_time_us / 1000) as u32;
-        let q: Quat<BodyFrd, WorldNed> = Quat::from_euler(self.last_target.target_euler);
         let msg = AttitudeTargetMsg {
             time_boot_ms: boot_ms,
-            q: q.wxyz,
+            q: self.last_target.target_att.wxyz,
             body_roll_rate: self.bus.state.gyro_body.x(),
             body_pitch_rate: self.bus.state.gyro_body.y(),
             body_yaw_rate: self.bus.state.gyro_body.z(),
@@ -1979,9 +1979,10 @@ impl ArduSitl {
             }
 
             let rad2deg = 180.0 / core::f32::consts::PI;
+            let tgt_e = self.last_target.target_euler_for_telemetry();
             let nav_out = NavControllerOutput {
-                nav_roll_deg: self.last_target.target_euler.roll * rad2deg,
-                nav_pitch_deg: self.last_target.target_euler.pitch * rad2deg,
+                nav_roll_deg: tgt_e.roll * rad2deg,
+                nav_pitch_deg: tgt_e.pitch * rad2deg,
                 alt_error_m: 0.0,
                 aspd_error_mps: 0.0,
                 xtrack_error_m: 0.0,

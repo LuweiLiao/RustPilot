@@ -1,13 +1,13 @@
-//! 统一多模式飞行状态管理器（纯 `no_std`，零堆分配）。
+//! 统一多模式飞行状态管理器（纯 `no_std`，零堆分配，全程原生 $SO(3)$ 四元数 / $SE(3)$ 对偶四元数，零欧拉角内部转换）。
 //!
 //! 整合 `MissionStore`、`GeoFenceChecker`、`RallyStore`、`MulticopterNavController`、
 //! `L1Controller`、`TecsController` 与 `VtolTransitionManager`，将任意 `FlightMode`
-//! 统一解算为内环控制期望 `AttitudeRateSetpoint`。
+//! 统一解算为无奇异的内环四元数控制期望 `AttitudeRateSetpoint`。
 
 use core::f32::consts::FRAC_PI_4;
 use rp_bus::{RcInput, VehicleState};
-use rp_control::AttitudeRateSetpoint;
-use rp_math::{clamp_f32, wrap_pi, EulerRpy};
+use rp_control::{AttitudeControlMode, AttitudeRateSetpoint};
+use rp_math::{clamp_f32, BodyFrd, DualQuat, Quat, WorldNed};
 use rp_params::CoreParams;
 use rp_vehicles::{FlightMode, VehicleClass};
 
@@ -41,7 +41,7 @@ pub enum RtlPhase {
     Complete,
 }
 
-/// 统一全机型飞行模式管理器
+/// 统一全机型飞行模式管理器（全姿态无欧拉角内核）
 #[derive(Clone, Debug)]
 pub struct FlightModeManager {
     mode: FlightMode,
@@ -70,8 +70,13 @@ pub struct FlightModeManager {
 
     target_alt_m: f32,
     target_pos_ne: [f32; 2],
-    target_yaw_rad: f32,
+    /// 水平期望航向单位向量 `[north, east]`（无 ±π 卷绕跳变与万向节锁）
+    target_heading_ne: [f32; 2],
     guided_target_ned: [f32; 3],
+    /// Guided 全姿态四元数直接控制覆盖（如尾座式/机载计算机 `SET_ATTITUDE_TARGET`）
+    guided_att_override: Option<(Quat<BodyFrd, WorldNed>, f32, AttitudeControlMode)>,
+    /// Guided 6-DOF 对偶四元数 $SE(3)$ 期望位姿（供全驱动载具 `DualQuatSe3Controller` 使用）
+    guided_pose_se3: Option<DualQuat<BodyFrd, WorldNed>>,
     rtl_phase: RtlPhase,
     mission_prev_ne: [f32; 2],
     loiter_timer_s: f32,
@@ -105,8 +110,10 @@ impl FlightModeManager {
             fw_loiter_radius_m: 45.0,
             target_alt_m: 0.0,
             target_pos_ne: [0.0; 2],
-            target_yaw_rad: 0.0,
+            target_heading_ne: [1.0, 0.0],
             guided_target_ned: [0.0, 0.0, -10.0],
+            guided_att_override: None,
+            guided_pose_se3: None,
             rtl_phase: RtlPhase::Climb,
             mission_prev_ne: [0.0; 2],
             loiter_timer_s: 0.0,
@@ -151,9 +158,56 @@ impl FlightModeManager {
         };
     }
 
-    /// 设置 Guided 模式局部 NED 目标 `[north_m, east_m, down_m]`
+    /// 设置 Guided 模式局部 NED 目标 `[north_m, east_m, down_m]`（清除直接姿态/SE3 覆盖）
     pub fn set_guided_target_ned(&mut self, target_ned: [f32; 3]) {
         self.guided_target_ned = target_ned;
+        self.guided_att_override = None;
+        self.guided_pose_se3 = None;
+    }
+
+    /// 设置 Guided 全姿态 $SO(3)$ 四元数与集体推力直接指令（支持 ±90° 垂直与 180° 倒飞）
+    pub fn set_guided_attitude(
+        &mut self,
+        target_att: Quat<BodyFrd, WorldNed>,
+        collective_thrust: f32,
+        attitude_mode: AttitudeControlMode,
+    ) {
+        self.guided_att_override = Some((
+            Quat::from_wxyz_normalized(
+                target_att.wxyz[0],
+                target_att.wxyz[1],
+                target_att.wxyz[2],
+                target_att.wxyz[3],
+            ),
+            clamp_f32(collective_thrust, 0.0, 1.0),
+            attitude_mode,
+        ));
+        self.guided_pose_se3 = None;
+    }
+
+    /// 设置 Guided 6-DOF 单位对偶四元数 $SE(3)$ 位姿目标
+    pub fn set_guided_pose_se3(&mut self, pose: DualQuat<BodyFrd, WorldNed>) {
+        let norm = pose.normalized();
+        self.guided_pose_se3 = Some(norm);
+        self.guided_att_override = None;
+        self.guided_target_ned = norm.translation().raw;
+        self.target_heading_ne = norm.rotation().heading_ne();
+    }
+
+    /// 获取当前 Guided 6-DOF 对偶四元数目标（若未设定则由 `guided_target_ned` 与期望航向构造）
+    pub fn guided_pose_se3(&self) -> DualQuat<BodyFrd, WorldNed> {
+        if let Some(pose) = self.guided_pose_se3 {
+            pose
+        } else {
+            DualQuat::from_rotation_translation(
+                Quat::from_heading_ne(self.target_heading_ne),
+                rp_math::Vec3::new(
+                    self.guided_target_ned[0],
+                    self.guided_target_ned[1],
+                    self.guided_target_ned[2],
+                ),
+            )
+        }
     }
 
     /// 校验前提并切换飞行模式。
@@ -186,11 +240,10 @@ impl FlightModeManager {
     }
 
     fn enter_mode_unchecked(&mut self, new_mode: FlightMode, state: &VehicleState) {
-        let cur_euler = state.att_b2n.to_euler();
         self.mode = new_mode;
         self.target_alt_m = -state.pos_ned.z();
         self.target_pos_ne = [state.pos_ned.x(), state.pos_ned.y()];
-        self.target_yaw_rad = cur_euler.yaw;
+        self.target_heading_ne = state.att_b2n.heading_ne();
         self.mission_prev_ne = [state.pos_ned.x(), state.pos_ned.y()];
         self.loiter_timer_s = 0.0;
         self.landing_detector.reset();
@@ -229,7 +282,7 @@ impl FlightModeManager {
         // 2. 强制安全覆盖：紧急停桨 / 立即降落 / 无 GPS 降级返航
         match eff_failsafe {
             FailsafeAction::DisarmKill => {
-                return AttitudeRateSetpoint::default();
+                return AttitudeRateSetpoint::zero();
             }
             FailsafeAction::LandImmediately => {
                 if self.mode != FlightMode::Land {
@@ -254,7 +307,7 @@ impl FlightModeManager {
             FailsafeAction::None | FailsafeAction::WarnOnly => {}
         }
 
-        // 3. 按当前模式解算制导与姿态/推力期望
+        // 3. 按当前模式解算制导与全姿态四元数/推力期望
         match self.mode {
             FlightMode::Manual => self.update_manual(dt, vehicle_class, rc, state),
             FlightMode::Acro => self.update_acro(dt, vehicle_class, rc, state),
@@ -299,7 +352,7 @@ impl FlightModeManager {
         rc: &RcInput,
         state: &VehicleState,
     ) -> AttitudeRateSetpoint {
-        let cur = state.att_b2n.to_euler();
+        let cur_h = state.att_b2n.heading_ne();
         let thr = clamp_f32(rc.throttle, 0.0, 1.0);
         let roll = clamp_f32(rc.roll, -1.0, 1.0) * FRAC_PI_4;
         let pitch = clamp_f32(rc.pitch, -1.0, 1.0) * 0.5;
@@ -318,14 +371,13 @@ impl FlightModeManager {
         );
 
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll,
-                pitch,
-                yaw: cur.yaw,
-            },
+            target_att: quat_from_heading_and_stick_tilt(cur_h, roll, pitch),
             target_rate_ff: [0.0, 0.0, yaw_ff],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: if is_forward_drive { 0.0 } else { thr },
             forward_thrust: if is_forward_drive { thr } else { 0.0 },
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: blend,
         }
     }
@@ -337,7 +389,6 @@ impl FlightModeManager {
         rc: &RcInput,
         state: &VehicleState,
     ) -> AttitudeRateSetpoint {
-        let cur = state.att_b2n.to_euler();
         let thr = clamp_f32(rc.throttle, 0.0, 1.0);
         let is_fw = vehicle_class == VehicleClass::FixedWing;
         let aux = if is_vtol(vehicle_class) {
@@ -347,15 +398,19 @@ impl FlightModeManager {
             0.0
         };
 
+        // Acro 原生采用 RateOnly 纯机体角速率模式：支持无奇异 360° 翻滚与筋斗机动
         AttitudeRateSetpoint {
-            target_euler: cur,
+            target_att: state.att_b2n,
             target_rate_ff: [
                 clamp_f32(rc.roll, -1.0, 1.0) * self.max_acro_rate_rad_s,
                 clamp_f32(rc.pitch, -1.0, 1.0) * self.max_acro_rate_rad_s,
                 clamp_f32(rc.yaw, -1.0, 1.0) * self.max_yaw_rate_rad_s,
             ],
+            attitude_mode: AttitudeControlMode::RateOnly,
+            yaw_weight: 1.0,
             collective_thrust: if is_fw { 0.0 } else { thr },
             forward_thrust: if is_fw { thr } else { 0.0 },
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: aux,
         }
     }
@@ -367,25 +422,26 @@ impl FlightModeManager {
         rc: &RcInput,
         state: &VehicleState,
     ) -> AttitudeRateSetpoint {
-        let cur = state.att_b2n.to_euler();
+        let cur_h = state.att_b2n.heading_ne();
         let yaw_rate = apply_deadzone(rc.yaw, 0.05) * self.max_yaw_rate_rad_s;
         if libm::fabsf(yaw_rate) > 1e-4 {
-            self.target_yaw_rad = wrap_pi(cur.yaw + yaw_rate * dt);
+            self.target_heading_ne = rotate_heading_ne(cur_h, yaw_rate * dt);
         } else if rc.throttle < 0.05 {
-            self.target_yaw_rad = cur.yaw;
+            self.target_heading_ne = cur_h;
         }
 
+        let roll_cmd = clamp_f32(rc.roll, -1.0, 1.0) * self.max_lean_rad;
+        let pitch_cmd = clamp_f32(rc.pitch, -1.0, 1.0) * self.max_lean_rad;
         let thr = clamp_f32(rc.throttle, 0.0, 1.0);
         let is_fw = vehicle_class == VehicleClass::FixedWing;
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll: clamp_f32(rc.roll, -1.0, 1.0) * self.max_lean_rad,
-                pitch: clamp_f32(rc.pitch, -1.0, 1.0) * self.max_lean_rad,
-                yaw: self.target_yaw_rad,
-            },
+            target_att: quat_from_heading_and_stick_tilt(self.target_heading_ne, roll_cmd, pitch_cmd),
             target_rate_ff: [0.0, 0.0, yaw_rate],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: if is_fw { 0.0 } else { thr },
             forward_thrust: if is_fw { thr } else { 0.0 },
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: 0.0,
         }
     }
@@ -397,10 +453,10 @@ impl FlightModeManager {
         rc: &RcInput,
         state: &VehicleState,
     ) -> AttitudeRateSetpoint {
-        let cur = state.att_b2n.to_euler();
+        let cur_h = state.att_b2n.heading_ne();
         let yaw_rate = apply_deadzone(rc.yaw, 0.05) * self.max_yaw_rate_rad_s;
         if libm::fabsf(yaw_rate) > 1e-4 {
-            self.target_yaw_rad = wrap_pi(cur.yaw + yaw_rate * dt);
+            self.target_heading_ne = rotate_heading_ne(cur_h, yaw_rate * dt);
         }
 
         // 油门中位 (0.5 ± 0.1) 保持定高；偏离中位按比例调整目标高度
@@ -414,20 +470,21 @@ impl FlightModeManager {
 
         let cur_alt = -state.pos_ned.z();
         let cur_climb = -state.vel_ned.z();
-        let tilt_cos = libm::cosf(cur.roll) * libm::cosf(cur.pitch);
+        let tilt_cos = state.body_z_ned()[2];
         let collective = self
             .mc_nav
             .update_altitude(dt, self.target_alt_m, cur_alt, cur_climb, tilt_cos);
 
+        let roll_cmd = clamp_f32(rc.roll, -1.0, 1.0) * self.max_lean_rad;
+        let pitch_cmd = clamp_f32(rc.pitch, -1.0, 1.0) * self.max_lean_rad;
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll: clamp_f32(rc.roll, -1.0, 1.0) * self.max_lean_rad,
-                pitch: clamp_f32(rc.pitch, -1.0, 1.0) * self.max_lean_rad,
-                yaw: self.target_yaw_rad,
-            },
+            target_att: quat_from_heading_and_stick_tilt(self.target_heading_ne, roll_cmd, pitch_cmd),
             target_rate_ff: [0.0, 0.0, yaw_rate],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: collective,
             forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: 0.0,
         }
     }
@@ -444,18 +501,19 @@ impl FlightModeManager {
             return self.fly_fw_loiter(dt, self.target_pos_ne, self.target_alt_m, state);
         }
 
-        let cur = state.att_b2n.to_euler();
+        let cur_h = state.att_b2n.heading_ne();
         let yaw_rate = apply_deadzone(rc.yaw, 0.05) * self.max_yaw_rate_rad_s;
         if libm::fabsf(yaw_rate) > 1e-4 {
-            self.target_yaw_rad = wrap_pi(cur.yaw + yaw_rate * dt);
+            self.target_heading_ne = rotate_heading_ne(cur_h, yaw_rate * dt);
         }
 
-        // 遥控器推杆偏离中位时按机体航向平滑平移目标点
+        // 遥控器推杆偏离中位时按当前水平航向单位向量平滑平移目标点（零欧拉角）
         let stick_fwd = -apply_deadzone(rc.pitch, 0.08);
         let stick_right = apply_deadzone(rc.roll, 0.08);
         let speed = params.wpnav_speed_mps.max(1.0);
         if libm::fabsf(stick_fwd) > 1e-4 || libm::fabsf(stick_right) > 1e-4 {
-            let (sy, cy) = libm::sincosf(cur.yaw);
+            let cy = cur_h[0];
+            let sy = cur_h[1];
             let vn = (cy * stick_fwd - sy * stick_right) * speed;
             let ve = (sy * stick_fwd + cy * stick_right) * speed;
             self.target_pos_ne[0] += vn * dt;
@@ -465,15 +523,15 @@ impl FlightModeManager {
         let thr_stick = apply_deadzone((rc.throttle - 0.5) * 2.0, 0.10);
         self.target_alt_m += thr_stick * self.mc_nav.config.max_climb_mps * dt;
 
-        let (roll, pitch) = self.mc_nav.update_horizontal_pos(
+        let target_att = self.mc_nav.update_horizontal_pos_quat(
             dt,
             self.target_pos_ne,
             [state.pos_ned.x(), state.pos_ned.y()],
             [state.vel_ned.x(), state.vel_ned.y()],
-            cur.yaw,
+            self.target_heading_ne,
             speed,
         );
-        let tilt_cos = libm::cosf(cur.roll) * libm::cosf(cur.pitch);
+        let tilt_cos = state.body_z_ned()[2];
         let collective = self.mc_nav.update_altitude(
             dt,
             self.target_alt_m,
@@ -483,14 +541,13 @@ impl FlightModeManager {
         );
 
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll,
-                pitch,
-                yaw: self.target_yaw_rad,
-            },
+            target_att,
             target_rate_ff: [0.0, 0.0, yaw_rate],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: collective,
             forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: 0.0,
         }
     }
@@ -502,6 +559,19 @@ impl FlightModeManager {
         state: &VehicleState,
         params: &CoreParams,
     ) -> AttitudeRateSetpoint {
+        if let Some((target_att, thr, att_mode)) = self.guided_att_override {
+            return AttitudeRateSetpoint {
+                target_att,
+                target_rate_ff: [0.0; 3],
+                attitude_mode: att_mode,
+                yaw_weight: 1.0,
+                collective_thrust: thr,
+                forward_thrust: 0.0,
+                force_body_ff: [0.0; 3],
+                tilt_angle_rad: 0.0,
+            };
+        }
+
         let target_ne = [self.guided_target_ned[0], self.guided_target_ned[1]];
         let target_alt = -self.guided_target_ned[2];
         if vehicle_class == VehicleClass::FixedWing {
@@ -570,8 +640,11 @@ impl FlightModeManager {
             }
             MAV_CMD_NAV_TAKEOFF => {
                 let sp = if vehicle_class == VehicleClass::FixedWing {
-                    let cur = state.att_b2n.to_euler();
-                    let roll = self.l1.update_heading_hold(cur.yaw, [state.vel_ned.x(), state.vel_ned.y()]);
+                    let cur_h = state.att_b2n.heading_ne();
+                    let bearing = heading_ne_to_bearing_rad(cur_h);
+                    let roll = self
+                        .l1
+                        .update_heading_hold(bearing, [state.vel_ned.x(), state.vel_ned.y()]);
                     let tecs = self.tecs.update(
                         dt,
                         target_alt,
@@ -581,14 +654,13 @@ impl FlightModeManager {
                         effective_airspeed(state),
                     );
                     AttitudeRateSetpoint {
-                        target_euler: EulerRpy {
-                            roll,
-                            pitch: tecs.pitch_rad,
-                            yaw: cur.yaw,
-                        },
+                        target_att: quat_from_heading_and_bank_pitch(cur_h, roll, tecs.pitch_rad),
                         target_rate_ff: [0.0; 3],
+                        attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+                        yaw_weight: 1.0,
                         collective_thrust: 0.0,
                         forward_thrust: tecs.throttle,
+                        force_body_ff: [0.0; 3],
                         tilt_angle_rad: 0.0,
                     }
                 } else {
@@ -636,7 +708,9 @@ impl FlightModeManager {
             MAV_CMD_NAV_RETURN_TO_LAUNCH => {
                 self.update_rtl(dt, vehicle_class, state, params, is_vtol(vehicle_class))
             }
-            MAV_CMD_NAV_LAND => self.update_land(dt, vehicle_class, &RcInput::default(), state, params),
+            MAV_CMD_NAV_LAND => {
+                self.update_land(dt, vehicle_class, &RcInput::default(), state, params)
+            }
             MAV_CMD_DO_VTOL_TRANSITION => {
                 // MAV_VTOL_STATE_FW = 4, MAV_VTOL_STATE_MC = 3
                 if item.params[0] >= 3.5 {
@@ -719,16 +793,15 @@ impl FlightModeManager {
                 self.fly_mc_to_point(dt, rtl_ne, rtl_cruise_alt, state, params)
             }
             RtlPhase::DescendLand => {
-                let cur = state.att_b2n.to_euler();
-                let (roll, pitch) = self.mc_nav.update_horizontal_pos(
+                let target_att = self.mc_nav.update_horizontal_pos_quat(
                     dt,
                     rtl_ne,
                     cur_ne,
                     [state.vel_ned.x(), state.vel_ned.y()],
-                    cur.yaw,
+                    self.target_heading_ne,
                     params.wpnav_speed_mps.min(3.0),
                 );
-                let tilt_cos = libm::cosf(cur.roll) * libm::cosf(cur.pitch);
+                let tilt_cos = state.body_z_ned()[2];
                 let collective = self.mc_nav.update_climb_rate(
                     dt,
                     -self.land_descent_mps,
@@ -744,30 +817,28 @@ impl FlightModeManager {
                     self.rtl_phase = RtlPhase::Complete;
                 }
                 AttitudeRateSetpoint {
-                    target_euler: EulerRpy {
-                        roll,
-                        pitch,
-                        yaw: self.target_yaw_rad,
-                    },
+                    target_att,
                     target_rate_ff: [0.0; 3],
+                    attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+                    yaw_weight: 1.0,
                     collective_thrust: if self.rtl_phase == RtlPhase::Complete {
                         0.0
                     } else {
                         collective
                     },
                     forward_thrust: 0.0,
+                    force_body_ff: [0.0; 3],
                     tilt_angle_rad: 0.0,
                 }
             }
             RtlPhase::Complete => AttitudeRateSetpoint {
-                target_euler: EulerRpy {
-                    roll: 0.0,
-                    pitch: 0.0,
-                    yaw: self.target_yaw_rad,
-                },
+                target_att: Quat::from_heading_ne(self.target_heading_ne),
                 target_rate_ff: [0.0; 3],
+                attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+                yaw_weight: 1.0,
                 collective_thrust: 0.0,
                 forward_thrust: 0.0,
+                force_body_ff: [0.0; 3],
                 tilt_angle_rad: 0.0,
             },
         };
@@ -783,13 +854,13 @@ impl FlightModeManager {
         state: &VehicleState,
         params: &CoreParams,
     ) -> AttitudeRateSetpoint {
-        let cur = state.att_b2n.to_euler();
         if vehicle_class == VehicleClass::FixedWing {
             // 固定翼进近滑降
             let cur_alt = -state.pos_ned.z();
+            let bearing = heading_ne_to_bearing_rad(self.target_heading_ne);
             let roll = self
                 .l1
-                .update_heading_hold(self.target_yaw_rad, [state.vel_ned.x(), state.vel_ned.y()]);
+                .update_heading_hold(bearing, [state.vel_ned.x(), state.vel_ned.y()]);
             let tecs = self.tecs.update(
                 dt,
                 0.0,
@@ -799,14 +870,17 @@ impl FlightModeManager {
                 effective_airspeed(state),
             );
             return AttitudeRateSetpoint {
-                target_euler: EulerRpy {
+                target_att: quat_from_heading_and_bank_pitch(
+                    self.target_heading_ne,
                     roll,
-                    pitch: tecs.pitch_rad,
-                    yaw: self.target_yaw_rad,
-                },
+                    tecs.pitch_rad,
+                ),
                 target_rate_ff: [0.0; 3],
+                attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+                yaw_weight: 1.0,
                 collective_thrust: 0.0,
                 forward_thrust: if cur_alt < 1.5 { 0.0 } else { tecs.throttle },
+                force_body_ff: [0.0; 3],
                 tilt_angle_rad: 0.0,
             };
         }
@@ -819,23 +893,24 @@ impl FlightModeManager {
             0.0
         };
 
-        let (roll, pitch) = if state.position_healthy {
-            self.mc_nav.update_horizontal_pos(
+        let target_att = if state.position_healthy {
+            self.mc_nav.update_horizontal_pos_quat(
                 dt,
                 self.target_pos_ne,
                 [state.pos_ned.x(), state.pos_ned.y()],
                 [state.vel_ned.x(), state.vel_ned.y()],
-                cur.yaw,
+                self.target_heading_ne,
                 params.wpnav_speed_mps.min(3.0),
             )
         } else {
-            (
+            quat_from_heading_and_stick_tilt(
+                self.target_heading_ne,
                 clamp_f32(rc.roll, -1.0, 1.0) * 0.25,
                 clamp_f32(rc.pitch, -1.0, 1.0) * 0.25,
             )
         };
 
-        let tilt_cos = libm::cosf(cur.roll) * libm::cosf(cur.pitch);
+        let tilt_cos = state.body_z_ned()[2];
         let collective = self.mc_nav.update_climb_rate(
             dt,
             -self.land_descent_mps,
@@ -850,14 +925,13 @@ impl FlightModeManager {
         );
 
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll,
-                pitch,
-                yaw: self.target_yaw_rad,
-            },
+            target_att,
             target_rate_ff: [0.0; 3],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: if landed { 0.0 } else { collective },
             forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: vtol_aux,
         }
     }
@@ -869,7 +943,7 @@ impl FlightModeManager {
         rc: &RcInput,
         state: &VehicleState,
     ) -> AttitudeRateSetpoint {
-        let cur = state.att_b2n.to_euler();
+        let cur_h = state.att_b2n.heading_ne();
         let roll = clamp_f32(rc.roll, -1.0, 1.0) * self.l1.config.max_bank_rad;
         let pitch = clamp_f32(
             rc.pitch * self.tecs.config.max_pitch_rad,
@@ -878,11 +952,12 @@ impl FlightModeManager {
         );
         let yaw_ff = clamp_f32(rc.yaw, -1.0, 1.0) * self.max_yaw_rate_rad_s;
         let thr = clamp_f32(rc.throttle, 0.0, 1.0);
+        let target_att = quat_from_heading_and_bank_pitch(cur_h, roll, pitch);
 
         if is_vtol(vehicle_class) {
             self.vtol.request_fixed_wing();
             let blend = self.vtol.update(dt, state.airspeed_mps);
-            let tilt_cos = libm::cosf(cur.roll) * libm::cosf(cur.pitch);
+            let tilt_cos = state.body_z_ned()[2];
             let mc_lift = if blend.mc_weight > 0.02 {
                 self.mc_nav.update_altitude(
                     dt,
@@ -895,27 +970,25 @@ impl FlightModeManager {
                 0.0
             };
             return AttitudeRateSetpoint {
-                target_euler: EulerRpy {
-                    roll,
-                    pitch,
-                    yaw: cur.yaw,
-                },
+                target_att,
                 target_rate_ff: [0.0, 0.0, yaw_ff],
+                attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+                yaw_weight: 1.0,
                 collective_thrust: mc_lift,
                 forward_thrust: thr.max(0.6 * (1.0 - blend.fw_weight)),
+                force_body_ff: [0.0; 3],
                 tilt_angle_rad: vtol_aux_value(vehicle_class, blend.fw_weight, blend.tilt_rad),
             };
         }
 
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll,
-                pitch,
-                yaw: cur.yaw,
-            },
+            target_att,
             target_rate_ff: [0.0, 0.0, yaw_ff],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: 0.0,
             forward_thrust: thr,
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: 0.0,
         }
     }
@@ -929,12 +1002,13 @@ impl FlightModeManager {
     ) -> AttitudeRateSetpoint {
         let roll_stick = apply_deadzone(rc.roll, 0.06);
         let pitch_stick = apply_deadzone(rc.pitch, 0.06);
-        self.target_yaw_rad = wrap_pi(self.target_yaw_rad + roll_stick * 0.6 * dt);
+        self.target_heading_ne = rotate_heading_ne(self.target_heading_ne, roll_stick * 0.6 * dt);
         self.target_alt_m += pitch_stick * self.tecs.config.max_climb_mps * dt;
 
+        let bearing = heading_ne_to_bearing_rad(self.target_heading_ne);
         let roll = self
             .l1
-            .update_heading_hold(self.target_yaw_rad, [state.vel_ned.x(), state.vel_ned.y()]);
+            .update_heading_hold(bearing, [state.vel_ned.x(), state.vel_ned.y()]);
         let tecs = self.tecs.update(
             dt,
             self.target_alt_m,
@@ -947,14 +1021,13 @@ impl FlightModeManager {
         let (collective, aux) = if is_vtol(vehicle_class) {
             self.vtol.request_fixed_wing();
             let b = self.vtol.update(dt, state.airspeed_mps);
-            let cur = state.att_b2n.to_euler();
             let mc_lift = if b.mc_weight > 0.02 {
                 self.mc_nav.update_altitude(
                     dt,
                     self.target_alt_m,
                     -state.pos_ned.z(),
                     -state.vel_ned.z(),
-                    libm::cosf(cur.roll) * libm::cosf(cur.pitch),
+                    state.body_z_ned()[2],
                 ) * b.mc_weight
             } else {
                 0.0
@@ -965,14 +1038,17 @@ impl FlightModeManager {
         };
 
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
+            target_att: quat_from_heading_and_bank_pitch(
+                self.target_heading_ne,
                 roll,
-                pitch: tecs.pitch_rad,
-                yaw: self.target_yaw_rad,
-            },
+                tecs.pitch_rad,
+            ),
             target_rate_ff: [0.0; 3],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: collective,
             forward_thrust: tecs.throttle,
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: aux,
         }
     }
@@ -985,22 +1061,21 @@ impl FlightModeManager {
         state: &VehicleState,
         params: &CoreParams,
     ) -> AttitudeRateSetpoint {
-        let cur = state.att_b2n.to_euler();
         let cur_ne = [state.pos_ned.x(), state.pos_ned.y()];
         let dist = horiz_dist(cur_ne, target_ne);
         if dist > params.wpnav_radius_m.max(1.5) {
-            self.target_yaw_rad = libm::atan2f(target_ne[1] - cur_ne[1], target_ne[0] - cur_ne[0]);
+            self.target_heading_ne = normalize_ne([target_ne[0] - cur_ne[0], target_ne[1] - cur_ne[1]]);
         }
 
-        let (roll, pitch) = self.mc_nav.update_horizontal_pos(
+        let target_att = self.mc_nav.update_horizontal_pos_quat(
             dt,
             target_ne,
             cur_ne,
             [state.vel_ned.x(), state.vel_ned.y()],
-            cur.yaw,
+            self.target_heading_ne,
             params.wpnav_speed_mps.max(1.0),
         );
-        let tilt_cos = libm::cosf(cur.roll) * libm::cosf(cur.pitch);
+        let tilt_cos = state.body_z_ned()[2];
         let collective = self.mc_nav.update_altitude(
             dt,
             target_alt_m,
@@ -1009,14 +1084,13 @@ impl FlightModeManager {
             tilt_cos,
         );
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll,
-                pitch,
-                yaw: self.target_yaw_rad,
-            },
+            target_att,
             target_rate_ff: [0.0; 3],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: collective,
             forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: 0.0,
         }
     }
@@ -1043,15 +1117,15 @@ impl FlightModeManager {
             -state.vel_ned.z(),
             effective_airspeed(state),
         );
+        let nav_h = bearing_rad_to_heading_ne(self.l1.nav_bearing_rad());
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll,
-                pitch: tecs.pitch_rad,
-                yaw: self.l1.nav_bearing_rad(),
-            },
+            target_att: quat_from_heading_and_bank_pitch(nav_h, roll, tecs.pitch_rad),
             target_rate_ff: [0.0; 3],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: 0.0,
             forward_thrust: tecs.throttle,
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: 0.0,
         }
     }
@@ -1078,15 +1152,15 @@ impl FlightModeManager {
             -state.vel_ned.z(),
             effective_airspeed(state),
         );
+        let nav_h = bearing_rad_to_heading_ne(self.l1.nav_bearing_rad());
         AttitudeRateSetpoint {
-            target_euler: EulerRpy {
-                roll,
-                pitch: tecs.pitch_rad,
-                yaw: self.l1.nav_bearing_rad(),
-            },
+            target_att: quat_from_heading_and_bank_pitch(nav_h, roll, tecs.pitch_rad),
             target_rate_ff: [0.0; 3],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
             collective_thrust: 0.0,
             forward_thrust: tecs.throttle,
+            force_body_ff: [0.0; 3],
             tilt_angle_rad: 0.0,
         }
     }
@@ -1115,17 +1189,15 @@ impl FlightModeManager {
                 VtolPhase::TransitionToFw | VtolPhase::TransitionToMc => {
                     let mc = self.fly_mc_to_point(dt, next_ne, target_alt_m, state, params);
                     let fw = self.fly_fw_leg(dt, prev_ne, next_ne, target_alt_m, state);
+                    // 在 $SO(3)$ 流形上使用 SLERP 沿最短测地弧平滑过渡（含尾座式 ±90° 俯仰过渡无奇点）
                     AttitudeRateSetpoint {
-                        target_euler: EulerRpy {
-                            roll: mc.target_euler.roll * blend.mc_weight
-                                + fw.target_euler.roll * blend.fw_weight,
-                            pitch: mc.target_euler.pitch * blend.mc_weight
-                                + fw.target_euler.pitch * blend.fw_weight,
-                            yaw: fw.target_euler.yaw,
-                        },
+                        target_att: mc.target_att.slerp(fw.target_att, blend.fw_weight),
                         target_rate_ff: [0.0; 3],
+                        attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+                        yaw_weight: 1.0,
                         collective_thrust: mc.collective_thrust * blend.mc_weight,
                         forward_thrust: fw.forward_thrust.max(0.6 * blend.fw_weight),
+                        force_body_ff: [0.0; 3],
                         tilt_angle_rad: 0.0,
                     }
                 }
@@ -1135,6 +1207,58 @@ impl FlightModeManager {
         }
         self.fly_mc_to_point(dt, next_ne, target_alt_m, state, params)
     }
+}
+
+/// 由水平航向单位向量 + 摇杆滚转/俯仰倾角在 $SO(3)$ 上直接复合构造目标四元数（各向同性倾角，零欧拉角）
+#[inline]
+fn quat_from_heading_and_stick_tilt(
+    heading_ne: [f32; 2],
+    roll_rad: f32,
+    pitch_rad: f32,
+) -> Quat<BodyFrd, WorldNed> {
+    let q_yaw = Quat::<BodyFrd, WorldNed>::from_heading_ne(heading_ne);
+    let q_tilt = Quat::<BodyFrd, BodyFrd>::exp_so3([roll_rad, pitch_rad, 0.0]);
+    Quat::compose(q_yaw, q_tilt)
+}
+
+/// 由水平航向单位向量 + 固定翼气动坡度/俯仰角通过 $SO(3)$ 群乘构造目标四元数（无欧拉角反解奇异）
+#[inline]
+fn quat_from_heading_and_bank_pitch(
+    heading_ne: [f32; 2],
+    bank_rad: f32,
+    pitch_rad: f32,
+) -> Quat<BodyFrd, WorldNed> {
+    let q_yaw = Quat::<BodyFrd, WorldNed>::from_heading_ne(heading_ne);
+    let q_pitch = Quat::<BodyFrd, BodyFrd>::from_axis_angle([0.0, 1.0, 0.0], pitch_rad);
+    let q_roll = Quat::<BodyFrd, BodyFrd>::from_axis_angle([1.0, 0.0, 0.0], bank_rad);
+    Quat::compose(Quat::compose(q_yaw, q_pitch), q_roll)
+}
+
+#[inline]
+fn normalize_ne(v: [f32; 2]) -> [f32; 2] {
+    let n = libm::sqrtf(v[0] * v[0] + v[1] * v[1]);
+    if n > 1e-6 && n.is_finite() {
+        [v[0] / n, v[1] / n]
+    } else {
+        [1.0, 0.0]
+    }
+}
+
+#[inline]
+fn rotate_heading_ne(h: [f32; 2], d_yaw: f32) -> [f32; 2] {
+    let (s, c) = libm::sincosf(d_yaw);
+    normalize_ne([c * h[0] - s * h[1], s * h[0] + c * h[1]])
+}
+
+#[inline(always)]
+fn heading_ne_to_bearing_rad(h: [f32; 2]) -> f32 {
+    libm::atan2f(h[1], h[0])
+}
+
+#[inline(always)]
+fn bearing_rad_to_heading_ne(bearing_rad: f32) -> [f32; 2] {
+    let (s, c) = libm::sincosf(bearing_rad);
+    [c, s]
 }
 
 #[inline(always)]
@@ -1205,7 +1329,8 @@ const fn higher_priority_failsafe(a: FailsafeAction, b: FailsafeAction) -> Fails
 mod tests {
     use super::*;
     use crate::mission::{MissionItem, RallyPoint};
-    use rp_math::{Quat, Vec3};
+    use core::f32::consts::{FRAC_PI_2, PI};
+    use rp_math::Vec3;
 
     fn healthy_state(pos: [f32; 3], vel: [f32; 3], pos_ok: bool) -> VehicleState {
         VehicleState {
@@ -1256,8 +1381,9 @@ mod tests {
             ..Default::default()
         };
         let sp_stab = mgr.update(0.02, VehicleClass::QuadCopter, &rc_roll, &st, &params, FailsafeAction::None);
-        assert!(sp_stab.target_euler.roll > 0.2);
-        assert!(sp_stab.target_euler.pitch < -0.1);
+        let e_stab = sp_stab.target_euler_for_telemetry();
+        assert!(e_stab.roll > 0.2);
+        assert!(e_stab.pitch < -0.1);
         assert!((sp_stab.collective_thrust - 0.6).abs() < 1e-5);
 
         // 2. AltHold：载具掉高到 8m（目标 10m）-> 油门高于悬停 0.5
@@ -1266,11 +1392,12 @@ mod tests {
         let sp_alt = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &st_low, &params, FailsafeAction::None);
         assert!(sp_alt.collective_thrust > 0.55);
 
-        // 3. Loiter：载具漂移至南边 -5m -> 应低头向北修正 (pitch < 0)
+        // 3. Loiter：载具漂移至南边 -5m -> 期望推力向量 (-body_z) 应指向北偏上
         assert!(mgr.set_mode(FlightMode::Loiter, &st));
         let st_drift = healthy_state([-5.0, 0.0, -10.0], [0.0; 3], true);
         let sp_loit = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &st_drift, &params, FailsafeAction::None);
-        assert!(sp_loit.target_euler.pitch < -0.05);
+        assert!(sp_loit.target_att.body_z_in_to()[0] < -0.05, "thrust should tilt North");
+        assert!(sp_loit.target_euler_for_telemetry().pitch < -0.05);
 
         // 4. Auto：依次执行 WP0(20,0,15) -> WP1(20,20,15)
         let ground_home = healthy_state([0.0, 0.0, 0.0], [0.0; 3], true);
@@ -1280,7 +1407,7 @@ mod tests {
         assert!(mgr.mission.set_item(MissionItem::local_ned_waypoint(1, 20.0, 20.0, 15.0)));
         assert!(mgr.set_mode(FlightMode::Auto, &st));
         let sp_wp0 = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &st, &params, FailsafeAction::None);
-        assert!(sp_wp0.target_euler.pitch < -0.05, "should pitch forward toward WP0");
+        assert!(sp_wp0.target_euler_for_telemetry().pitch < -0.05, "should pitch forward toward WP0");
         // 到达 WP0 后自动推进至 WP1
         let at_wp0 = healthy_state([20.0, 0.0, -15.0], [0.0; 3], true);
         let _ = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &at_wp0, &params, FailsafeAction::None);
@@ -1329,7 +1456,7 @@ mod tests {
             &params,
             FailsafeAction::None,
         );
-        assert!(sp_fbwa.target_euler.roll > 0.3);
+        assert!(sp_fbwa.target_euler_for_telemetry().roll > 0.3);
         assert!(sp_fbwa.forward_thrust > 0.65);
         assert!(sp_fbwa.collective_thrust.abs() < 1e-6);
 
@@ -1385,5 +1512,46 @@ mod tests {
         );
         assert!(fence_mgr.last_fence_breach().max_radius);
         assert_eq!(fence_mgr.mode(), FlightMode::Rtl);
+    }
+
+    #[test]
+    fn full_attitude_modes_have_zero_singularity_at_90deg_pitch_and_180deg_inverted() {
+        let params = CoreParams::default();
+        let rc = RcInput {
+            roll: 0.2,
+            pitch: 0.1,
+            throttle: 0.5,
+            ..Default::default()
+        };
+
+        // +90° 垂直仰角（传统欧拉角万向节锁奇点）
+        let mut st_vert = healthy_state([0.0, 0.0, -15.0], [0.0; 3], true);
+        st_vert.att_b2n = Quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
+
+        // 180° 倒飞态
+        let mut st_inv = healthy_state([0.0, 0.0, -15.0], [0.0; 3], true);
+        st_inv.att_b2n = Quat::from_axis_angle([1.0, 0.0, 0.0], PI);
+
+        let mut mgr = FlightModeManager::new(FlightMode::Acro);
+        let sp_acro = mgr.update(0.02, VehicleClass::QuadCopter, &rc, &st_vert, &params, FailsafeAction::None);
+        assert_eq!(sp_acro.attitude_mode, AttitudeControlMode::RateOnly);
+        assert!(sp_acro.target_att.is_finite());
+
+        assert!(mgr.set_mode(FlightMode::Stabilize, &st_inv));
+        let sp_stab = mgr.update(0.02, VehicleClass::QuadCopter, &rc, &st_inv, &params, FailsafeAction::None);
+        assert!(sp_stab.target_att.is_finite());
+
+        assert!(mgr.set_mode(FlightMode::Guided, &st_vert));
+        let q_tailsitter = Quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
+        mgr.set_guided_attitude(q_tailsitter, 0.55, AttitudeControlMode::GeometricSo3);
+        let sp_g = mgr.update(0.02, VehicleClass::QuadCopter, &rc, &st_vert, &params, FailsafeAction::None);
+        assert_eq!(sp_g.attitude_mode, AttitudeControlMode::GeometricSo3);
+        assert!(sp_g.target_att.angle_to(q_tailsitter) < 1e-5);
+
+        let target_pose = DualQuat::from_rotation_translation(q_tailsitter, Vec3::new(10.0, -4.0, -20.0));
+        mgr.set_guided_pose_se3(target_pose);
+        let recovered = mgr.guided_pose_se3();
+        assert!(recovered.real.angle_to(q_tailsitter) < 1e-5);
+        assert!((recovered.translation() - target_pose.translation()).norm() < 1e-4);
     }
 }

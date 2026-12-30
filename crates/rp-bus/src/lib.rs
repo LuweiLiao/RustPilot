@@ -8,7 +8,7 @@
 //! - 固定容量保序事件环形缓冲区 `EventRing<T, N>`
 //! - 飞控核心强类型 Topic 消息定义（供录制与确定性回放共享）
 
-use rp_math::{BodyFrd, Mps, Mps2, Meters, Quat, RadPerSec, Vec3, WorldNed};
+use rp_math::{BodyFrd, DualQuat, Meters, Mps, Mps2, Quat, RadPerSec, Vec3, WorldNed};
 
 /// 系统全局单调微秒时间戳（从上电起计数，永不回退）
 #[repr(transparent)]
@@ -121,7 +121,15 @@ pub struct ImuFiltered {
     pub healthy: bool,
 }
 
-/// 估计器输出的载具全状态快照
+/// 刚体 6-DOF $SE(3)$ 统一位姿与机体旋量快照（对偶四元数 + 机体角速度/线速度）
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RigidBodyPose6D {
+    pub pose_b2n: DualQuat<BodyFrd, WorldNed>,
+    pub omega_body: Vec3<BodyFrd, RadPerSec>,
+    pub vel_body: Vec3<BodyFrd, Mps>,
+}
+
+/// 估计器输出的载具全状态快照（内部原生采用单位四元数 $SO(3)$ 与对偶四元数 $SE(3)$，零欧拉角奇点）
 #[derive(Copy, Clone, Debug, Default)]
 pub struct VehicleState {
     pub timestamp: TimestampUs,
@@ -133,6 +141,44 @@ pub struct VehicleState {
     pub active_ekf_lane: u8,
     pub attitude_healthy: bool,
     pub position_healthy: bool,
+}
+
+impl VehicleState {
+    /// 获取载具当前 $SE(3)$ 单位对偶四元数位姿（`BodyFrd -> WorldNed`）
+    #[inline]
+    pub fn pose_b2n(&self) -> DualQuat<BodyFrd, WorldNed> {
+        DualQuat::from_rotation_translation(self.att_b2n, self.pos_ned)
+    }
+
+    /// 原子写入 $SE(3)$ 单位对偶四元数位姿，同步更新 `att_b2n` 与 `pos_ned`
+    #[inline]
+    pub fn set_pose_b2n(&mut self, pose: DualQuat<BodyFrd, WorldNed>) {
+        let norm = pose.normalized();
+        self.att_b2n = norm.rotation();
+        self.pos_ned = norm.translation();
+    }
+
+    /// 机体坐标系线速度 $\mathbf{v}_b = R^T \mathbf{v}_{\text{ned}}$
+    #[inline]
+    pub fn vel_body(&self) -> Vec3<BodyFrd, Mps> {
+        self.att_b2n.inverse().transform(self.vel_ned)
+    }
+
+    /// 机体 Z 轴（推力反方向）在 NED 世界系下的单位向量（无三角函数）
+    #[inline(always)]
+    pub fn body_z_ned(&self) -> [f32; 3] {
+        self.att_b2n.body_z_in_to()
+    }
+
+    /// 构造完整的 6-DOF 刚体位姿与机体旋量快照（供 $SE(3)$ 控制器直接使用）
+    #[inline]
+    pub fn pose_6d(&self) -> RigidBodyPose6D {
+        RigidBodyPose6D {
+            pose_b2n: self.pose_b2n(),
+            omega_body: self.gyro_body,
+            vel_body: self.vel_body(),
+        }
+    }
 }
 
 /// 归一化遥控器输入（[-1.0, 1.0]，油门 [0.0, 1.0]）
@@ -209,5 +255,24 @@ mod tests {
         assert_eq!(ring.pop(), Some(30));
         assert_eq!(ring.pop(), Some(50));
         assert_eq!(ring.pop(), None);
+    }
+
+    #[test]
+    fn vehicle_state_dual_quat_pose_roundtrip() {
+        let mut st = VehicleState::default();
+        let target_pose = DualQuat::from_rotation_translation(
+            Quat::from_axis_angle([0.0, 1.0, 0.0], core::f32::consts::FRAC_PI_2),
+            Vec3::new(3.5, -1.2, -7.0),
+        );
+        st.set_pose_b2n(target_pose);
+        st.vel_ned = Vec3::new(0.0, 0.0, -2.0);
+
+        let pose_back = st.pose_b2n();
+        assert!(pose_back.real.angle_to(target_pose.real) < 1e-5);
+        assert!((pose_back.translation() - target_pose.translation()).norm() < 1e-4);
+
+        // +90° 仰角下机头朝天（-D），NED 向上速度 -2 m/s 映射至机体前向 +2 m/s
+        let vb = st.vel_body();
+        assert!((vb.x() - 2.0).abs() < 1e-4, "vb = {:?}", vb.raw);
     }
 }

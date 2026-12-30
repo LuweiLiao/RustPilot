@@ -5,7 +5,7 @@
 //! - `VtolTransitionManager`：VTOL 悬停/前飞平滑倾转与权重过渡状态机
 
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
-use rp_math::{clamp_f32, wrap_pi};
+use rp_math::{clamp_f32, wrap_pi, BodyFrd, Quat, WorldNed};
 
 const GRAVITY_MPS2: f32 = 9.80665;
 
@@ -164,7 +164,106 @@ impl MulticopterNavController {
         self.hover_throttle
     }
 
-    /// 水平位置环（Pos -> Vel -> Tilt）：返回目标 `(roll_rad, pitch_rad)`
+    /// 无欧拉角水平位置环（Pos -> Vel -> NED 期望水平加速度 `[acc_n, acc_e]`，圆锥倾角饱和 + 抗积分饱和）
+    pub fn update_horizontal_pos_accel_ned(
+        &mut self,
+        dt_s: f32,
+        target_ne: [f32; 2],
+        pos_ne: [f32; 2],
+        vel_ne: [f32; 2],
+        max_speed_mps: f32,
+    ) -> [f32; 2] {
+        let err_n = target_ne[0] - pos_ne[0];
+        let err_e = target_ne[1] - pos_ne[1];
+        let mut vn_des = err_n * self.config.pos_kp;
+        let mut ve_des = err_e * self.config.pos_kp;
+        let speed = libm::sqrtf(vn_des * vn_des + ve_des * ve_des);
+        let vmax = max_speed_mps.max(0.5);
+        if speed > vmax {
+            let s = vmax / speed;
+            vn_des *= s;
+            ve_des *= s;
+        }
+        self.update_horizontal_vel_accel_ned(dt_s, [vn_des, ve_des], vel_ne)
+    }
+
+    /// 无欧拉角水平速度环（Vel -> NED 期望水平加速度 `[acc_n, acc_e]`，圆锥推力倾角限幅）
+    pub fn update_horizontal_vel_accel_ned(
+        &mut self,
+        dt_s: f32,
+        vel_des_ne: [f32; 2],
+        vel_ne: [f32; 2],
+    ) -> [f32; 2] {
+        let dt = clamp_f32(dt_s, 1e-4, 0.2);
+        let err_n = vel_des_ne[0] - vel_ne[0];
+        let err_e = vel_des_ne[1] - vel_ne[1];
+
+        let (dv_n, dv_e) = if self.vel_init {
+            (
+                (vel_ne[0] - self.prev_vel_ne[0]) / dt,
+                (vel_ne[1] - self.prev_vel_ne[1]) / dt,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        self.prev_vel_ne = vel_ne;
+        self.vel_init = true;
+
+        let mut acc_n =
+            self.config.vel_kp * err_n + self.vel_int_ne[0] - self.config.vel_kd * dv_n;
+        let mut acc_e =
+            self.config.vel_kp * err_e + self.vel_int_ne[1] - self.config.vel_kd * dv_e;
+
+        let max_tilt = clamp_f32(self.config.max_tilt_rad, 0.05, 1.35);
+        let max_acc = GRAVITY_MPS2 * libm::tanf(max_tilt);
+        let acc_mag = libm::sqrtf(acc_n * acc_n + acc_e * acc_e);
+        if acc_mag > max_acc {
+            let s = max_acc / acc_mag;
+            acc_n *= s;
+            acc_e *= s;
+        } else {
+            self.vel_int_ne[0] =
+                clamp_f32(self.vel_int_ne[0] + err_n * self.config.vel_ki * dt, -3.5, 3.5);
+            self.vel_int_ne[1] =
+                clamp_f32(self.vel_int_ne[1] + err_e * self.config.vel_ki * dt, -3.5, 3.5);
+        }
+        [acc_n, acc_e]
+    }
+
+    /// 全姿态无欧拉角水平位置环：直接由 NED 推力向量与期望航向向量 `[hn, he]` 构造目标四元数 $q_d \in SO(3)$
+    pub fn update_horizontal_pos_quat(
+        &mut self,
+        dt_s: f32,
+        target_ne: [f32; 2],
+        pos_ne: [f32; 2],
+        vel_ne: [f32; 2],
+        heading_ne: [f32; 2],
+        max_speed_mps: f32,
+    ) -> Quat<BodyFrd, WorldNed> {
+        let acc_ne =
+            self.update_horizontal_pos_accel_ned(dt_s, target_ne, pos_ne, vel_ne, max_speed_mps);
+        Quat::from_thrust_and_heading(
+            [acc_ne[0], acc_ne[1], -GRAVITY_MPS2],
+            [heading_ne[0], heading_ne[1], 0.0],
+        )
+    }
+
+    /// 全姿态无欧拉角水平速度环：直接由 NED 推力向量与期望航向向量 `[hn, he]` 构造目标四元数 $q_d \in SO(3)$
+    pub fn update_horizontal_vel_quat(
+        &mut self,
+        dt_s: f32,
+        vel_des_ne: [f32; 2],
+        vel_ne: [f32; 2],
+        heading_ne: [f32; 2],
+    ) -> Quat<BodyFrd, WorldNed> {
+        let acc_ne = self.update_horizontal_vel_accel_ned(dt_s, vel_des_ne, vel_ne);
+        Quat::from_thrust_and_heading(
+            [acc_ne[0], acc_ne[1], -GRAVITY_MPS2],
+            [heading_ne[0], heading_ne[1], 0.0],
+        )
+    }
+
+    /// 水平位置环（兼容接口：Pos -> Vel -> Tilt，返回 `(roll_rad, pitch_rad)`）
     pub fn update_horizontal_pos(
         &mut self,
         dt_s: f32,
@@ -956,6 +1055,39 @@ mod tests {
             land.update(0.02, 0.05, 0.2, 0.5);
         }
         assert!(land.is_landed());
+    }
+
+    #[test]
+    fn multicopter_nav_quaternion_thrust_vector_converges_without_euler() {
+        let mut nav = MulticopterNavController::default();
+        let mut pos = [0.0f32, 0.0];
+        let mut vel = [0.0f32, 0.0];
+        let mut alt = 0.0f32;
+        let mut climb = 0.0f32;
+        let dt = 0.02f32;
+        // 机头朝向东南偏南 135°（验证任意航向无欧拉角解算精确性）
+        let heading = [-FRAC_1_SQRT_2, FRAC_1_SQRT_2];
+
+        for _ in 0..600 {
+            let q_des = nav.update_horizontal_pos_quat(dt, [12.0, -8.0], pos, vel, heading, 4.5);
+            let bz = q_des.body_z_in_to();
+            let thr = nav.update_altitude(dt, 10.0, alt, climb, bz[2]);
+
+            // 推力方向沿 -body_z，净推力加速度 = (thr / 0.5) * g * (-bz) + [0, 0, g]
+            let thrust_accel = (thr / 0.5) * GRAVITY_MPS2;
+            let acc_n = -bz[0] * thrust_accel;
+            let acc_e = -bz[1] * thrust_accel;
+            let acc_up = bz[2] * thrust_accel - GRAVITY_MPS2;
+            vel[0] += acc_n * dt;
+            vel[1] += acc_e * dt;
+            pos[0] += vel[0] * dt;
+            pos[1] += vel[1] * dt;
+            climb += acc_up * dt;
+            alt += climb * dt;
+        }
+        assert!((pos[0] - 12.0).abs() < 0.3, "north={}", pos[0]);
+        assert!((pos[1] + 8.0).abs() < 0.3, "east={}", pos[1]);
+        assert!((alt - 10.0).abs() < 0.3, "alt={alt}");
     }
 
     #[test]

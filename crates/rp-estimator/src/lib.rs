@@ -137,6 +137,10 @@ impl ComplementaryEstimator {
         self.vel_ned = vel_ned;
     }
 
+    pub fn set_initial_attitude(&mut self, att: Quat<BodyFrd, WorldNed>) {
+        self.att_b2n = Quat::from_wxyz_normalized(att.wxyz[0], att.wxyz[1], att.wxyz[2], att.wxyz[3]);
+    }
+
     pub fn set_initial_euler(&mut self, rpy: EulerRpy) {
         self.att_b2n = Quat::from_euler(rpy);
     }

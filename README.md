@@ -3,6 +3,7 @@
 100% 纯 Rust、零 C 代码、无传统 RTOS 内核的跨平台全机型飞控工程。
 
 - **架构规范**：[docs/rfc/RFC-0001-architecture.md](docs/rfc/RFC-0001-architecture.md)
+- **全姿态无欧拉角飞控内核（v1.0）**：状态估计（15 态 `EskfCore`）、统一位姿接口（`DualQuat<BodyFrd, WorldNed>` $SE(3)$）、制导/模式层（推力向量直构 $SO(3)$ 四元数、VTOL `SLERP` 测地过渡、`RateOnly` Acro）、以及内环控制律（**Tilt-Prioritized $SO(3)$**、**Geometric $SO(3)$**、**6-DOF `DualQuatSe3Controller`**）全程**零欧拉角转换**，仅在外部 MAVLink / DataFlash 遥测边界输出等效欧拉角，彻底消除 $\pm 90^\circ$ 万向节锁并原生支持 $180^\circ$ 倒飞翻正、尾座式垂直悬停与 6-DOF 螺旋轨迹跟踪
 - **双速率硬抢占调度**：ARM Cortex-M NVIC 硬件多级抢占（`P0` `TIM2`+DMA、`P1` `TIM7` **4 kHz 姿态/角速率内环**、`P2` `TIM6_DAC` **500 Hz 稀疏对称 Joseph ESKF + 导航环**）+ Embassy 编译期无栈异步执行器（零动态堆分配 `heap = 0 B`）
 - **外部生态兼容**：原生兼容 ArduPilot MAVLink v2（**38 种**标准消息全对齐 Mission Planner / QGC）+ MAVLink v1 (`0xFE`) 入站兼容；支持 **248 项** ArduPilot 标准参数（含 24-bit 传感器 `DEVID`/`HWID`、`AP_HW_CUAV_X7_PRO=1010`、`RC1..8` 标定与 `RCMAP_*`、`SERVO1..8` 输出表、`FLTMODE_CH`/`FLTMODE1..6` 六段模式、罗盘完整卡片、失控保护、扩展调参与串口配置）与 `apm.pdef.xml`；支持六面加计 `42429` 双向握手、`MAG_CAL_PROGRESS`/`REPORT`、`SENSOR_OFFSETS`、`GPS_GLOBAL_ORIGIN`、`ATTITUDE_TARGET`、`TIMESYNC`、经典 `LOG_REQUEST_LIST/DATA` 日志下载、`MISSION`/`FENCE`/`RALLY` 零超时握手、可写 MAVFTP、13 类 DataFlash `.bin`、纯 `no_std` FAT32、DroneCAN、CRSF/ELRS、SBUS、u-blox UBX、MSP DisplayPort OSD、硬件 DMA DShot150/300/600
 - **纯 Rust 脚本沙箱**：零堆分配 `#![no_std]` WebAssembly 1.0 MVP 燃料计费解释器（`RustPilotWasmVm<2048>`），支持 MAVFTP 上传 `/APM/SCRIPTS/MAIN.WASM` 免重启热加载与异常自动回退
@@ -20,8 +21,18 @@
 | **`P2` 500 Hz 稀疏 ESKF 环 (`TIM6_DAC`)** | 精确 **500 Hz**（`2,000 μs` 周期），稀疏对称 15 态 Joseph ESKF + 50 Hz 气压/罗盘 + 64 点 FFT 驻留 `DTCM`，被 `P1` 实时抢占 4 次后单拍峰值 **`1,108–1,111 μs / 2,000 μs`**，零丢拍 |
 | **真机 `SDMMC1` 4-bit 异步 FAT32 黑匣子** | 纯 `no_std` 异步 FAT32（`FSInfo` O(1) 簇分配，绝不写裸 LBA 2048，非 FAT32 自动零写入降级 `RamOnly`）；实板挂载 8 GB microSD 卡顺序递增至 `/APM/LOGS/00000006.BIN`，50 Hz 持续刷盘 **`0` 写错**且 `P1` 抖动保持 **`1–2 μs`** |
 | **零中断硬件 DMA `PB4` SBUS + `UART8` RCIN** | `PB4 (TIM3_CH1)` → `DMAMUX1` → `DMA2_Stream0` 循环捕获 100 kbps 8E2 SoftSerial SBUS（每边沿 0 次 CPU 中断，正反相通用）+ `UART8` 硬件 `RXINV` 自适应 SBUS/CRSF；实时应用 `RC1..8` 标定端点、`FS_THR_VALUE` 与 6 段 `FLTMODE1..6` |
-| **存储与内存占用（保留 128 KB BL）** | **Flash `484.1 KiB / 1,920 KiB`**（`.text 441.5K + .rodata 34.9K + .data 7.0K`），**AXI SRAM `126.9 KiB / 512 KiB`**，**`DTCM` `8.1 KiB / 128 KiB`**，**`SRAM4` `32 B / 64 KiB`**，`heap = 0 B` |
-| **自动化测试与静态检查** | **167 passed / 0 failed**，`cargo clippy --workspace --all-targets -- -D warnings` 与 `boards/cuav-x7plus`（默认真机 & `--features renode-sim`）均 **0 警告** |
+| **存储与内存占用（保留 128 KB BL）** | **Flash `491.7 KiB / 1,920 KiB`**（`text 484.7K + data 7.0K`），**`bss 128.2 KiB`**（AXI SRAM + `DTCM` + `SRAM4`），`heap = 0 B` |
+| **自动化测试与静态检查** | **182 passed / 0 failed**，`cargo clippy --workspace --all-targets -- -D warnings` 与 `boards/cuav-x7plus`（默认真机 & `--features renode-sim`）均 **0 警告** |
+
+## 全姿态无欧拉角内核（v1.0：$SO(3)$ 四元数 + $SE(3)$ 单位对偶四元数）
+
+| 模块 | 实现与验证结果 |
+| :--- | :--- |
+| **`rp-math`（$SO(3)$ & $SE(3)$ 数学底座）** | 新增 `#![no_std]` `#![forbid(unsafe_code)]` 强类型 **`DualQuat<From, To>`**（实部 $q_r$ + Plücker 正交对偶部 $q_d = \frac{1}{2} t \otimes q_r$），实现精确 $SE(3)$ 逆/复合/点变换、$\mathfrak{se}(3)$ `log_se3` / `exp_se3`（$\theta\to 0$ 泰勒展开 + $\theta\to\pi$ $\cot(\theta/2)$ 无奇异）、`ScLERP` 螺旋测地插值与机体旋量积分；`Quat` 完整支持 `exp_so3`/`log_so3`（自动双覆盖最短路径）、`slerp`、Shepperd `from_dcm`、`from_thrust_and_heading`、零三角函数 `body_x/y/z_in_to`、`heading_ne`（$\pm 90^\circ$ 俯仰自动回退 `body_y`）及 **`tilt_prioritized_error`** |
+| **`rp-bus`（统一 6-DOF 位姿总线）** | `VehicleState` 原生提供 `pose_b2n() -> DualQuat<BodyFrd, WorldNed>`、`set_pose_b2n`、`vel_body`、`body_z_ned` 与 `RigidBodyPose6D`，统一支撑欠驱动多旋翼与全驱动 6-DOF 载具 |
+| **`rp-control`（$SO(3)$ 内环 + 6-DOF $SE(3)$ 控制器）** | `AttitudeRateSetpoint` 移除 `target_euler`，原生持有 `target_att: Quat<BodyFrd, WorldNed>` 与 `AttitudeControlMode::{TiltPrioritizedSo3, GeometricSo3, RateOnly}`；`CascadedPidController` 彻底消除内部 `to_euler()`；新增 **`DualQuatSe3Controller`**，支持直达体坐标误差与 $\mathfrak{se}(3)$ 螺旋耦合两种模式并直接输出 6-DOF `ControlWrench` |
+| **`rp-flight-core`（全姿态制导与模式层）** | `MulticopterNavController` 新增 `update_horizontal_pos_quat` / `update_horizontal_vel_quat` 直接由 NED 推力向量构造 $q_d$；`FlightModeManager` 彻底清除全部内部 `to_euler()`，使用 $S^1$ 水平航向向量 `target_heading_ne`、无三角函数 `body_z_ned()[2]` 倾角推力补偿、`RateOnly` 360° Acro、VTOL **`SLERP`** 测地过渡及 `set_guided_attitude` / `set_guided_pose_se3` 直接全姿态接口 |
+| **全姿态 SITL & Renode STM32H743 闭环实测** | 全工作空间 **182 项单测全通过**，新增闭环验证：**175° 近完全倒飞翻正**（3 s 内恢复 `body_z.z > 0.998`，角误差 `< 3°`）、**精确 +90° 垂直仰角尾座式跟踪**（误差 `< 1.1°`，零万向节锁）、**6-DOF `DualQuat` + `Submarine6DofAllocator` 螺旋位姿跟踪**（`[5,-3,-4] m` + `90°` 俯仰 + `135°` 滚转收敛至 `< 8 cm` / `< 1.1°`）；`ATTITUDE_TARGET (83)` 零欧拉往返直发四元数，Track A (`15.04 m`) 与 Track B Renode STM32H743 真 ARM 固件 (`10.01 m`, `jit=1 μs`, `0` CRC 错误) 全部实测通过 |
 
 ## 双轨仿真体系（v0.9 ArduPilot 同款 SITL + Renode STM32H743 虚拟 MCU 联合仿真）
 
@@ -38,7 +49,7 @@
 # 安装 ARM Cortex-M7 硬浮点编译目标
 rustup target add thumbv7em-none-eabihf
 
-# 运行全工作空间单元测试（167 项）与 Clippy 静态检查
+# 运行全工作空间单元测试（182 项）与 Clippy 静态检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 

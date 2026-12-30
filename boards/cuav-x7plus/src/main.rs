@@ -114,7 +114,6 @@ use rp_flight_core::{
     MissionItem, MissionStore, MotorTestRequest, MotorTestThrottleType,
 };
 use rp_logger::BlackboxStore;
-use rp_math::{BodyFrd, EulerRpy, Quat, WorldNed};
 use rp_params::{devid, CoreParams};
 use rp_vehicles::{from_ardupilot_custom_mode, to_ardupilot_custom_mode, FlightMode};
 
@@ -366,7 +365,7 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
         sys_id,
         seq,
         MAV_SEVERITY_INFO,
-        "ArduCopter V4.6.0-RustPilot (v0.9.0)",
+        "ArduCopter V4.6.0-RustPilot (v1.0.0)",
     );
     push_statustext_to(
         sink,
@@ -465,7 +464,7 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
 fn send_autopilot_version(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
     let mut ver = AutopilotVersion::rustpilot(4, 6, 0, 0x1209, 0x5740, stm32_uid_u64())
         .with_board_and_uid2(devid::AP_HW_CUAV_X7_PRO, read_stm32_uid_words());
-    ver.flight_custom_version = *b"rp-v0.80";
+    ver.flight_custom_version = *b"rp-v1.00";
     let mut buf = [0u8; 280];
     if let Some(n) = encode_autopilot_version(sys_id, 1, *seq, &ver, &mut buf) {
         *seq = seq.wrapping_add(1);
@@ -543,14 +542,9 @@ fn send_attitude_target(
     boot_ms: u32,
     snap: &rt_loop::RtSnapshot,
 ) {
-    let q: Quat<BodyFrd, WorldNed> = Quat::from_euler(EulerRpy {
-        roll: snap.target_euler[0],
-        pitch: snap.target_euler[1],
-        yaw: snap.target_euler[2],
-    });
     let msg = AttitudeTargetMsg {
         time_boot_ms: boot_ms,
-        q: q.wxyz,
+        q: snap.target_att_wxyz,
         body_roll_rate: snap.gyro_rad_s[0],
         body_pitch_rate: snap.gyro_rad_s[1],
         body_yaw_rate: snap.gyro_rad_s[2],
@@ -2342,14 +2336,9 @@ async fn usb_mavlink_task(
                             break;
                         }
                     }
-                    let tgt_q: Quat<BodyFrd, WorldNed> = Quat::from_euler(EulerRpy {
-                        roll: snap.target_euler[0],
-                        pitch: snap.target_euler[1],
-                        yaw: snap.target_euler[2],
-                    });
                     let att_tgt = AttitudeTargetMsg {
                         time_boot_ms: boot_ms,
-                        q: tgt_q.wxyz,
+                        q: snap.target_att_wxyz,
                         body_roll_rate: snap.gyro_rad_s[0],
                         body_pitch_rate: snap.gyro_rad_s[1],
                         body_yaw_rate: snap.gyro_rad_s[2],
@@ -3427,7 +3416,7 @@ async fn main(spawner: Spawner) {
     let mut dbg_uart = Uart::new_blocking(p.UART7, p.PF6, p.PE8, uart_cfg).unwrap();
     uart_print(
         &mut dbg_uart,
-        "\r\n=== RustPilot v0.9.0 | CUAV X7+ STM32H743 Renode Co-Simulation ===\r\n",
+        "\r\n=== RustPilot v1.0.0 | CUAV X7+ STM32H743 Renode Co-Simulation (SO3/SE3) ===\r\n",
     );
 
     // 2. 初始化真实硬件 SPI4 并探测虚拟 ICM-42688-P (0x47) 与 MS5611 (CRC4)
@@ -3703,7 +3692,7 @@ async fn main(spawner: Spawner) {
     format_stm32_uid(&mut uid_str);
     uart_print(
         &mut dbg_uart,
-        "\r\n=== RustPilot v0.8.0 | CUAV X7+ (Mission Planner Full UI & Feature Parity + 248 Params) ===\r\n",
+        "\r\n=== RustPilot v1.0.0 | CUAV X7+ (Euler-Free SO3/SE3 + 248 Params) ===\r\n",
     );
 
     Timer::after_millis(80).await;
@@ -4051,7 +4040,7 @@ async fn main(spawner: Spawner) {
     let mut rep_str: String<896> = String::new();
     let _ = writeln!(
         rep_str,
-        "\r\n=== RustPilot v0.8.0 | CUAV X7+ (Mission Planner Full UI Parity | 248 Params | 4kHz P1 + 500Hz ESKF) ===\r\n\
+        "\r\n=== RustPilot v1.0.0 | CUAV X7+ (Euler-Free SO3/SE3 | 248 Params | 4kHz P1 + 500Hz ESKF) ===\r\n\
          UID={} | BRD={} | BOOT={} | FRAM={} ({}, seq={}, PARAMS={})\r\n\
          [IMU ] ICM42688P=0x{:02X}(ID={}) | ICM20689#1=0x{:02X}(ID={}) | ICM20689#2=0x{:02X}(ID={})\r\n\
          [BARO] MS5611#1 crc4={}(ID={}) | MS5611#2 crc4={}(ID={})\r\n\

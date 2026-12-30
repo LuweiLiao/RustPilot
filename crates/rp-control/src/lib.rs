@@ -7,6 +7,7 @@
 pub mod allocators;
 pub mod autotune;
 pub mod filters;
+pub mod se3_control;
 
 pub use allocators::{
     AntennaTrackerAllocator, DriveMode, DynamicAllocator, FixedWingAllocator,
@@ -18,19 +19,99 @@ pub use autotune::{
     TunedAxisGains,
 };
 pub use filters::{BiquadNotch, FftPeakTracker, HarmonicNotchBank, FFT_SIZE};
+pub use se3_control::{DualQuatSe3Config, DualQuatSe3Controller, Pose6DSetpoint};
 
 use rp_bus::{ImuFiltered, VehicleState};
-use rp_math::{clamp_f32, wrap_pi, EulerRpy};
+use rp_math::{clamp_f32, BodyFrd, EulerRpy, Quat, WorldNed};
 use rp_params::CoreParams;
 
-/// 统一姿态/角速率目标（制导层输出 -> 内环控制器输入）
-#[derive(Copy, Clone, Debug, Default)]
+/// 姿态外环控制律模式（全部原生运行于 $SO(3)$ 四元数流形，零欧拉角转换与万向节锁）
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AttitudeControlMode {
+    /// 倾角优先解耦四元数控制（多旋翼/VTOL 默认：优先沿最短大圆弧对齐推力轴，大倾角/倒飞自动衰减偏航权重）
+    #[default]
+    TiltPrioritizedSo3,
+    /// 全姿态几何 $SO(3)$ 李代数控制（尾座式/6-DOF/全姿态特技：三轴等权沿最短测地线收敛）
+    GeometricSo3,
+    /// 纯角速率控制（Acro 全姿态 360° 翻滚/筋斗：关闭角度外环，直接追踪机体角速率）
+    RateOnly,
+}
+
+/// 统一姿态/角速率目标（制导层输出 -> 内环控制器输入，原生单位四元数 $SO(3)$）
+#[derive(Copy, Clone, Debug)]
 pub struct AttitudeRateSetpoint {
-    pub target_euler: EulerRpy,
+    /// 目标姿态单位四元数（`BodyFrd -> WorldNed`，无万向节锁）
+    pub target_att: Quat<BodyFrd, WorldNed>,
+    /// 机体三轴前馈角速率 `[wx, wy, wz]`（rad/s）
     pub target_rate_ff: [f32; 3],
-    pub collective_thrust: f32, // [0.0..=1.0]
-    pub forward_thrust: f32,    // 固定翼/VTOL 前飞推力 [0.0..=1.0]
-    pub tilt_angle_rad: f32,    // 倾转机构目标角度（弧度）
+    /// 姿态外环控制模式（默认 `TiltPrioritizedSo3`）
+    pub attitude_mode: AttitudeControlMode,
+    /// `TiltPrioritizedSo3` 偏航权重 `[0.0..=1.0]`（默认 `1.0`，大倾角下自动叠加 $\cos(\theta_{\text{tilt}}/2)$ 衰减）
+    pub yaw_weight: f32,
+    /// 集体升力推力 `[0.0..=1.0]`（多旋翼/直升机 `-body_z` 推力）
+    pub collective_thrust: f32,
+    /// 前向推力 `[0.0..=1.0]`（固定翼/VTOL/车船 `+body_x` 推力）
+    pub forward_thrust: f32,
+    /// 机体三轴直接力前馈 `[Fx(+前), Fy(+右), Fz(+上)]`（全驱动 6-DOF 载具使用）
+    pub force_body_ff: [f32; 3],
+    /// 倾转机构目标角度（弧度）或 VTOL 过渡权重
+    pub tilt_angle_rad: f32,
+}
+
+impl AttitudeRateSetpoint {
+    /// 零推力安全初始目标（可用于 `const static` 初始化）
+    pub const fn zero() -> Self {
+        Self {
+            target_att: Quat::identity(),
+            target_rate_ff: [0.0; 3],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
+            collective_thrust: 0.0,
+            forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
+            tilt_angle_rad: 0.0,
+        }
+    }
+
+    /// 由期望单位四元数与集体推力快速构造目标
+    pub const fn from_quat(target_att: Quat<BodyFrd, WorldNed>, collective_thrust: f32) -> Self {
+        Self {
+            target_att,
+            target_rate_ff: [0.0; 3],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
+            collective_thrust,
+            forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
+            tilt_angle_rad: 0.0,
+        }
+    }
+
+    /// 构造纯角速率控制目标（Acro 模式）
+    pub const fn rate_only(target_rate_ff: [f32; 3], collective_thrust: f32) -> Self {
+        Self {
+            target_att: Quat::identity(),
+            target_rate_ff,
+            attitude_mode: AttitudeControlMode::RateOnly,
+            yaw_weight: 1.0,
+            collective_thrust,
+            forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
+            tilt_angle_rad: 0.0,
+        }
+    }
+
+    /// 仅供外部遥测/黑匣子显示边界转换的等效欧拉角（禁止在控制环内部使用）
+    #[inline]
+    pub fn target_euler_for_telemetry(&self) -> EulerRpy {
+        self.target_att.to_euler()
+    }
+}
+
+impl Default for AttitudeRateSetpoint {
+    fn default() -> Self {
+        Self::zero()
+    }
 }
 
 /// 机体坐标系广义力与力矩需求（内环控制器输出 -> 控制分配器输入）
@@ -212,33 +293,62 @@ impl InnerLoopController for CascadedPidController {
         self.prev_gyro = gyro;
         self.initialized = true;
 
-        // 地面怠速抗积分饱和与防打翻保护：当总推力与前飞推力均低于起飞阈值时，
-        // 清零角速率积分并抑制姿态力矩输出，避免机身在斜坡地面解锁后剧烈倾覆。
-        let grounded_idle = target.collective_thrust < 0.05 && target.forward_thrust < 0.05;
+        // 地面怠速抗积分饱和与防打翻保护：当总推力、前飞推力与 6-DOF 力前馈均低于起飞阈值
+        // 且不处于全姿态几何模式时，清零角速率积分并抑制姿态力矩输出，避免机身在斜坡地面打翻。
+        let has_force_ff = libm::fabsf(target.force_body_ff[0]) > 0.02
+            || libm::fabsf(target.force_body_ff[1]) > 0.02
+            || libm::fabsf(target.force_body_ff[2]) > 0.02;
+        let grounded_idle = target.collective_thrust < 0.05
+            && target.forward_thrust < 0.05
+            && !has_force_ff
+            && !matches!(target.attitude_mode, AttitudeControlMode::GeometricSo3);
+
+        let fx = if target.force_body_ff[0] == 0.0 {
+            clamp_f32(target.forward_thrust, 0.0, 1.0)
+        } else {
+            clamp_f32(target.forward_thrust + target.force_body_ff[0], -1.0, 1.0)
+        };
+        let fy = clamp_f32(target.force_body_ff[1], -1.0, 1.0);
+        let fz = if target.force_body_ff[2] == 0.0 {
+            clamp_f32(target.collective_thrust, 0.0, 1.0)
+        } else {
+            clamp_f32(target.collective_thrust + target.force_body_ff[2], -1.0, 1.0)
+        };
+
         if grounded_idle {
             self.rate_integrator = [0.0; 3];
             return ControlWrench {
-                force_body: [
-                    clamp_f32(target.forward_thrust, 0.0, 1.0),
-                    0.0,
-                    clamp_f32(target.collective_thrust, 0.0, 1.0),
-                ],
+                force_body: [fx, fy, fz],
                 torque_body: [0.0; 3],
                 aux: [target.tilt_angle_rad, 0.0, 0.0, 0.0],
             };
         }
 
-        let cur = state.att_b2n.to_euler();
-
-        // 外环角度 P -> 目标角速率
-        let roll_err = wrap_pi(target.target_euler.roll - cur.roll);
-        let pitch_err = wrap_pi(target.target_euler.pitch - cur.pitch);
-        let yaw_err = wrap_pi(target.target_euler.yaw - cur.yaw);
+        // 外环 $SO(3)$ 四元数姿态误差（全程零欧拉角转换，无 ±90° 万向节锁与双覆盖跳变）
+        let att_err = match target.attitude_mode {
+            AttitudeControlMode::TiltPrioritizedSo3 => state
+                .att_b2n
+                .tilt_prioritized_error(target.target_att, target.yaw_weight),
+            AttitudeControlMode::GeometricSo3 => state.att_b2n.error_body(target.target_att),
+            AttitudeControlMode::RateOnly => [0.0; 3],
+        };
 
         let target_rates = [
-            clamp_f32(roll_err * params.roll_angle_kp + target.target_rate_ff[0], -6.0, 6.0),
-            clamp_f32(pitch_err * params.pitch_angle_kp + target.target_rate_ff[1], -6.0, 6.0),
-            clamp_f32(yaw_err * params.yaw_angle_kp + target.target_rate_ff[2], -4.0, 4.0),
+            clamp_f32(
+                att_err[0] * params.roll_angle_kp + target.target_rate_ff[0],
+                -6.0,
+                6.0,
+            ),
+            clamp_f32(
+                att_err[1] * params.pitch_angle_kp + target.target_rate_ff[1],
+                -6.0,
+                6.0,
+            ),
+            clamp_f32(
+                att_err[2] * params.yaw_angle_kp + target.target_rate_ff[2],
+                -4.0,
+                4.0,
+            ),
         ];
 
         let kp = [params.roll_rate_kp, params.pitch_rate_kp, params.yaw_rate_kp];
@@ -261,11 +371,7 @@ impl InnerLoopController for CascadedPidController {
         }
 
         ControlWrench {
-            force_body: [
-                clamp_f32(target.forward_thrust, 0.0, 1.0),
-                0.0,
-                clamp_f32(target.collective_thrust, 0.0, 1.0),
-            ],
+            force_body: [fx, fy, fz],
             torque_body: torque,
             aux: [target.tilt_angle_rad, 0.0, 0.0, 0.0],
         }
@@ -526,5 +632,60 @@ mod tests {
         assert!((air[0] - DEFAULT_MOT_SPIN_MIN).abs() < 1e-6);
         assert!((air[3] - 1.0).abs() < 1e-6);
         assert!(air[1] > air[0] && air[2] > air[1] && air[3] > air[2]);
+    }
+
+    #[test]
+    fn cascaded_so3_controller_handles_90deg_pitch_and_180deg_inversion_without_gimbal_lock() {
+        use core::f32::consts::{FRAC_PI_2, PI};
+        use rp_bus::TimestampUs;
+        use rp_math::Vec3;
+
+        let mut pid = CascadedPidController::new();
+        let params = CoreParams::default();
+        let imu = ImuFiltered {
+            sample_time: TimestampUs(2000),
+            gyro: Vec3::zero(),
+            accel: Vec3::zero(),
+            healthy: true,
+            ..Default::default()
+        };
+
+        // 1. +90° 垂直仰角（欧拉角万向节锁点）：请求再仰 5°（+0.087 rad）
+        let q_vert: Quat<BodyFrd, WorldNed> = Quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
+        let q_target: Quat<BodyFrd, WorldNed> =
+            Quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2 + 0.087);
+        let st_vert = VehicleState {
+            att_b2n: q_vert,
+            attitude_healthy: true,
+            ..Default::default()
+        };
+        let sp_vert = AttitudeRateSetpoint {
+            target_att: q_target,
+            attitude_mode: AttitudeControlMode::GeometricSo3,
+            collective_thrust: 0.5,
+            ..Default::default()
+        };
+        let w_vert = pid.update(0.002, &sp_vert, &st_vert, &imu, &params, AllocationStatus::default());
+        assert!(w_vert.torque_body.iter().all(|v| v.is_finite()));
+        assert!(w_vert.torque_body[0].abs() < 1e-4, "no spurious roll at 90deg pitch");
+        assert!(w_vert.torque_body[1] > 0.02, "expected positive pitch torque, got {}", w_vert.torque_body[1]);
+        assert!(w_vert.torque_body[2].abs() < 1e-4, "no spurious yaw at 90deg pitch");
+
+        // 2. 180° 倒飞翻正（TiltPrioritizedSo3）：输出强翻正滚转/俯仰力矩且零偏航干扰
+        pid.reset();
+        let st_inv = VehicleState {
+            att_b2n: Quat::from_axis_angle([1.0, 0.0, 0.0], PI),
+            attitude_healthy: true,
+            ..Default::default()
+        };
+        let sp_level = AttitudeRateSetpoint::from_quat(Quat::identity(), 0.4);
+        let w_inv = pid.update(0.002, &sp_level, &st_inv, &imu, &params, AllocationStatus::default());
+        assert!(w_inv.torque_body.iter().all(|v| v.is_finite()));
+        let flip_torque = libm::sqrtf(
+            w_inv.torque_body[0] * w_inv.torque_body[0]
+                + w_inv.torque_body[1] * w_inv.torque_body[1],
+        );
+        assert!(flip_torque > 0.5, "expected strong flip recovery torque, got {flip_torque}");
+        assert!(w_inv.torque_body[2].abs() < 1e-4, "yaw should be suppressed at 180deg flip");
     }
 }
