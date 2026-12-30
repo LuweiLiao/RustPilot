@@ -102,6 +102,12 @@ bind_interrupts!(pub(crate) struct Irqs {
     OTG_FS => usb::InterruptHandler<peripherals::USB_OTG_FS>;
     SDMMC1 => sdmmc::InterruptHandler<peripherals::SDMMC1>;
     DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
+    DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
+    DMA1_STREAM2 => dma::InterruptHandler<peripherals::DMA1_CH2>;
+    DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
+    DMA1_STREAM4 => dma::InterruptHandler<peripherals::DMA1_CH4>;
+    BDMA_CHANNEL0 => dma::InterruptHandler<peripherals::BDMA_CH0>;
+    BDMA_CHANNEL1 => dma::InterruptHandler<peripherals::BDMA_CH1>;
     FDCAN1_IT0 => can::IT0InterruptHandler<peripherals::FDCAN1>;
     FDCAN1_IT1 => can::IT1InterruptHandler<peripherals::FDCAN1>;
     USART1 => usart::BufferedInterruptHandler<peripherals::USART1>;
@@ -230,8 +236,8 @@ fn uart_print(uart: &mut Uart<'_, embassy_stm32::mode::Blocking>, s: &str) {
     let _ = uart.blocking_write(s.as_bytes());
 }
 
-fn spi_read_reg(
-    spi: &mut Spi<'_, embassy_stm32::mode::Blocking, embassy_stm32::spi::mode::Master>,
+fn spi_read_reg<M: embassy_stm32::mode::Mode>(
+    spi: &mut Spi<'_, M, embassy_stm32::spi::mode::Master>,
     cs: &mut Output<'_>,
     reg: u8,
 ) -> u8 {
@@ -242,8 +248,8 @@ fn spi_read_reg(
     buf[1]
 }
 
-fn spi_write_reg(
-    spi: &mut Spi<'_, embassy_stm32::mode::Blocking, embassy_stm32::spi::mode::Master>,
+fn spi_write_reg<M: embassy_stm32::mode::Mode>(
+    spi: &mut Spi<'_, M, embassy_stm32::spi::mode::Master>,
     cs: &mut Output<'_>,
     reg: u8,
     val: u8,
@@ -254,8 +260,8 @@ fn spi_write_reg(
     cs.set_high();
 }
 
-fn spi_read_burst_local(
-    spi: &mut Spi<'_, embassy_stm32::mode::Blocking, embassy_stm32::spi::mode::Master>,
+fn spi_read_burst_local<M: embassy_stm32::mode::Mode>(
+    spi: &mut Spi<'_, M, embassy_stm32::spi::mode::Master>,
     cs: &mut Output<'_>,
     start_reg: u8,
     buf: &mut [u8],
@@ -269,8 +275,8 @@ fn spi_read_burst_local(
     cs.set_high();
 }
 
-fn probe_ms5611_prom(
-    spi: &mut Spi<'_, embassy_stm32::mode::Blocking, embassy_stm32::spi::mode::Master>,
+fn probe_ms5611_prom<M: embassy_stm32::mode::Mode>(
+    spi: &mut Spi<'_, M, embassy_stm32::spi::mode::Master>,
     cs: &mut Output<'_>,
 ) -> [u16; 8] {
     cs.set_low();
@@ -827,11 +833,14 @@ async fn usb_mavlink_task(
                     let params_now = rt_loop::read_current_params();
                     let batt_stat =
                         pwr.to_battery_status(params_now.batt_low_volt, params_now.batt_low_volt + 3.6);
+                    let load_pct = ((snap.p1_max_cpu_us.saturating_mul(4))
+                        .saturating_add(snap.p2_max_exec_us / 2))
+                        .min(1000) as u16;
                     let sys_status = SysStatus {
                         sensors_present: health,
                         sensors_enabled: health,
                         sensors_health: health,
-                        load_dpercent: (snap.max_exec_us.min(1000)) as u16,
+                        load_dpercent: load_pct,
                         voltage_battery_mv: if pwr.batt_healthy {
                             (pwr.batt_voltage_v * 1000.0).clamp(0.0, 65535.0) as u16
                         } else {
@@ -1725,8 +1734,9 @@ async fn usb_secondary_console_task(
             line.clear();
             let _ = writeln!(
                 line,
-                "[X7+ v0.4] loops={} imu={}({:03b}) rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m 5V={:.2}V 3V3={:.2}V safe={} mtest={} dshot={} jit={}us exec={}us wasm=r{}:{}/{}f fram#{} rx={}/{} log={}\r",
+                "[X7+ v0.5-4k] P1={} P2={} imu={}({:03b}) rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m 5V={:.2}V safe={} dshot={} p1_jit={}us p1={}/{}us p2_eskf={}us wasm=r{}:{}/{}f fram#{} log={}\r",
                 snap.loop_count,
+                snap.p2_loop_count,
                 snap.active_imu,
                 snap.imu_healthy_mask,
                 snap.roll_rad * rad2deg,
@@ -1734,18 +1744,16 @@ async fn usb_secondary_console_task(
                 snap.yaw_rad * rad2deg,
                 snap.alt_m,
                 pwr.vdd_5v_v,
-                pwr.vdd_3v3_v,
                 snap.safety_engaged as u8,
-                snap.motor_test_active as u8,
                 snap.dshot_rate_khz,
                 snap.max_jitter_us,
+                snap.p1_max_cpu_us,
                 snap.max_exec_us,
+                snap.p2_max_exec_us,
                 periph::WASM_ACTIVE_REV.load(Ordering::Relaxed),
                 periph::WASM_STEPS.load(Ordering::Relaxed),
                 periph::WASM_LAST_FUEL.load(Ordering::Relaxed),
                 fram_seq,
-                USB_RX_BYTES.load(Ordering::Relaxed),
-                USB_RX_FRAMES.load(Ordering::Relaxed),
                 sd_str
             );
             let mut failed = false;
@@ -1886,7 +1894,7 @@ async fn main(spawner: Spawner) {
 
     Timer::after_millis(80).await;
 
-    // 6. 初始化 4 条 SPI 总线
+    // 6. 初始化 4 条 SPI 总线（SPI4/SPI1 使用 DMA1，SPI6 使用 BDMA+SRAM4，支持三总线硬件并行采集）
     let spi_mode3 = SpiMode {
         polarity: Polarity::IdleHigh,
         phase: Phase::CaptureOnSecondTransition,
@@ -1897,13 +1905,29 @@ async fn main(spawner: Spawner) {
     let mut spi46_cfg = SpiConfig::default();
     spi46_cfg.mode = spi_mode3;
     spi46_cfg.frequency = Hertz(8_000_000);
+    let mut spi4_fast_cfg = SpiConfig::default();
+    spi4_fast_cfg.mode = spi_mode3;
+    spi4_fast_cfg.frequency = Hertz(15_000_000);
     let mut spi2_cfg = SpiConfig::default();
     spi2_cfg.mode = spi_mode3;
     spi2_cfg.frequency = Hertz(8_000_000);
 
-    let mut spi4 = Spi::new_blocking(p.SPI4, p.PE2, p.PE6, p.PE13, spi46_cfg);
-    let mut spi1 = Spi::new_blocking(p.SPI1, p.PG11, p.PD7, p.PA6, spi1_cfg);
-    let mut spi6 = Spi::new_blocking(p.SPI6, p.PG13, p.PA7, p.PG12, spi46_cfg);
+    let mut spi4 = Spi::new(
+        p.SPI4, p.PE2, p.PE6, p.PE13, p.DMA1_CH1, p.DMA1_CH2, Irqs, spi46_cfg,
+    );
+    let mut spi1 = Spi::new(
+        p.SPI1, p.PG11, p.PD7, p.PA6, p.DMA1_CH3, p.DMA1_CH4, Irqs, spi1_cfg,
+    );
+    let mut spi6 = Spi::new(
+        p.SPI6,
+        p.PG13,
+        p.PA7,
+        p.PG12,
+        p.BDMA_CH0,
+        p.BDMA_CH1,
+        Irqs,
+        spi46_cfg,
+    );
     let spi2 = Spi::new_blocking(p.SPI2, p.PI1, p.PI3, p.PI2, spi2_cfg);
 
     // 7. 32 KB SPI2 FRAM 自检 + 恢复 86 项 ArduPilot 标准参数
@@ -1973,11 +1997,11 @@ async fn main(spawner: Spawner) {
         )
     };
 
-    // 9. 三冗余 IMU + 双 MS5611 气压 + SPI1/SPI2 RM3100 + I2C3 板载罗盘自检
+    // 9. 三冗余 IMU（4 kHz ICM-42688-P + 8 kHz 陀螺 ICM-20689）+ 双 MS5611 + SPI1/SPI2 RM3100 + I2C3
     let icm42688_id = spi_read_reg(&mut spi4, &mut cs_icm42688, icm42688p::REG_WHO_AM_I);
     let icm42688_ok = icm42688_id == icm42688p::WHO_AM_I_EXPECTED;
     if icm42688_ok {
-        for cmd in icm42688p::INIT_SEQ_1KHZ {
+        for cmd in icm42688p::INIT_SEQ_4KHZ {
             spi_write_reg(&mut spi4, &mut cs_icm42688, cmd.reg, cmd.val);
             if cmd.delay_ms > 0 {
                 Timer::after_millis(cmd.delay_ms as u64).await;
@@ -1988,7 +2012,7 @@ async fn main(spawner: Spawner) {
     let icm20689_1_id = spi_read_reg(&mut spi1, &mut cs_icm20689_1, icm20689::REG_WHO_AM_I);
     let icm20689_1_ok = icm20689_1_id == icm20689::WHO_AM_I_EXPECTED;
     if icm20689_1_ok {
-        for cmd in icm20689::INIT_SEQ_1KHZ {
+        for cmd in icm20689::INIT_SEQ_HIGHRATE {
             spi_write_reg(&mut spi1, &mut cs_icm20689_1, cmd.reg, cmd.val);
             if cmd.delay_ms > 0 {
                 Timer::after_millis(cmd.delay_ms as u64).await;
@@ -1999,7 +2023,7 @@ async fn main(spawner: Spawner) {
     let icm20689_2_id = spi_read_reg(&mut spi6, &mut cs_icm20689_board, icm20689::REG_WHO_AM_I);
     let icm20689_2_ok = icm20689_2_id == icm20689::WHO_AM_I_EXPECTED;
     if icm20689_2_ok {
-        for cmd in icm20689::INIT_SEQ_1KHZ {
+        for cmd in icm20689::INIT_SEQ_HIGHRATE {
             spi_write_reg(&mut spi6, &mut cs_icm20689_board, cmd.reg, cmd.val);
             if cmd.delay_ms > 0 {
                 Timer::after_millis(cmd.delay_ms as u64).await;
@@ -2011,6 +2035,8 @@ async fn main(spawner: Spawner) {
     let baro_prom = Ms5611Prom::from_raw(ms5611_imu_raw);
     let baro_ok = baro_prom.verify_crc4();
     let ms5611_brd_raw = probe_ms5611_prom(&mut spi6, &mut cs_ms5611_board);
+    // 自检完毕将 SPI4 提速至 15 MHz（ICM-42688-P 支持 24 MHz，MS5611 支持 20 MHz）
+    let _ = spi4.set_config(&spi4_fast_cfg);
 
     // 先探测 SPI1 上的 RM3100；若非 0x22，再探测部分批次挂在 SPI2 上的 RM3100 (PF2)
     let rm3100_spi1_rev = spi_read_reg(&mut spi1, &mut cs_rm3100, rm3100::REG_REVID);
@@ -2098,9 +2124,9 @@ async fn main(spawner: Spawner) {
     let mut rep_str: String<896> = String::new();
     let _ = writeln!(
         rep_str,
-        "\r\n=== RustPilot v0.4 | CUAV X7+ (STM32H743 RevV @ 480MHz) ===\r\n\
+        "\r\n=== RustPilot v0.5-4kHz | CUAV X7+ Dual-Rate Preemptive (P1=4kHz SPI-DMA+DTCM | P2=500Hz Sparse-ESKF) ===\r\n\
          UID={} | FRAM={} ({}, seq={}, PARAMS={}, WPNAV_SPEED={:.0}cm/s)\r\n\
-         [IMU ] ICM42688P=0x{:02X}({}) | ICM20689#1=0x{:02X}({}) | ICM20689#2=0x{:02X}({})\r\n\
+         [IMU ] ICM42688P=0x{:02X}({},4kHz@15M) | ICM20689#1=0x{:02X}({},8kG) | ICM20689#2=0x{:02X}({},8kG/BDMA)\r\n\
          [BARO] MS5611_IMU C1={} crc4={} | MS5611_BRD C1={}\r\n\
          [MAG ] SPI1_RM3100=0x{:02X}({}) | SPI2_RM3100=0x{:02X}({}) | I2C3={}\r\n\
          [PWR ] 5V={:.2}V | 3V3={:.2}V | VServo={:.2}V | Batt={:.2}V ({}) | Safe={} | Buzz={}\r\n\
@@ -2222,13 +2248,12 @@ async fn main(spawner: Spawner) {
     // 播放 ArduPilot 经典开机就绪和弦（可通过 NTF_BUZZ_TYPES=0 静音）
     safety_buzzer::play_tone(TonePattern::Startup);
 
-    // 13. 启动 P2 抢占式 1 kHz 硬实时控制主环
+    // 13. 启动双级硬抢占执行器：P1 (TIM7, 4 kHz) 硬件抢占 P2 (TIM6_DAC, 500 Hz Sparse ESKF)
     let rt_sensors = rt_loop::RtSensors {
         spi4,
         cs_icm42688,
         cs_ms5611_imu,
         icm42688_ok,
-        baro_prom,
         baro_ok,
         spi1,
         cs_icm20689_1,
@@ -2239,8 +2264,13 @@ async fn main(spawner: Spawner) {
         cs_icm20689_2: cs_icm20689_board,
         icm20689_2_ok,
     };
-    let rt_spawner = rt_loop::start_rt_executor();
-    rt_spawner.spawn(rt_loop::rt_control_loop_task(rt_sensors, output_stage, boot_params).unwrap());
+    let (p1_spawner, p2_spawner) = rt_loop::start_rt_executors();
+    p2_spawner.spawn(
+        rt_loop::p2_eskf_fusion_task(baro_prom, baro_ok, rm3100_spi1_ok, boot_params).unwrap(),
+    );
+    p1_spawner.spawn(
+        rt_loop::p1_fast_control_task(rt_sensors, output_stage, boot_params).unwrap(),
+    );
 
     core::future::pending::<()>().await;
 }

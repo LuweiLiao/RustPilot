@@ -43,8 +43,12 @@ pub const USER_CTRL_I2C_IF_DIS: u8 = 0x10;
 pub const GYRO_FS_2000DPS: u8 = 0x18;
 /// `ACCEL_CONFIG`: ACCEL_FS_SEL = 3 (±16 g)
 pub const ACCEL_FS_16G: u8 = 0x18;
+/// `CONFIG`: DLPF_CFG = 0 (250 Hz 陀螺带宽 @ **8 kHz** 内部采样率)
+pub const CONFIG_DLPF_250HZ_8KHZ: u8 = 0x00;
 /// `CONFIG`: DLPF_CFG = 1 (176 Hz 陀螺带宽 @ 1 kHz)
 pub const CONFIG_DLPF_176HZ: u8 = 0x01;
+/// `ACCEL_CONFIG2`: A_DLPF_CFG = 0 (218 Hz 加计带宽 @ 1 kHz，抗高频混叠)
+pub const ACCEL_CONFIG2_DLPF_218HZ: u8 = 0x00;
 /// `ACCEL_CONFIG2`: A_DLPF_CFG = 2 (99 Hz 加计带宽 @ 1 kHz)
 pub const ACCEL_CONFIG2_DLPF_99HZ: u8 = 0x02;
 
@@ -73,6 +77,20 @@ pub const INIT_SEQ_1KHZ: &[RegInit] = &[
     RegInit::new(REG_GYRO_CONFIG, GYRO_FS_2000DPS, 0),
     RegInit::new(REG_ACCEL_CONFIG, ACCEL_FS_16G, 0),
     RegInit::new(REG_ACCEL_CONFIG2, ACCEL_CONFIG2_DLPF_99HZ, 10),
+];
+
+/// 高速 8 kHz 陀螺 (250 Hz DLPF) + 1 kHz 加计 (218 Hz DLPF) 初始化序列（适配 2~4 kHz P1 控制环）
+pub const INIT_SEQ_HIGHRATE: &[RegInit] = &[
+    RegInit::new(REG_PWR_MGMT_1, PWR_MGMT_1_DEVICE_RESET, 100),
+    RegInit::new(REG_SIGNAL_PATH_RESET, SIGNAL_PATH_RESET_ALL, 10),
+    RegInit::new(REG_PWR_MGMT_1, PWR_MGMT_1_CLKSEL_PLL, 20),
+    RegInit::new(REG_USER_CTRL, USER_CTRL_I2C_IF_DIS, 1),
+    RegInit::new(REG_PWR_MGMT_2, 0x00, 1),
+    RegInit::new(REG_SMPLRT_DIV, 0x00, 0),
+    RegInit::new(REG_CONFIG, CONFIG_DLPF_250HZ_8KHZ, 0),
+    RegInit::new(REG_GYRO_CONFIG, GYRO_FS_2000DPS, 0),
+    RegInit::new(REG_ACCEL_CONFIG, ACCEL_FS_16G, 0),
+    RegInit::new(REG_ACCEL_CONFIG2, ACCEL_CONFIG2_DLPF_218HZ, 10),
 ];
 
 /// 根据目标采样率计算 `SMPLRT_DIV`（基准内部采样率 1000 Hz）

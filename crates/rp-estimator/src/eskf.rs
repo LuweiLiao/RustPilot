@@ -560,13 +560,16 @@ impl EskfCore {
         );
         self.att_b2n = att_next;
 
-        // 4. 构造离散误差状态转移矩阵 F 的稀疏非零 3×3 块并计算 P <- F P F^T + Q_d
+        // 4. 构造离散误差状态转移矩阵 F 的稀疏非零 3×3 块并计算 P <- F P F^T + Q_d（对称上三角稀疏求解）
         self.propagate_covariance(&r, omega.raw, accel.raw, dt_s);
 
         // 5. 准静态重力倾角辅助（仅在无 GNSS 速度辅助且比力接近 1g 时启用）
         if self.config.enable_gravity_aiding && !self.gnss_active {
             self.fuse_gravity_internal(accel_frd, dt_s);
         }
+
+        // 统一在预测+重力辅助末尾执行单次协方差对称化与正定界保护（省去 3 次冗余 sqrtf 扫描）
+        self.enforce_covariance_bounds();
 
         // 6. 按设定周期向延迟观测环写入状态快照
         if self.delay_buf.is_empty()
@@ -587,9 +590,11 @@ impl EskfCore {
         self.lane.healthy = self.is_state_finite();
     }
 
-    /// 稀疏块结构计算 `P <- F P F^T + Q_d`（与全矩阵乘法逐元素等价，但大幅节省 Cortex-M7 算力）
+    /// 稀疏对称块结构计算 `P <- F P F^T + Q_d`：
+    /// - Step A 仅计算非恒等的前 9 行（`theta`/`vel`/`pos`），`bg`/`ba` 6 行零拷贝直读；
+    /// - Step B 仅计算 15×15 上三角（120 项而非 225 项）并对称镜像，右下 6×6 零乘法直传。
     fn propagate_covariance(&mut self, r: &[[f32; 3]; 3], omega: [f32; 3], accel: [f32; 3], dt: f32) {
-        // F_{00} = Exp(-[omega * dt]_x) 一阶/罗德里格斯精确旋转块
+        // F_{00} = Exp(-[omega * dt]_x) 罗德里格斯旋转块
         let f00 = exp_so3([-omega[0] * dt, -omega[1] * dt, -omega[2] * dt]);
         // F_{10} = -R * [accel]_x * dt
         let a_skew = skew3(accel);
@@ -608,77 +613,115 @@ impl EskfCore {
             }
         }
 
-        // Step A: tmp = F * P
-        let mut tmp = [0.0f32; COV_LEN];
+        // Step A: tmp9 = (F * P)[0..9, 0..15]（仅算前 9 行，后 6 行恒等于 self.p[9..15, :]）
+        let mut tmp9 = [[0.0f32; STATE_DIM]; 9];
         for col in 0..STATE_DIM {
-            // 块行 0 (theta): F00 * P[0..3, col] - dt * P[9..12, col]
-            for (i, f00_row) in f00.iter().enumerate() {
-                let mut sum = -dt * self.p[(IDX_BG + i) * STATE_DIM + col];
-                for (k, &f_ik) in f00_row.iter().enumerate() {
-                    sum += f_ik * self.p[(IDX_THETA + k) * STATE_DIM + col];
-                }
-                tmp[(IDX_THETA + i) * STATE_DIM + col] = sum;
-            }
-            // 块行 1 (vel): F10 * P[0..3, col] + P[3..6, col] + F14 * P[12..15, col]
+            let p_th0 = self.p[col];
+            let p_th1 = self.p[STATE_DIM + col];
+            let p_th2 = self.p[2 * STATE_DIM + col];
+            let p_ba0 = self.p[IDX_BA * STATE_DIM + col];
+            let p_ba1 = self.p[(IDX_BA + 1) * STATE_DIM + col];
+            let p_ba2 = self.p[(IDX_BA + 2) * STATE_DIM + col];
+
             for i in 0..3 {
-                let mut sum = self.p[(IDX_VEL + i) * STATE_DIM + col];
-                for k in 0..3 {
-                    sum += f10[i][k] * self.p[(IDX_THETA + k) * STATE_DIM + col]
-                        + f14[i][k] * self.p[(IDX_BA + k) * STATE_DIM + col];
-                }
-                tmp[(IDX_VEL + i) * STATE_DIM + col] = sum;
-            }
-            // 块行 2 (pos): F20 * P[0..3, col] + dt * P[3..6, col] + P[6..9, col] + F24 * P[12..15, col]
-            for i in 0..3 {
-                let mut sum = dt * self.p[(IDX_VEL + i) * STATE_DIM + col]
-                    + self.p[(IDX_POS + i) * STATE_DIM + col];
-                for k in 0..3 {
-                    sum += f20[i][k] * self.p[(IDX_THETA + k) * STATE_DIM + col]
-                        + f24[i][k] * self.p[(IDX_BA + k) * STATE_DIM + col];
-                }
-                tmp[(IDX_POS + i) * STATE_DIM + col] = sum;
-            }
-            // 块行 3 (bg) 与块行 4 (ba): 恒等传递
-            for i in 0..3 {
-                tmp[(IDX_BG + i) * STATE_DIM + col] = self.p[(IDX_BG + i) * STATE_DIM + col];
-                tmp[(IDX_BA + i) * STATE_DIM + col] = self.p[(IDX_BA + i) * STATE_DIM + col];
+                // 块行 0 (theta): F00 * P[0..3, col] - dt * P[9..12, col]
+                tmp9[IDX_THETA + i][col] = f00[i][0] * p_th0
+                    + f00[i][1] * p_th1
+                    + f00[i][2] * p_th2
+                    - dt * self.p[(IDX_BG + i) * STATE_DIM + col];
+
+                // 块行 1 (vel): F10 * P[0..3, col] + P[3..6, col] + F14 * P[12..15, col]
+                let p_vi = self.p[(IDX_VEL + i) * STATE_DIM + col];
+                tmp9[IDX_VEL + i][col] = p_vi
+                    + f10[i][0] * p_th0
+                    + f10[i][1] * p_th1
+                    + f10[i][2] * p_th2
+                    + f14[i][0] * p_ba0
+                    + f14[i][1] * p_ba1
+                    + f14[i][2] * p_ba2;
+
+                // 块行 2 (pos): F20 * P[0..3, col] + dt * P[3..6, col] + P[6..9, col] + F24 * P[12..15, col]
+                tmp9[IDX_POS + i][col] = dt * p_vi
+                    + self.p[(IDX_POS + i) * STATE_DIM + col]
+                    + f20[i][0] * p_th0
+                    + f20[i][1] * p_th1
+                    + f20[i][2] * p_th2
+                    + f24[i][0] * p_ba0
+                    + f24[i][1] * p_ba1
+                    + f24[i][2] * p_ba2;
             }
         }
 
-        // Step B: P_next = tmp * F^T
+        // Step B: 仅计算对称上三角 P_next = tmp * F^T（row <= col）并镜像填充下三角
         let mut p_next = [0.0f32; COV_LEN];
-        for row in 0..STATE_DIM {
+
+        // B1: 前 9 行（row in 0..9）覆盖所有列 col >= row
+        for (row, t_row) in tmp9.iter().enumerate() {
             let r_off = row * STATE_DIM;
-            // 块列 0 (theta)
-            for j in 0..3 {
-                let mut sum = -dt * tmp[r_off + (IDX_BG + j)];
-                for k in 0..3 {
-                    sum += tmp[r_off + (IDX_THETA + k)] * f00[j][k];
+            let t_th0 = t_row[0];
+            let t_th1 = t_row[1];
+            let t_th2 = t_row[2];
+            let t_ba0 = t_row[IDX_BA];
+            let t_ba1 = t_row[IDX_BA + 1];
+            let t_ba2 = t_row[IDX_BA + 2];
+
+            // 块列 0 (theta, col = 0..3)
+            if row < 3 {
+                for j in row..3 {
+                    let v = t_th0 * f00[j][0]
+                        + t_th1 * f00[j][1]
+                        + t_th2 * f00[j][2]
+                        - dt * t_row[IDX_BG + j];
+                    p_next[r_off + j] = v;
+                    p_next[j * STATE_DIM + row] = v;
                 }
-                p_next[r_off + (IDX_THETA + j)] = sum;
             }
-            // 块列 1 (vel)
-            for j in 0..3 {
-                let mut sum = tmp[r_off + (IDX_VEL + j)];
-                for k in 0..3 {
-                    sum += tmp[r_off + (IDX_THETA + k)] * f10[j][k]
-                        + tmp[r_off + (IDX_BA + k)] * f14[j][k];
+            // 块列 1 (vel, col = 3..6)
+            if row < 6 {
+                let j_start = row.saturating_sub(IDX_VEL);
+                for j in j_start..3 {
+                    let col = IDX_VEL + j;
+                    let v = t_row[col]
+                        + t_th0 * f10[j][0]
+                        + t_th1 * f10[j][1]
+                        + t_th2 * f10[j][2]
+                        + t_ba0 * f14[j][0]
+                        + t_ba1 * f14[j][1]
+                        + t_ba2 * f14[j][2];
+                    p_next[r_off + col] = v;
+                    p_next[col * STATE_DIM + row] = v;
                 }
-                p_next[r_off + (IDX_VEL + j)] = sum;
             }
-            // 块列 2 (pos)
-            for j in 0..3 {
-                let mut sum = dt * tmp[r_off + (IDX_VEL + j)] + tmp[r_off + (IDX_POS + j)];
-                for k in 0..3 {
-                    sum += tmp[r_off + (IDX_THETA + k)] * f20[j][k]
-                        + tmp[r_off + (IDX_BA + k)] * f24[j][k];
-                }
-                p_next[r_off + (IDX_POS + j)] = sum;
+            // 块列 2 (pos, col = 6..9)
+            let j_start = row.saturating_sub(IDX_POS);
+            for j in j_start..3 {
+                let col = IDX_POS + j;
+                let v = dt * t_row[IDX_VEL + j]
+                    + t_row[col]
+                    + t_th0 * f20[j][0]
+                    + t_th1 * f20[j][1]
+                    + t_th2 * f20[j][2]
+                    + t_ba0 * f24[j][0]
+                    + t_ba1 * f24[j][1]
+                    + t_ba2 * f24[j][2];
+                p_next[r_off + col] = v;
+                p_next[col * STATE_DIM + row] = v;
             }
-            // 块列 3 (bg) 与块列 4 (ba)
-            for j in 0..3 {
-                p_next[r_off + (IDX_BG + j)] = tmp[r_off + (IDX_BG + j)];
-                p_next[r_off + (IDX_BA + j)] = tmp[r_off + (IDX_BA + j)];
+            // 块列 3 (bg) 与块列 4 (ba)：F^T 为恒等阵，直接拷贝并镜像到下三角
+            for col in IDX_BG..STATE_DIM {
+                let v = t_row[col];
+                p_next[r_off + col] = v;
+                p_next[col * STATE_DIM + row] = v;
+            }
+        }
+
+        // B2: 右下 6×6 块（bg/ba 互协方差）：F_bg/ba 为单位阵，直接零乘法拷贝上三角并镜像
+        for row in IDX_BG..STATE_DIM {
+            let r_off = row * STATE_DIM;
+            for col in row..STATE_DIM {
+                let v = self.p[r_off + col];
+                p_next[r_off + col] = v;
+                p_next[col * STATE_DIM + row] = v;
             }
         }
 
@@ -699,7 +742,6 @@ impl EskfCore {
         }
 
         self.p = p_next;
-        self.enforce_covariance_bounds();
     }
 
     /// 准静态重力矢量倾角辅助观测：`h(x) = R^T * [0, 0, -g]^T`，`H_theta = [g_b]_x`
@@ -723,11 +765,13 @@ impl EskfCore {
 
         for axis in 0..3 {
             let y = a_corr.raw[axis] - g_b[axis];
-            let mut h = [0.0f32; STATE_DIM];
-            h[IDX_THETA] = skew_gb[axis][0];
-            h[IDX_THETA + 1] = skew_gb[axis][1];
-            h[IDX_THETA + 2] = skew_gb[axis][2];
-            let _ = self.scalar_joseph_update(&h, y, r_var, gate_sq);
+            let nz = [
+                (IDX_THETA, skew_gb[axis][0]),
+                (IDX_THETA + 1, skew_gb[axis][1]),
+                (IDX_THETA + 2, skew_gb[axis][2]),
+            ];
+            // 推迟到 predict_imu_at 末尾统一做单次协方差界限保护
+            let _ = self.scalar_joseph_update_sparse(&nz, y, r_var, gate_sq, false);
         }
     }
 
@@ -745,8 +789,7 @@ impl EskfCore {
         }
 
         // 观测方程：z = -p_z + baro_alt_offset_m  =>  H[IDX_POS + 2] = -1.0
-        let mut h = [0.0f32; STATE_DIM];
-        h[IDX_POS + 2] = -1.0;
+        let h_nz = [(IDX_POS + 2, -1.0f32)];
 
         // 若 GNSS 正在活跃融合，慢速跟踪气压与 GNSS 的零点漂移，避免两者拉锯
         if self.gnss_active && self.baro_initialized {
@@ -766,7 +809,7 @@ impl EskfCore {
             gate_sq
         };
 
-        let status = self.scalar_joseph_update(&h, y, r_var, eff_gate_sq);
+        let status = self.scalar_joseph_update_sparse(&h_nz, y, r_var, eff_gate_sq, true);
         match status {
             FusionStatus::Accepted { nis } => {
                 self.baro_initialized = true;
@@ -798,7 +841,7 @@ impl EskfCore {
                     self.p[pz_idx] = self.p[pz_idx].max(inflate);
                     self.p[vz_idx] = self.p[vz_idx].max(9.0);
                     self.baro_reject_streak = 0;
-                    let retry = self.scalar_joseph_update(&h, y, r_var, gate_sq * 4.0);
+                    let retry = self.scalar_joseph_update_sparse(&h_nz, y, r_var, gate_sq * 4.0, true);
                     if retry.is_accepted() {
                         self.baro_initialized = true;
                         self.last_baro_alt_m = alt_m;
@@ -881,10 +924,11 @@ impl EskfCore {
         let y = wrap_pi(declination_rad - measured_mag_az);
 
         // 5. 雅可比：NED 航向误差 δψ = e_3^T * R * δθ = [R20, R21, R22] · δθ
-        let mut h = [0.0f32; STATE_DIM];
-        h[IDX_THETA] = r[2][0];
-        h[IDX_THETA + 1] = r[2][1];
-        h[IDX_THETA + 2] = r[2][2];
+        let h_nz = [
+            (IDX_THETA, r[2][0]),
+            (IDX_THETA + 1, r[2][1]),
+            (IDX_THETA + 2, r[2][2]),
+        ];
 
         let gate_sq = if !self.mag_initialized {
             // 首帧允许大初始航向差（最大 π rad）平滑收敛
@@ -893,7 +937,7 @@ impl EskfCore {
             self.config.mag_gate_sigma * self.config.mag_gate_sigma
         };
 
-        let status = self.scalar_joseph_update(&h, y, r_var, gate_sq);
+        let status = self.scalar_joseph_update_sparse(&h_nz, y, r_var, gate_sq, true);
         if status.is_accepted() {
             self.mag_declination_rad = declination_rad;
             if !self.mag_initialized {
@@ -1001,11 +1045,10 @@ impl EskfCore {
 
         // 顺序融合 3 轴速度（最先提供水平倾角与加计零偏可观性）
         for axis in 0..3 {
-            let mut h = [0.0f32; STATE_DIM];
-            h[IDX_VEL + axis] = 1.0;
+            let h_nz = [(IDX_VEL + axis, 1.0f32)];
             let y = vel_ned.raw[axis] - self.vel_ned.raw[axis];
             if let FusionStatus::Accepted { nis } =
-                self.scalar_joseph_update(&h, y, r_vel, eff_vel_gate)
+                self.scalar_joseph_update_sparse(&h_nz, y, r_vel, eff_vel_gate, false)
             {
                 any_accepted = true;
                 if nis > worst_nis {
@@ -1016,11 +1059,10 @@ impl EskfCore {
 
         // 顺序融合 3 轴位置
         for axis in 0..3 {
-            let mut h = [0.0f32; STATE_DIM];
-            h[IDX_POS + axis] = 1.0;
+            let h_nz = [(IDX_POS + axis, 1.0f32)];
             let y = pos_ned.raw[axis] - self.pos_ned.raw[axis];
             if let FusionStatus::Accepted { nis } =
-                self.scalar_joseph_update(&h, y, r_pos, eff_pos_gate)
+                self.scalar_joseph_update_sparse(&h_nz, y, r_pos, eff_pos_gate, false)
             {
                 any_accepted = true;
                 if nis > worst_nis {
@@ -1030,6 +1072,7 @@ impl EskfCore {
         }
 
         if any_accepted {
+            self.enforce_covariance_bounds();
             self.gnss_active = true;
             self.gnss_last_fuse_us = self.timestamp;
             self.gnss_reject_streak = 0;
@@ -1045,40 +1088,38 @@ impl EskfCore {
     }
 
     // ========================================================================
-    // 5. O(N²) 标量 Joseph 稳定型卡尔曼更新与误差状态注入
+    // 5. 稀疏对称标量 Joseph 稳定型卡尔曼更新与误差状态注入（零 225 临时矩阵）
     // ========================================================================
 
-    fn scalar_joseph_update(
+    fn scalar_joseph_update_sparse(
         &mut self,
-        h: &[f32; STATE_DIM],
+        h_nz: &[(usize, f32)],
         y: f32,
         r_var: f32,
         gate_nis_max: f32,
+        enforce_bounds: bool,
     ) -> FusionStatus {
-        if !y.is_finite() || !r_var.is_finite() || r_var <= 1e-12 {
+        if !y.is_finite() || !r_var.is_finite() || r_var <= 1e-12 || h_nz.is_empty() {
             return FusionStatus::RejectedInvalid;
         }
 
-        // p_h = P * h^T
+        // p_h = P * h^T（仅遍历非零观测项，气压/GNSS 为 1 项，重力/磁罗盘为 3 项）
         let mut p_h = [0.0f32; STATE_DIM];
         for (i, p_h_i) in p_h.iter_mut().enumerate() {
             let row = i * STATE_DIM;
             let mut sum = 0.0f32;
-            for (j, &hj) in h.iter().enumerate() {
-                if hj != 0.0 {
-                    sum += self.p[row + j] * hj;
-                }
+            for &(j, hj) in h_nz {
+                sum += self.p[row + j] * hj;
             }
             *p_h_i = sum;
         }
 
         // S = h * P * h^T + R
-        let mut s = r_var;
-        for (&hi, &phi) in h.iter().zip(p_h.iter()) {
-            if hi != 0.0 {
-                s += hi * phi;
-            }
+        let mut h_p_h = 0.0f32;
+        for &(j, hj) in h_nz {
+            h_p_h += hj * p_h[j];
         }
+        let s = h_p_h + r_var;
         if !s.is_finite() || s <= 1e-12 {
             return FusionStatus::RejectedInvalid;
         }
@@ -1088,56 +1129,49 @@ impl EskfCore {
             return FusionStatus::RejectedInnovation { nis };
         }
 
-        // 卡尔曼增益 k = P h^T / S
+        // 卡尔曼增益 k = P h^T / S、误差态 dx = k * y、以及 Joseph 辅助向量 a_h = (P - k p_h^T) h^T
         let inv_s = 1.0 / s;
         let mut k = [0.0f32; STATE_DIM];
-        for (ki, &phi) in k.iter_mut().zip(p_h.iter()) {
-            *ki = phi * inv_s;
-        }
-
-        // 误差状态注入量 dx = k * y
         let mut dx = [0.0f32; STATE_DIM];
-        for (dxi, &ki) in dx.iter_mut().zip(k.iter()) {
-            *dxi = ki * y;
-        }
-
-        // Joseph 稳定型协方差更新：P+ = (I - k h) P (I - k h)^T + r k k^T
-        // 拆分为两步 O(N^2)：
-        //   A = P - k * p_h^T
-        //   a_h = A * h^T
-        //   P+ = A - a_h * k^T + r * k * k^T
-        let mut a = [0.0f32; COV_LEN];
-        for (i, &ki) in k.iter().enumerate() {
-            let row = i * STATE_DIM;
-            for (j, &phj) in p_h.iter().enumerate() {
-                a[row + j] = self.p[row + j] - ki * phj;
-            }
-        }
-
         let mut a_h = [0.0f32; STATE_DIM];
-        for (i, a_h_i) in a_h.iter_mut().enumerate() {
-            let row = i * STATE_DIM;
-            let mut sum = 0.0f32;
-            for (j, &hj) in h.iter().enumerate() {
-                if hj != 0.0 {
-                    sum += a[row + j] * hj;
-                }
-            }
-            *a_h_i = sum;
+        for i in 0..STATE_DIM {
+            let phi = p_h[i];
+            let ki = phi * inv_s;
+            k[i] = ki;
+            dx[i] = ki * y;
+            a_h[i] = phi - ki * h_p_h;
         }
 
+        // 对称上三角原地 Joseph 更新（仅 120 项，零 225×4 字节栈缓冲）：
+        // P+ = 0.5 * ((A - a_h k^T) + (A - a_h k^T)^T) + r k k^T
         for i in 0..STATE_DIM {
             let row = i * STATE_DIM;
+            let ki = k[i];
+            let phi = p_h[i];
             let ahi = a_h[i];
-            let r_ki = r_var * k[i];
-            for (j, &kj) in k.iter().enumerate() {
-                self.p[row + j] = a[row + j] - ahi * kj + r_ki * kj;
+            let r_ki = r_var * ki;
+
+            // 对角元 (i, i)
+            let p_ii = self.p[row + i];
+            self.p[row + i] = (p_ii - ki * phi) - ahi * ki + r_ki * ki;
+
+            // 严格上三角 (i, j), j > i，并直接镜像到 (j, i)
+            for j in (i + 1)..STATE_DIM {
+                let p_ij = self.p[row + j];
+                let kj = k[j];
+                let aij = p_ij - ki * p_h[j];
+                let aji = p_ij - kj * phi;
+                let v = 0.5 * ((aij - ahi * kj) + (aji - a_h[j] * ki)) + r_ki * kj;
+                self.p[row + j] = v;
+                self.p[j * STATE_DIM + i] = v;
             }
         }
 
         // 注入名义状态并执行误差态重置
         self.inject_error_state(&dx);
-        self.enforce_covariance_bounds();
+        if enforce_bounds {
+            self.enforce_covariance_bounds();
+        }
 
         FusionStatus::Accepted { nis }
     }

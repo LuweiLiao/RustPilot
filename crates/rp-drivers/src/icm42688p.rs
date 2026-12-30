@@ -81,6 +81,17 @@ pub const INIT_SEQ_1KHZ: &[RegInit] = &[
     RegInit::new(REG_GYRO_ACCEL_CONFIG0, GYRO_ACCEL_UI_FILT_BW_ODR_DIV_4, 45),
 ];
 
+/// 高速 4 kHz / ±16g / ±2000dps 初始化命令序列（供 2~4 kHz P1 硬实时控制环使用）
+pub const INIT_SEQ_4KHZ: &[RegInit] = &[
+    RegInit::new(REG_BANK_SEL, 0x00, 0),
+    RegInit::new(REG_DEVICE_CONFIG, DEVICE_CONFIG_SOFT_RESET, 10),
+    RegInit::new(REG_INTF_CONFIG0, INTF_CONFIG0_SPI_BE, 1),
+    RegInit::new(REG_PWR_MGMT0, PWR_MGMT0_GYRO_ACCEL_LN, 1),
+    RegInit::new(REG_GYRO_CONFIG0, GYRO_FS_2000DPS | ODR_4KHZ, 0),
+    RegInit::new(REG_ACCEL_CONFIG0, ACCEL_FS_16G | ODR_4KHZ, 0),
+    RegInit::new(REG_GYRO_ACCEL_CONFIG0, GYRO_ACCEL_UI_FILT_BW_ODR_DIV_4, 45),
+];
+
 /// 根据目标采样率（Hz）返回最接近的 ICM-42688-P ODR 编码
 #[inline]
 pub const fn odr_code_for_hz(sample_rate_hz: u16) -> u8 {
