@@ -70,6 +70,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "replay-bench"
+version = "0.1.0"
+dependencies = [
+ "rp-ap-compat",
+ "rp-bus",
+ "rp-estimator",
+ "rp-math",
+]
+
+[[package]]
 name = "rp-ap-compat"
 version = "0.1.0"
 dependencies = [
@@ -92,6 +102,7 @@ dependencies = [
  "rp-bus",
  "rp-math",
  "rp-params",
+ "rp-vehicles",
 ]
 
 [[package]]
@@ -115,9 +126,12 @@ dependencies = [
 name = "rp-flight-core"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "rp-bus",
+ "rp-control",
  "rp-math",
  "rp-params",
+ "rp-vehicles",
 ]
 
 [[package]]
