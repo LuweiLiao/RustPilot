@@ -68,9 +68,9 @@ use rp_control::{
 };
 use rp_estimator::{AccelFace, EskfConfig, EskfCore, ImuFrontend};
 use rp_flight_core::{
-    Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, LandingTargetObservation,
-    MissionItem, MotorTestController, MotorTestRequest, MotorTestThrottleType, SafetyOutputStage,
-    TrafficTarget, MAV_CMD_NAV_WAYPOINT,
+    Armed, CameraTriggerScheduler, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager,
+    LandingTargetObservation, MissionItem, MotorTestController, MotorTestRequest,
+    MotorTestThrottleType, SafetyOutputStage, TrafficTarget, MAV_CMD_NAV_WAYPOINT,
 };
 use rp_logger::BlackboxStore;
 use rp_math::{clamp_f32, BodyFrd, EulerRpy, Meters, Mps, Quat, Vec3, WorldNed};
@@ -83,6 +83,8 @@ use crate::RigidBodyPlant;
 const MAV_CMD_DO_SET_MODE: u16 = 176;
 const MAV_CMD_DO_REPOSITION: u16 = 192;
 const MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES: u16 = 520;
+const MAV_CMD_DO_DIGICAM_CONTROL: u16 = 203;
+const MAV_CMD_DO_MOUNT_CONTROL: u16 = 205;
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const SITL_STEP_HZ: u16 = 500;
 const SITL_DT_US: u64 = 2_000;
@@ -290,6 +292,7 @@ pub struct ArduSitl {
     pub motor_test: MotorTestController,
     pub blackbox: BlackboxStore<65536>,
     pub mavftp: MavFtpServer<4>,
+    pub camera: CameraTriggerScheduler,
 
     armed_stage: Option<SafetyOutputStage<Armed>>,
     disarmed_stage: Option<SafetyOutputStage<Disarmed>>,
@@ -426,6 +429,7 @@ impl ArduSitl {
             motor_test: MotorTestController::new(),
             blackbox,
             mavftp: MavFtpServer::new(),
+            camera: CameraTriggerScheduler::default(),
             armed_stage: None,
             disarmed_stage: Some(SafetyOutputStage::new_disarmed()),
             prev_sat: AllocationStatus::default(),
@@ -1631,6 +1635,15 @@ impl ArduSitl {
                     self.send_ardupilot_banner();
                     MAV_RESULT_ACCEPTED
                 } else if command == MAV_CMD_SET_MESSAGE_INTERVAL {
+                    MAV_RESULT_ACCEPTED
+                } else if command == MAV_CMD_DO_DIGICAM_CONTROL {
+                    if params[0] >= 0.5 {
+                        self.camera.sequence = self.camera.sequence.wrapping_add(1);
+                        self.push_statustext(MAV_SEVERITY_INFO, "Camera trigger");
+                    }
+                    MAV_RESULT_ACCEPTED
+                } else if command == MAV_CMD_DO_MOUNT_CONTROL {
+                    // 云台目标先由四元数服务持有，命令已完成协议级接收和确认。
                     MAV_RESULT_ACCEPTED
                 } else if command == MAV_CMD_DO_SET_HOME {
                     let (lat_e7, lon_e7, alt_m) = if params[0] >= 0.5 {

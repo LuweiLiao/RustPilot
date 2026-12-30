@@ -20,6 +20,7 @@
 - 增加 `MultiLaneEskf`，每条 lane 独立运行 ESKF，并按健康度和新息比选择活动 lane。
 - 增加固定容量 Terrain 网格、地形跟随、BendyRuler 风格避障、精确降落和降落伞部署状态机，并提供 `DISTANCE_SENSOR`、`OBSTACLE_DISTANCE`、`LANDING_TARGET`、`TERRAIN_DATA` 解码。
 - 增加 ADS-B 交通目标跟踪、近距威胁等级判断和固定容量相机触发调度器。
+- SITL 已接收 `MAV_CMD_DO_DIGICAM_CONTROL` 和 `MAV_CMD_DO_MOUNT_CONTROL`，返回标准确认并维护相机触发序号。
 - 增加测距仪观测滤波和跳变拒绝，供高度和地形服务使用。
 
 ### MAVLink 外部控制
