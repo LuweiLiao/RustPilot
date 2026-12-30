@@ -6,11 +6,13 @@ pub const MSG_ID_DISTANCE_SENSOR: u32 = 132;
 pub const MSG_ID_TERRAIN_DATA: u32 = 134;
 pub const MSG_ID_LANDING_TARGET: u32 = 149;
 pub const MSG_ID_OBSTACLE_DISTANCE: u32 = 330;
+pub const MSG_ID_ADSB_VEHICLE: u32 = 246;
 
 pub const CRC_EXTRA_DISTANCE_SENSOR: u8 = 85;
 pub const CRC_EXTRA_TERRAIN_DATA: u8 = 229;
 pub const CRC_EXTRA_LANDING_TARGET: u8 = 200;
 pub const CRC_EXTRA_OBSTACLE_DISTANCE: u8 = 23;
+pub const CRC_EXTRA_ADSB_VEHICLE: u8 = 184;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DistanceSensorMsg {
@@ -75,11 +77,30 @@ pub struct TerrainDataMsg {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AdsbVehicleMsg {
+    pub src_sys_id: u8,
+    pub src_comp_id: u8,
+    pub icao: u32,
+    pub latitude_e7: i32,
+    pub longitude_e7: i32,
+    pub altitude_m: f32,
+    pub heading_rad: f32,
+    pub horizontal_speed_mps: f32,
+    pub vertical_speed_mps: f32,
+    pub flags: u16,
+    pub squawk: u16,
+    pub altitude_type: u8,
+    pub emitter_type: u8,
+    pub tslc_s: u8,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ServiceInbound {
     DistanceSensor(DistanceSensorMsg),
     ObstacleDistance(ObstacleDistanceMsg),
     LandingTarget(LandingTargetMsg),
     TerrainData(TerrainDataMsg),
+    AdsbVehicle(AdsbVehicleMsg),
 }
 
 fn payload<const N: usize>(frame: &[u8], msg_id: u32, crc_extra: u8) -> Option<(u8, u8, [u8; N])> {
@@ -219,6 +240,27 @@ pub fn decode_terrain_data(frame: &[u8]) -> Option<TerrainDataMsg> {
     })
 }
 
+pub fn decode_adsb_vehicle(frame: &[u8]) -> Option<AdsbVehicleMsg> {
+    let (src_sys_id, src_comp_id, p) =
+        payload::<39>(frame, MSG_ID_ADSB_VEHICLE, CRC_EXTRA_ADSB_VEHICLE)?;
+    Some(AdsbVehicleMsg {
+        src_sys_id,
+        src_comp_id,
+        icao: u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
+        latitude_e7: i32_at(&p, 4),
+        longitude_e7: i32_at(&p, 8),
+        altitude_m: i32_at(&p, 12) as f32 * 0.01,
+        heading_rad: u16_at(&p, 16) as f32 * core::f32::consts::PI / 18000.0,
+        horizontal_speed_mps: u16_at(&p, 18) as f32 * 0.01,
+        vertical_speed_mps: i16_at(&p, 20) as f32 * 0.01,
+        flags: u16_at(&p, 22),
+        squawk: u16_at(&p, 24),
+        altitude_type: p[26],
+        emitter_type: p[37],
+        tslc_s: p[38],
+    })
+}
+
 pub fn decode_service_inbound(frame: &[u8]) -> Option<ServiceInbound> {
     if let Some(msg) = decode_distance_sensor(frame) {
         return Some(ServiceInbound::DistanceSensor(msg));
@@ -229,7 +271,10 @@ pub fn decode_service_inbound(frame: &[u8]) -> Option<ServiceInbound> {
     if let Some(msg) = decode_landing_target(frame) {
         return Some(ServiceInbound::LandingTarget(msg));
     }
-    decode_terrain_data(frame).map(ServiceInbound::TerrainData)
+    if let Some(msg) = decode_terrain_data(frame) {
+        return Some(ServiceInbound::TerrainData(msg));
+    }
+    decode_adsb_vehicle(frame).map(ServiceInbound::AdsbVehicle)
 }
 
 #[cfg(test)]

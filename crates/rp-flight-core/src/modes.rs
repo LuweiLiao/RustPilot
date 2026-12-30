@@ -11,6 +11,7 @@ use rp_math::{clamp_f32, BodyFrd, DualQuat, Quat, WorldNed};
 use rp_params::CoreParams;
 use rp_vehicles::{FlightMode, VehicleClass};
 
+use crate::adsb::{AdsbTracker, TrafficTarget};
 use crate::advanced_modes::{
     BrakeController, CircleController, FollowController, SmartRtlPath, SystemIdExcitation,
     ThrowDetector, ThrowState,
@@ -73,6 +74,7 @@ pub struct FlightModeManager {
     pub avoidance: ObstacleAvoidance,
     pub precision_landing: PrecisionLandingController,
     pub parachute: ParachuteController,
+    pub adsb: AdsbTracker,
     pub follow_target_valid: bool,
     pub follow_target_pos_ned: [f32; 3],
     pub follow_target_vel_ned: [f32; 3],
@@ -136,6 +138,7 @@ impl FlightModeManager {
             avoidance: ObstacleAvoidance::default(),
             precision_landing: PrecisionLandingController::default(),
             parachute: ParachuteController::default(),
+            adsb: AdsbTracker::default(),
             follow_target_valid: false,
             follow_target_pos_ned: [0.0; 3],
             follow_target_vel_ned: [0.0; 3],
@@ -267,6 +270,10 @@ impl FlightModeManager {
         self.parachute.update(dt_s, input)
     }
 
+    pub fn update_adsb_target(&mut self, target: TrafficTarget) {
+        self.adsb.update(target);
+    }
+
     /// 获取当前 Guided 6-DOF 对偶四元数目标（若未设定则由 `guided_target_ned` 与期望航向构造）
     pub fn guided_pose_se3(&self) -> DualQuat<BodyFrd, WorldNed> {
         if let Some(pose) = self.guided_pose_se3 {
@@ -369,6 +376,18 @@ impl FlightModeManager {
         failsafe_action: FailsafeAction,
     ) -> AttitudeRateSetpoint {
         let dt = clamp_f32(dt_s, 1e-4, 0.2);
+
+        self.adsb.advance_time(dt);
+        if self.home.valid {
+            let threat = self.adsb.nearest_threat(
+                self.home.lat_1e7,
+                self.home.lon_1e7,
+                self.home.alt_m - state.pos_ned.z(),
+            );
+            if threat.valid && threat.threat_level >= 2 {
+                return AttitudeRateSetpoint::zero();
+            }
+        }
 
         self.terrain.advance_time(dt);
         if state.position_healthy {

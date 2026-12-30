@@ -90,11 +90,12 @@ pub use mavlink_common::{
     MSG_ID_SET_POSITION_TARGET_GLOBAL_INT, MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
 };
 pub use mavlink_services::{
-    decode_distance_sensor, decode_landing_target, decode_obstacle_distance,
+    decode_adsb_vehicle, decode_distance_sensor, decode_landing_target, decode_obstacle_distance,
     decode_service_inbound, decode_terrain_data, DistanceSensorMsg, LandingTargetMsg,
-    ObstacleDistanceMsg, ServiceInbound, TerrainDataMsg, CRC_EXTRA_DISTANCE_SENSOR,
+    AdsbVehicleMsg, ObstacleDistanceMsg, ServiceInbound, TerrainDataMsg, CRC_EXTRA_ADSB_VEHICLE,
+    CRC_EXTRA_DISTANCE_SENSOR,
     CRC_EXTRA_LANDING_TARGET, CRC_EXTRA_OBSTACLE_DISTANCE, CRC_EXTRA_TERRAIN_DATA,
-    MSG_ID_DISTANCE_SENSOR, MSG_ID_LANDING_TARGET, MSG_ID_OBSTACLE_DISTANCE,
+    MSG_ID_ADSB_VEHICLE, MSG_ID_DISTANCE_SENSOR, MSG_ID_LANDING_TARGET, MSG_ID_OBSTACLE_DISTANCE,
     MSG_ID_TERRAIN_DATA,
 };
 

@@ -70,7 +70,7 @@ use rp_estimator::{AccelFace, EskfConfig, EskfCore, ImuFrontend};
 use rp_flight_core::{
     Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, LandingTargetObservation,
     MissionItem, MotorTestController, MotorTestRequest, MotorTestThrottleType, SafetyOutputStage,
-    MAV_CMD_NAV_WAYPOINT,
+    TrafficTarget, MAV_CMD_NAV_WAYPOINT,
 };
 use rp_logger::BlackboxStore;
 use rp_math::{clamp_f32, BodyFrd, EulerRpy, Meters, Mps, Quat, Vec3, WorldNed};
@@ -1328,6 +1328,19 @@ impl ArduSitl {
                         .set_terrain_cell(x, y, *height_dm as f32 * 0.1);
                 }
                 self.mode_mgr.terrain_follower.enabled = true;
+            }
+            ServiceInbound::AdsbVehicle(msg) => {
+                self.mode_mgr.update_adsb_target(TrafficTarget {
+                    icao: msg.icao,
+                    lat_e7: msg.latitude_e7,
+                    lon_e7: msg.longitude_e7,
+                    altitude_m: msg.altitude_m,
+                    heading_rad: msg.heading_rad,
+                    horizontal_speed_mps: msg.horizontal_speed_mps,
+                    vertical_speed_mps: msg.vertical_speed_mps,
+                    age_s: 0.0,
+                    valid: true,
+                });
             }
         }
     }

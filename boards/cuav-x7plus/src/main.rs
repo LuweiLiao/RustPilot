@@ -2691,7 +2691,7 @@ async fn handle_service_frame(service: ServiceInbound) {
                 valid: msg.position_valid != 0 || distance > 0.0,
             });
         }
-        ServiceInbound::TerrainData(_) => {}
+        ServiceInbound::TerrainData(_) | ServiceInbound::AdsbVehicle(_) => {}
     }
 }
 

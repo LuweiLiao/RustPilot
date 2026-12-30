@@ -13,6 +13,8 @@ pub mod terrain;
 pub mod avoidance;
 pub mod precision_land;
 pub mod parachute;
+pub mod adsb;
+pub mod camera;
 
 pub use advanced_modes::{
     BrakeController, CircleController, FollowController, GuidanceTarget, SmartRtlPath,
@@ -25,6 +27,8 @@ pub use terrain::{TerrainFollower, TerrainGrid, TerrainQuery, TERRAIN_GRID_CELLS
 pub use avoidance::{AvoidanceDecision, ObstacleAvoidance, AVOIDANCE_SECTORS};
 pub use precision_land::{LandingCommand, LandingTargetObservation, PrecisionLandingController};
 pub use parachute::{ParachuteConfig, ParachuteController, ParachuteInputs, ParachuteState};
+pub use adsb::{AdsbThreat, AdsbTracker, TrafficTarget, ADSB_TRACKS};
+pub use camera::{CameraTriggerScheduler, GimbalTarget};
 
 pub use mission::{
     point_in_polygon, FenceBreach, GeoFenceChecker, GeoFenceConfig, MissionItem, MissionStore,
