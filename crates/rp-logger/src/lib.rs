@@ -10,8 +10,13 @@
 //! - 通过 [`BlackboxStore`] 提供 SDMMC 512B 扇区刷盘 + 片上 RAM 回退 MAVFTP 虚拟文件系统视图
 
 pub mod blackbox;
+pub mod fat32;
 
-pub use blackbox::BlackboxStore;
+pub use blackbox::{BlackboxStore, SCRIPT_MAX_BYTES};
+pub use fat32::{
+    format_83_name, format_log_filename_83, format_minimal_fat32, format_minimal_fat32_at,
+    parse_log_filename_83, BlockDevice512, Fat32Error, Fat32FileHandle, Fat32Volume, FatName83,
+};
 
 use rp_ap_compat::{
     df_encode_att, df_encode_fmt, df_encode_parm, df_encode_rcou, DF_MSG_ATT, DF_MSG_FMT,
