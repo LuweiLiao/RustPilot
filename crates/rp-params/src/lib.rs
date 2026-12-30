@@ -46,7 +46,7 @@ impl ParamMeta {
     }
 }
 
-/// 飞控内核强类型 SI 参数快照（热路径直接 O(1) 内存读取，共 64 项 ArduPilot 兼容参数）
+/// 飞控内核强类型 SI 参数快照（热路径直接 O(1) 内存读取，共 86 项 ArduPilot 兼容参数）
 #[derive(Copy, Clone, Debug)]
 pub struct CoreParams {
     // --- 0..20: 核心姿态/导航/滤波/构型/脚本/电池（严格保持既有字段与索引顺序） ---
@@ -137,6 +137,34 @@ pub struct CoreParams {
     pub can_p1_driver: u8,
     pub fs_thr_enable: u8,
     pub arming_check: u32,
+
+    // --- 64..79: 传感器校准参数（FRAM 掉电持久化） ---
+    pub ins_accoffs_x: f32,
+    pub ins_accoffs_y: f32,
+    pub ins_accoffs_z: f32,
+    pub ins_accscal_x: f32,
+    pub ins_accscal_y: f32,
+    pub ins_accscal_z: f32,
+    pub ins_gyroffs_x: f32,
+    pub ins_gyroffs_y: f32,
+    pub ins_gyroffs_z: f32,
+    pub compass_ofs_x: f32,
+    pub compass_ofs_y: f32,
+    pub compass_ofs_z: f32,
+    pub compass_dia_x: f32,
+    pub compass_dia_y: f32,
+    pub compass_dia_z: f32,
+
+    // --- 79..83: 电源 / 电池 ADC 监测 (BATT_*) ---
+    pub batt_monitor: u8,
+    pub batt_volt_mult: f32,
+    pub batt_amp_pervlt: f32,
+    pub batt_amp_offset: f32,
+
+    // --- 83..86: 安全开关 / 蜂鸣器 / 电机 PWM & DShot (BRD_* / NTF_* / MOT_*) ---
+    pub brd_safety_deflt: bool,
+    pub ntf_buzz_types: u8,
+    pub mot_pwm_type: u8,
 }
 
 impl CoreParams {
@@ -214,6 +242,31 @@ impl CoreParams {
             can_p1_driver: 1,
             fs_thr_enable: 1,
             arming_check: 1,
+            // 64..79 Sensor Calibration (FRAM-persisted)
+            ins_accoffs_x: 0.0,
+            ins_accoffs_y: 0.0,
+            ins_accoffs_z: 0.0,
+            ins_accscal_x: 1.0,
+            ins_accscal_y: 1.0,
+            ins_accscal_z: 1.0,
+            ins_gyroffs_x: 0.0,
+            ins_gyroffs_y: 0.0,
+            ins_gyroffs_z: 0.0,
+            compass_ofs_x: 0.0,
+            compass_ofs_y: 0.0,
+            compass_ofs_z: 0.0,
+            compass_dia_x: 1.0,
+            compass_dia_y: 1.0,
+            compass_dia_z: 1.0,
+            // 79..83 Power / Battery ADC Monitor
+            batt_monitor: 4,
+            batt_volt_mult: 18.0,
+            batt_amp_pervlt: 24.0,
+            batt_amp_offset: 0.0,
+            // 83..86 Safety Switch / Buzzer / DShot Motor Output
+            brd_safety_deflt: false,
+            ntf_buzz_types: 1,
+            mot_pwm_type: 0,
         }
     }
 }
@@ -224,7 +277,7 @@ impl Default for CoreParams {
     }
 }
 
-/// 静态 ArduPilot 兼容参数元数据表（64 项，按索引一一对应 MAVLink PARAM 协议）
+/// 静态 ArduPilot 兼容参数元数据表（86 项，按索引一一对应 MAVLink PARAM 协议）
 pub const PARAM_TABLE: &[ParamMeta] = &[
     // --- 0..20: 既有核心参数（严格保持索引与字段顺序不变） ---
     ParamMeta {
@@ -873,10 +926,233 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
         default_ap: 1.0,
         scale_to_si: 1.0,
     },
+    // --- 64..79: Sensor Calibration (FRAM-persisted) ---
+    ParamMeta {
+        ap_name: "INS_ACCOFFS_X",
+        group: "INS",
+        description: "Accelerometer X-axis zero offset",
+        ap_units: "m/s/s",
+        min: -10.0,
+        max: 10.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_ACCOFFS_Y",
+        group: "INS",
+        description: "Accelerometer Y-axis zero offset",
+        ap_units: "m/s/s",
+        min: -10.0,
+        max: 10.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_ACCOFFS_Z",
+        group: "INS",
+        description: "Accelerometer Z-axis zero offset",
+        ap_units: "m/s/s",
+        min: -10.0,
+        max: 10.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_ACCSCAL_X",
+        group: "INS",
+        description: "Accelerometer X-axis scale factor",
+        ap_units: "",
+        min: 0.7,
+        max: 1.3,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_ACCSCAL_Y",
+        group: "INS",
+        description: "Accelerometer Y-axis scale factor",
+        ap_units: "",
+        min: 0.7,
+        max: 1.3,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_ACCSCAL_Z",
+        group: "INS",
+        description: "Accelerometer Z-axis scale factor",
+        ap_units: "",
+        min: 0.7,
+        max: 1.3,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_GYROFFS_X",
+        group: "INS",
+        description: "Gyroscope X-axis zero offset",
+        ap_units: "rad/s",
+        min: -1.0,
+        max: 1.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_GYROFFS_Y",
+        group: "INS",
+        description: "Gyroscope Y-axis zero offset",
+        ap_units: "rad/s",
+        min: -1.0,
+        max: 1.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_GYROFFS_Z",
+        group: "INS",
+        description: "Gyroscope Z-axis zero offset",
+        ap_units: "rad/s",
+        min: -1.0,
+        max: 1.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_OFS_X",
+        group: "COMPASS",
+        description: "Compass X-axis hard-iron offset",
+        ap_units: "mGauss",
+        min: -1500.0,
+        max: 1500.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_OFS_Y",
+        group: "COMPASS",
+        description: "Compass Y-axis hard-iron offset",
+        ap_units: "mGauss",
+        min: -1500.0,
+        max: 1500.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_OFS_Z",
+        group: "COMPASS",
+        description: "Compass Z-axis hard-iron offset",
+        ap_units: "mGauss",
+        min: -1500.0,
+        max: 1500.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_DIA_X",
+        group: "COMPASS",
+        description: "Compass X-axis soft-iron diagonal scale",
+        ap_units: "",
+        min: 0.7,
+        max: 1.3,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_DIA_Y",
+        group: "COMPASS",
+        description: "Compass Y-axis soft-iron diagonal scale",
+        ap_units: "",
+        min: 0.7,
+        max: 1.3,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_DIA_Z",
+        group: "COMPASS",
+        description: "Compass Z-axis soft-iron diagonal scale",
+        ap_units: "",
+        min: 0.7,
+        max: 1.3,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    // --- 79..83: Power / Battery ADC Monitor ---
+    ParamMeta {
+        ap_name: "BATT_MONITOR",
+        group: "BATT",
+        description: "Battery monitor type (0=Disabled, 4=Analog Voltage and Current)",
+        ap_units: "",
+        min: 0.0,
+        max: 25.0,
+        default_ap: 4.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "BATT_VOLT_MULT",
+        group: "BATT",
+        description: "Battery voltage sensing multiplier (CUAV HV_PM standard)",
+        ap_units: "V/V",
+        min: 1.0,
+        max: 50.0,
+        default_ap: 18.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "BATT_AMP_PERVLT",
+        group: "BATT",
+        description: "Battery current sensing amps per volt",
+        ap_units: "A/V",
+        min: 1.0,
+        max: 150.0,
+        default_ap: 24.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "BATT_AMP_OFFSET",
+        group: "BATT",
+        description: "Battery current sensor zero-current voltage offset",
+        ap_units: "V",
+        min: -1.0,
+        max: 1.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    // --- 83..86: Safety Switch, Buzzer & DShot Motor Output ---
+    ParamMeta {
+        ap_name: "BRD_SAFETY_DEFLT",
+        group: "BRD",
+        description: "Hardware safety switch state on boot (0=Disabled, 1=Safety engaged)",
+        ap_units: "",
+        min: 0.0,
+        max: 1.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "NTF_BUZZ_TYPES",
+        group: "NTF",
+        description: "Buzzer types bitmask (1=Built-in PWM buzzer enabled)",
+        ap_units: "",
+        min: 0.0,
+        max: 255.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "MOT_PWM_TYPE",
+        group: "MOT",
+        description: "Motor output protocol (0=Normal PWM, 4=DShot150, 5=DShot300, 6=DShot600)",
+        ap_units: "",
+        min: 0.0,
+        max: 8.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
 ];
 
-/// 编译期校验参数表条目数恒为 64
-const _: () = assert!(PARAM_TABLE.len() == 64);
+/// 编译期校验参数表条目数恒为 86
+const _: () = assert!(PARAM_TABLE.len() == 86);
 
 /// 参数访问错误
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -889,6 +1165,36 @@ pub enum ParamError {
 impl CoreParams {
     pub const fn param_count() -> usize {
         PARAM_TABLE.len()
+    }
+
+    /// 加速度计三轴零偏 `[x, y, z]`（m/s²）
+    #[inline]
+    pub const fn accel_offsets(&self) -> [f32; 3] {
+        [self.ins_accoffs_x, self.ins_accoffs_y, self.ins_accoffs_z]
+    }
+
+    /// 加速度计三轴比例系数 `[x, y, z]`
+    #[inline]
+    pub const fn accel_scales(&self) -> [f32; 3] {
+        [self.ins_accscal_x, self.ins_accscal_y, self.ins_accscal_z]
+    }
+
+    /// 陀螺仪三轴零偏 `[x, y, z]`（rad/s）
+    #[inline]
+    pub const fn gyro_offsets(&self) -> [f32; 3] {
+        [self.ins_gyroffs_x, self.ins_gyroffs_y, self.ins_gyroffs_z]
+    }
+
+    /// 磁力计三轴硬铁零偏 `[x, y, z]`（mGauss）
+    #[inline]
+    pub const fn compass_offsets(&self) -> [f32; 3] {
+        [self.compass_ofs_x, self.compass_ofs_y, self.compass_ofs_z]
+    }
+
+    /// 磁力计三轴软铁对角比例 `[x, y, z]`
+    #[inline]
+    pub const fn compass_diagonals(&self) -> [f32; 3] {
+        [self.compass_dia_x, self.compass_dia_y, self.compass_dia_z]
     }
 
     pub fn find_index(ap_name: &str) -> Option<usize> {
@@ -969,6 +1275,31 @@ impl CoreParams {
             61 => self.can_p1_driver as f32,
             62 => self.fs_thr_enable as f32,
             63 => self.arming_check as f32,
+            // 64..79 Sensor Calibration
+            64 => self.ins_accoffs_x,
+            65 => self.ins_accoffs_y,
+            66 => self.ins_accoffs_z,
+            67 => self.ins_accscal_x,
+            68 => self.ins_accscal_y,
+            69 => self.ins_accscal_z,
+            70 => self.ins_gyroffs_x,
+            71 => self.ins_gyroffs_y,
+            72 => self.ins_gyroffs_z,
+            73 => self.compass_ofs_x,
+            74 => self.compass_ofs_y,
+            75 => self.compass_ofs_z,
+            76 => self.compass_dia_x,
+            77 => self.compass_dia_y,
+            78 => self.compass_dia_z,
+            // 79..83 Power / Battery ADC Monitor
+            79 => self.batt_monitor as f32,
+            80 => self.batt_volt_mult,
+            81 => self.batt_amp_pervlt,
+            82 => self.batt_amp_offset,
+            // 83..86 Safety Switch, Buzzer & DShot Motor Output
+            83 => if self.brd_safety_deflt { 1.0 } else { 0.0 },
+            84 => self.ntf_buzz_types as f32,
+            85 => self.mot_pwm_type as f32,
             _ => return None,
         };
         Some((meta, meta.si_to_ap(si)))
@@ -1056,6 +1387,31 @@ impl CoreParams {
             61 => self.can_p1_driver = si as u8,
             62 => self.fs_thr_enable = si as u8,
             63 => self.arming_check = si as u32,
+            // 64..79 Sensor Calibration
+            64 => self.ins_accoffs_x = si,
+            65 => self.ins_accoffs_y = si,
+            66 => self.ins_accoffs_z = si,
+            67 => self.ins_accscal_x = si,
+            68 => self.ins_accscal_y = si,
+            69 => self.ins_accscal_z = si,
+            70 => self.ins_gyroffs_x = si,
+            71 => self.ins_gyroffs_y = si,
+            72 => self.ins_gyroffs_z = si,
+            73 => self.compass_ofs_x = si,
+            74 => self.compass_ofs_y = si,
+            75 => self.compass_ofs_z = si,
+            76 => self.compass_dia_x = si,
+            77 => self.compass_dia_y = si,
+            78 => self.compass_dia_z = si,
+            // 79..83 Power / Battery ADC Monitor
+            79 => self.batt_monitor = si as u8,
+            80 => self.batt_volt_mult = si,
+            81 => self.batt_amp_pervlt = si,
+            82 => self.batt_amp_offset = si,
+            // 83..86 Safety Switch, Buzzer & DShot Motor Output
+            83 => self.brd_safety_deflt = si >= 0.5,
+            84 => self.ntf_buzz_types = si as u8,
+            85 => self.mot_pwm_type = si as u8,
             _ => return Err(ParamError::NotFound),
         }
         Ok(idx)
@@ -1084,11 +1440,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn param_table_has_exact_64_unique_entries_and_preserves_first_20() {
-        assert_eq!(CoreParams::param_count(), 64);
-        assert_eq!(PARAM_TABLE.len(), 64);
+    fn param_table_has_exact_86_unique_entries_and_preserves_first_64() {
+        assert_eq!(CoreParams::param_count(), 86);
+        assert_eq!(PARAM_TABLE.len(), 86);
 
-        let expected_first_20 = [
+        let expected_first_64 = [
             "ATC_RAT_RLL_P",
             "ATC_RAT_RLL_I",
             "ATC_RAT_RLL_D",
@@ -1109,9 +1465,86 @@ mod tests {
             "SCR_VM_I_COUNT",
             "BATT_LOW_VOLT",
             "BATT_CRT_VOLT",
+            "ATC_RAT_YAW_I",
+            "ATC_RAT_YAW_D",
+            "ATC_ANG_YAW_P",
+            "ATC_THR_MIX_MAN",
+            "MOT_THST_HOVER",
+            "WPNAV_SPEED_UP",
+            "WPNAV_SPEED_DN",
+            "WPNAV_ACCEL",
+            "PSC_POSZ_P",
+            "PSC_VELZ_P",
+            "PSC_POSXY_P",
+            "PSC_VELXY_P",
+            "RTL_ALT",
+            "LAND_SPEED",
+            "LOIT_SPEED",
+            "NAVL1_PERIOD",
+            "NAVL1_DAMPING",
+            "TECS_CRUISE_THR",
+            "TECS_CLMB_MAX",
+            "TECS_SINK_MAX",
+            "ARSPD_FBW_MIN",
+            "ARSPD_FBW_MAX",
+            "Q_ENABLE",
+            "Q_TRANSITION_MS",
+            "Q_ASSIST_SPEED",
+            "FENCE_ENABLE",
+            "FENCE_TYPE",
+            "FENCE_ACTION",
+            "FENCE_ALT_MAX",
+            "FENCE_RADIUS",
+            "RALLY_LIMIT_KM",
+            "INS_HNTCH_FREQ",
+            "INS_HNTCH_BW",
+            "INS_HNTCH_HMNCS",
+            "INS_HNTCH_ATT",
+            "AHRS_TRIM_X",
+            "AHRS_TRIM_Y",
+            "EK3_ENABLE",
+            "FRAME_TYPE",
+            "RC_PROTOCOLS",
+            "GPS_TYPE",
+            "CAN_P1_DRIVER",
+            "FS_THR_ENABLE",
+            "ARMING_CHECK",
         ];
-        for (i, &name) in expected_first_20.iter().enumerate() {
+        for (i, &name) in expected_first_64.iter().enumerate() {
             assert_eq!(PARAM_TABLE[i].ap_name, name, "index {i} changed");
+        }
+
+        let expected_v04_22 = [
+            "INS_ACCOFFS_X",
+            "INS_ACCOFFS_Y",
+            "INS_ACCOFFS_Z",
+            "INS_ACCSCAL_X",
+            "INS_ACCSCAL_Y",
+            "INS_ACCSCAL_Z",
+            "INS_GYROFFS_X",
+            "INS_GYROFFS_Y",
+            "INS_GYROFFS_Z",
+            "COMPASS_OFS_X",
+            "COMPASS_OFS_Y",
+            "COMPASS_OFS_Z",
+            "COMPASS_DIA_X",
+            "COMPASS_DIA_Y",
+            "COMPASS_DIA_Z",
+            "BATT_MONITOR",
+            "BATT_VOLT_MULT",
+            "BATT_AMP_PERVLT",
+            "BATT_AMP_OFFSET",
+            "BRD_SAFETY_DEFLT",
+            "NTF_BUZZ_TYPES",
+            "MOT_PWM_TYPE",
+        ];
+        for (offset, &name) in expected_v04_22.iter().enumerate() {
+            assert_eq!(
+                PARAM_TABLE[64 + offset].ap_name,
+                name,
+                "v0.4 param index {} mismatch",
+                64 + offset
+            );
         }
 
         // 无重名检查
@@ -1123,7 +1556,7 @@ mod tests {
     }
 
     #[test]
-    fn const_default_matches_all_64_table_defaults() {
+    fn const_default_matches_all_86_table_defaults() {
         const STATIC_DEFAULTS: CoreParams = CoreParams::const_default();
         let dyn_defaults = CoreParams::default();
 
@@ -1188,7 +1621,7 @@ mod tests {
     }
 
     #[test]
-    fn all_64_params_roundtrip_and_range_checks() {
+    fn all_86_params_roundtrip_and_range_checks() {
         let mut p = CoreParams::default();
         for (idx, meta) in PARAM_TABLE.iter().enumerate() {
             // 越界拒绝
@@ -1256,6 +1689,63 @@ mod tests {
             p.set_ap_by_name("NO_SUCH_PARAM", 1.0),
             Err(ParamError::NotFound)
         );
+    }
+
+    #[test]
+    fn v04_calibration_power_safety_and_dshot_params_work() {
+        let mut p = CoreParams::const_default();
+        assert_eq!(p.accel_offsets(), [0.0, 0.0, 0.0]);
+        assert_eq!(p.accel_scales(), [1.0, 1.0, 1.0]);
+        assert_eq!(p.gyro_offsets(), [0.0, 0.0, 0.0]);
+        assert_eq!(p.compass_offsets(), [0.0, 0.0, 0.0]);
+        assert_eq!(p.compass_diagonals(), [1.0, 1.0, 1.0]);
+        assert_eq!(p.batt_monitor, 4);
+        assert!((p.batt_volt_mult - 18.0).abs() < 1e-6);
+        assert!((p.batt_amp_pervlt - 24.0).abs() < 1e-6);
+        assert!((p.batt_amp_offset - 0.0).abs() < 1e-6);
+        assert!(!p.brd_safety_deflt);
+        assert_eq!(p.ntf_buzz_types, 1);
+        assert_eq!(p.mot_pwm_type, 0);
+
+        // 写入传感器校准参数
+        assert_eq!(p.set_ap_by_name("INS_ACCOFFS_X", -0.15).unwrap(), 64);
+        assert_eq!(p.set_ap_by_name("INS_ACCOFFS_Y", 0.22).unwrap(), 65);
+        assert_eq!(p.set_ap_by_name("INS_ACCOFFS_Z", -0.08).unwrap(), 66);
+        assert_eq!(p.set_ap_by_name("INS_ACCSCAL_X", 1.012).unwrap(), 67);
+        assert_eq!(p.set_ap_by_name("INS_ACCSCAL_Y", 0.991).unwrap(), 68);
+        assert_eq!(p.set_ap_by_name("INS_ACCSCAL_Z", 1.005).unwrap(), 69);
+        assert_eq!(p.set_ap_by_name("INS_GYROFFS_X", 0.004).unwrap(), 70);
+        assert_eq!(p.set_ap_by_name("INS_GYROFFS_Y", -0.003).unwrap(), 71);
+        assert_eq!(p.set_ap_by_name("INS_GYROFFS_Z", 0.002).unwrap(), 72);
+        assert_eq!(p.set_ap_by_name("COMPASS_OFS_X", 145.5).unwrap(), 73);
+        assert_eq!(p.set_ap_by_name("COMPASS_OFS_Y", -82.0).unwrap(), 74);
+        assert_eq!(p.set_ap_by_name("COMPASS_OFS_Z", 310.25).unwrap(), 75);
+        assert_eq!(p.set_ap_by_name("COMPASS_DIA_X", 1.04).unwrap(), 76);
+        assert_eq!(p.set_ap_by_name("COMPASS_DIA_Y", 0.96).unwrap(), 77);
+        assert_eq!(p.set_ap_by_name("COMPASS_DIA_Z", 1.02).unwrap(), 78);
+
+        assert!((p.accel_offsets()[0] - (-0.15)).abs() < 1e-6);
+        assert!((p.accel_scales()[2] - 1.005).abs() < 1e-6);
+        assert!((p.gyro_offsets()[1] - (-0.003)).abs() < 1e-6);
+        assert!((p.compass_offsets()[2] - 310.25).abs() < 1e-4);
+        assert!((p.compass_diagonals()[0] - 1.04).abs() < 1e-6);
+
+        // 电源监测 / 安全开关 / 蜂鸣器 / DShot
+        assert_eq!(p.set_ap_by_name("BATT_MONITOR", 4.0).unwrap(), 79);
+        assert_eq!(p.set_ap_by_name("BATT_VOLT_MULT", 18.18).unwrap(), 80);
+        assert_eq!(p.set_ap_by_name("BATT_AMP_PERVLT", 36.36).unwrap(), 81);
+        assert_eq!(p.set_ap_by_name("BATT_AMP_OFFSET", -0.05).unwrap(), 82);
+        assert_eq!(p.set_ap_by_name("BRD_SAFETY_DEFLT", 1.0).unwrap(), 83);
+        assert_eq!(p.set_ap_by_name("NTF_BUZZ_TYPES", 3.0).unwrap(), 84);
+        assert_eq!(p.set_ap_by_name("MOT_PWM_TYPE", 6.0).unwrap(), 85);
+
+        assert_eq!(p.batt_monitor, 4);
+        assert!((p.batt_volt_mult - 18.18).abs() < 1e-5);
+        assert!((p.batt_amp_pervlt - 36.36).abs() < 1e-5);
+        assert!((p.batt_amp_offset - (-0.05)).abs() < 1e-6);
+        assert!(p.brd_safety_deflt);
+        assert_eq!(p.ntf_buzz_types, 3);
+        assert_eq!(p.mot_pwm_type, 6);
     }
 
     #[test]

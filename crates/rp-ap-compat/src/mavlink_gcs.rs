@@ -4,11 +4,15 @@
 //! （按基础字段类型宽度降序，v2 扩展字段置于基础载荷之后）、载荷字节长度、
 //! MAVLink v2 尾零截断与 `CRC_EXTRA`：
 //! - 遥测与握手：`AUTOPILOT_VERSION` (148)、`GLOBAL_POSITION_INT` (33)、`VFR_HUD` (74)、
-//!   `GPS_RAW_INT` (24)、`RC_CHANNELS` (65)、`EKF_STATUS_REPORT` (193)
+//!   `GPS_RAW_INT` (24)、`RC_CHANNELS` (65)、`POWER_STATUS` (125)、`MAG_CAL_PROGRESS` (191)、
+//!   `MAG_CAL_REPORT` (192)、`EKF_STATUS_REPORT` (193)
 //! - 模式与单参数读取：`SET_MODE` (11)、`PARAM_REQUEST_READ` (20)
 //! - 航点任务协议 v2 INT：`MISSION_CURRENT` (42)、`MISSION_REQUEST_LIST` (43)、
 //!   `MISSION_COUNT` (44)、`MISSION_CLEAR_ALL` (45)、`MISSION_ACK` (47)、
 //!   `MISSION_REQUEST_INT` (51)、`MISSION_ITEM_INT` (73)
+//! - v0.4 校准与电机测试高层指令：`V04Command` / `parse_v04_command`（`DO_MOTOR_TEST` 209、
+//!   `PREFLIGHT_CALIBRATION` 241、`DO_START/ACCEPT/CANCEL_MAG_CAL` 42424..42426、
+//!   `ACCELCAL_VEHICLE_POS` 42429）
 
 use crate::mavlink_ext::{
     decode_mavlink_v2_frame, CommandLong, FileTransferProtocol, InboundMavFrame,
@@ -32,7 +36,10 @@ pub const MSG_ID_MISSION_REQUEST_INT: u32 = 51;
 pub const MSG_ID_RC_CHANNELS: u32 = 65;
 pub const MSG_ID_MISSION_ITEM_INT: u32 = 73;
 pub const MSG_ID_VFR_HUD: u32 = 74;
+pub const MSG_ID_POWER_STATUS: u32 = 125;
 pub const MSG_ID_AUTOPILOT_VERSION: u32 = 148;
+pub const MSG_ID_MAG_CAL_PROGRESS: u32 = 191;
+pub const MSG_ID_MAG_CAL_REPORT: u32 = 192;
 pub const MSG_ID_EKF_STATUS_REPORT: u32 = 193;
 
 pub const CRC_EXTRA_SET_MODE: u8 = 89;
@@ -48,8 +55,22 @@ pub const CRC_EXTRA_MISSION_REQUEST_INT: u8 = 196;
 pub const CRC_EXTRA_RC_CHANNELS: u8 = 118;
 pub const CRC_EXTRA_MISSION_ITEM_INT: u8 = 38;
 pub const CRC_EXTRA_VFR_HUD: u8 = 20;
+pub const CRC_EXTRA_POWER_STATUS: u8 = 203;
 pub const CRC_EXTRA_AUTOPILOT_VERSION: u8 = 178;
+pub const CRC_EXTRA_MAG_CAL_PROGRESS: u8 = 92;
+pub const CRC_EXTRA_MAG_CAL_REPORT: u8 = 36;
 pub const CRC_EXTRA_EKF_STATUS_REPORT: u8 = 71;
+
+// ============================================================================
+// v0.4 校准与电机测试 MAV_CMD 常量
+// ============================================================================
+
+pub const MAV_CMD_DO_MOTOR_TEST: u16 = 209;
+pub const MAV_CMD_PREFLIGHT_CALIBRATION: u16 = 241;
+pub const MAV_CMD_DO_START_MAG_CAL: u16 = 42424;
+pub const MAV_CMD_DO_ACCEPT_MAG_CAL: u16 = 42425;
+pub const MAV_CMD_DO_CANCEL_MAG_CAL: u16 = 42426;
+pub const MAV_CMD_ACCELCAL_VEHICLE_POS: u16 = 42429;
 
 // ============================================================================
 // 官方枚举位掩码常量（Capabilities / EKF / Mission / GPS Fix）
@@ -111,6 +132,38 @@ pub const GPS_FIX_TYPE_3D_FIX: u8 = 3;
 pub const GPS_FIX_TYPE_DGPS: u8 = 4;
 pub const GPS_FIX_TYPE_RTK_FLOAT: u8 = 5;
 pub const GPS_FIX_TYPE_RTK_FIXED: u8 = 6;
+
+pub const MAV_POWER_STATUS_BRICK_VALID: u16 = 1 << 0;
+pub const MAV_POWER_STATUS_SERVO_VALID: u16 = 1 << 1;
+pub const MAV_POWER_STATUS_USB_CONNECTED: u16 = 1 << 2;
+pub const MAV_POWER_STATUS_PERIPH_OVERCURRENT: u16 = 1 << 3;
+pub const MAV_POWER_STATUS_PERIPH_HIPOWER_OVERCURRENT: u16 = 1 << 4;
+pub const MAV_POWER_STATUS_CHANGED: u16 = 1 << 5;
+
+pub const MAG_CAL_NOT_STARTED: u8 = 0;
+pub const MAG_CAL_WAITING_TO_START: u8 = 1;
+pub const MAG_CAL_RUNNING_STEP_ONE: u8 = 2;
+pub const MAG_CAL_RUNNING_STEP_TWO: u8 = 3;
+pub const MAG_CAL_SUCCESS: u8 = 4;
+pub const MAG_CAL_FAILED: u8 = 5;
+pub const MAG_CAL_BAD_ORIENTATION: u8 = 6;
+pub const MAG_CAL_BAD_RADIUS: u8 = 7;
+
+pub const MOTOR_TEST_THROTTLE_PERCENT: u8 = 0;
+pub const MOTOR_TEST_THROTTLE_PWM: u8 = 1;
+pub const MOTOR_TEST_THROTTLE_PILOT: u8 = 2;
+pub const MOTOR_TEST_COMPASS_CAL: u8 = 3;
+
+pub const MOTOR_TEST_ORDER_DEFAULT: u8 = 0;
+pub const MOTOR_TEST_ORDER_SEQUENCE: u8 = 1;
+pub const MOTOR_TEST_ORDER_BOARD: u8 = 2;
+
+pub const ACCELCAL_VEHICLE_POS_LEVEL: u8 = 1;
+pub const ACCELCAL_VEHICLE_POS_LEFT: u8 = 2;
+pub const ACCELCAL_VEHICLE_POS_RIGHT: u8 = 3;
+pub const ACCELCAL_VEHICLE_POS_NOSEDOWN: u8 = 4;
+pub const ACCELCAL_VEHICLE_POS_NOSEUP: u8 = 5;
+pub const ACCELCAL_VEHICLE_POS_BACK: u8 = 6;
 
 // ============================================================================
 // 1. AUTOPILOT_VERSION (msg 148, CRC_EXTRA=178, 60B 基础 + 18B uid2 = 78B)
@@ -1330,6 +1383,299 @@ pub fn decode_gcs_mavlink_v2(frame: &[u8]) -> Option<GcsInboundFrame> {
     }
 }
 
+// ============================================================================
+// 11. v0.4 供电遥测、磁罗盘校准进度/报告与高层命令解析
+// ============================================================================
+
+/// `POWER_STATUS` (msg 125, CRC_EXTRA=203, 6B) 供电轨遥测数据
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PowerStatus {
+    /// 5V 飞控核心供电轨电压（mV）
+    pub vcc_mv: u16,
+    /// 舵机电源轨电压（mV）
+    pub vservo_mv: u16,
+    /// `MAV_POWER_STATUS_*` 供电状态位掩码
+    pub flags: u16,
+}
+
+/// 编码 `POWER_STATUS`（msg_id = 125, CRC_EXTRA = 203，6 字节）
+pub fn encode_power_status(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    status: &PowerStatus,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 6];
+    payload[0..2].copy_from_slice(&status.vcc_mv.to_le_bytes());
+    payload[2..4].copy_from_slice(&status.vservo_mv.to_le_bytes());
+    payload[4..6].copy_from_slice(&status.flags.to_le_bytes());
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_POWER_STATUS,
+        CRC_EXTRA_POWER_STATUS,
+        &payload,
+        out,
+    )
+}
+
+/// 解码 `POWER_STATUS`（msg_id = 125, CRC_EXTRA = 203）
+pub fn decode_power_status(frame: &[u8]) -> Option<PowerStatus> {
+    let (_, _, payload) = validate_frame(frame, MSG_ID_POWER_STATUS, CRC_EXTRA_POWER_STATUS)?;
+    let mut full = [0u8; 6];
+    let cpy = payload.len().min(6);
+    full[..cpy].copy_from_slice(&payload[..cpy]);
+    Some(PowerStatus {
+        vcc_mv: u16::from_le_bytes([full[0], full[1]]),
+        vservo_mv: u16::from_le_bytes([full[2], full[3]]),
+        flags: u16::from_le_bytes([full[4], full[5]]),
+    })
+}
+
+/// `MAG_CAL_PROGRESS` (msg 191, CRC_EXTRA=92, 27B) 磁罗盘校准实时进度
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct MagCalProgress {
+    pub direction_x: f32,
+    pub direction_y: f32,
+    pub direction_z: f32,
+    pub compass_id: u8,
+    pub cal_mask: u8,
+    pub cal_status: u8,
+    pub attempt: u8,
+    pub completion_pct: u8,
+    pub completion_mask: [u8; 10],
+}
+
+/// 编码 `MAG_CAL_PROGRESS`（msg_id = 191, CRC_EXTRA = 92，27 字节）
+pub fn encode_mag_cal_progress(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    progress: &MagCalProgress,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 27];
+    payload[0..4].copy_from_slice(&progress.direction_x.to_le_bytes());
+    payload[4..8].copy_from_slice(&progress.direction_y.to_le_bytes());
+    payload[8..12].copy_from_slice(&progress.direction_z.to_le_bytes());
+    payload[12] = progress.compass_id;
+    payload[13] = progress.cal_mask;
+    payload[14] = progress.cal_status;
+    payload[15] = progress.attempt;
+    payload[16] = progress.completion_pct;
+    payload[17..27].copy_from_slice(&progress.completion_mask);
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_MAG_CAL_PROGRESS,
+        CRC_EXTRA_MAG_CAL_PROGRESS,
+        &payload,
+        out,
+    )
+}
+
+/// 解码 `MAG_CAL_PROGRESS`（msg_id = 191, CRC_EXTRA = 92）
+pub fn decode_mag_cal_progress(frame: &[u8]) -> Option<MagCalProgress> {
+    let (_, _, payload) =
+        validate_frame(frame, MSG_ID_MAG_CAL_PROGRESS, CRC_EXTRA_MAG_CAL_PROGRESS)?;
+    let mut full = [0u8; 27];
+    let cpy = payload.len().min(27);
+    full[..cpy].copy_from_slice(&payload[..cpy]);
+    let mut completion_mask = [0u8; 10];
+    completion_mask.copy_from_slice(&full[17..27]);
+    Some(MagCalProgress {
+        direction_x: f32::from_le_bytes([full[0], full[1], full[2], full[3]]),
+        direction_y: f32::from_le_bytes([full[4], full[5], full[6], full[7]]),
+        direction_z: f32::from_le_bytes([full[8], full[9], full[10], full[11]]),
+        compass_id: full[12],
+        cal_mask: full[13],
+        cal_status: full[14],
+        attempt: full[15],
+        completion_pct: full[16],
+        completion_mask,
+    })
+}
+
+/// `MAG_CAL_REPORT` (msg 192, CRC_EXTRA=36, 44B 基础载荷) 磁罗盘校准结果报告
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct MagCalReport {
+    pub fitness: f32,
+    pub ofs_x: f32,
+    pub ofs_y: f32,
+    pub ofs_z: f32,
+    pub diag_x: f32,
+    pub diag_y: f32,
+    pub diag_z: f32,
+    pub offdiag_x: f32,
+    pub offdiag_y: f32,
+    pub offdiag_z: f32,
+    pub compass_id: u8,
+    pub cal_mask: u8,
+    pub cal_status: u8,
+    pub autosaved: u8,
+}
+
+/// 编码 `MAG_CAL_REPORT`（msg_id = 192, CRC_EXTRA = 36，44 字节基础载荷）
+pub fn encode_mag_cal_report(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    report: &MagCalReport,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut payload = [0u8; 44];
+    payload[0..4].copy_from_slice(&report.fitness.to_le_bytes());
+    payload[4..8].copy_from_slice(&report.ofs_x.to_le_bytes());
+    payload[8..12].copy_from_slice(&report.ofs_y.to_le_bytes());
+    payload[12..16].copy_from_slice(&report.ofs_z.to_le_bytes());
+    payload[16..20].copy_from_slice(&report.diag_x.to_le_bytes());
+    payload[20..24].copy_from_slice(&report.diag_y.to_le_bytes());
+    payload[24..28].copy_from_slice(&report.diag_z.to_le_bytes());
+    payload[28..32].copy_from_slice(&report.offdiag_x.to_le_bytes());
+    payload[32..36].copy_from_slice(&report.offdiag_y.to_le_bytes());
+    payload[36..40].copy_from_slice(&report.offdiag_z.to_le_bytes());
+    payload[40] = report.compass_id;
+    payload[41] = report.cal_mask;
+    payload[42] = report.cal_status;
+    payload[43] = report.autosaved;
+    encode_mavlink_v2(
+        sys_id,
+        comp_id,
+        seq,
+        MSG_ID_MAG_CAL_REPORT,
+        CRC_EXTRA_MAG_CAL_REPORT,
+        &payload,
+        out,
+    )
+}
+
+/// 解码 `MAG_CAL_REPORT`（msg_id = 192, CRC_EXTRA = 36）
+pub fn decode_mag_cal_report(frame: &[u8]) -> Option<MagCalReport> {
+    let (_, _, payload) = validate_frame(frame, MSG_ID_MAG_CAL_REPORT, CRC_EXTRA_MAG_CAL_REPORT)?;
+    let mut full = [0u8; 44];
+    let cpy = payload.len().min(44);
+    full[..cpy].copy_from_slice(&payload[..cpy]);
+    Some(MagCalReport {
+        fitness: f32::from_le_bytes([full[0], full[1], full[2], full[3]]),
+        ofs_x: f32::from_le_bytes([full[4], full[5], full[6], full[7]]),
+        ofs_y: f32::from_le_bytes([full[8], full[9], full[10], full[11]]),
+        ofs_z: f32::from_le_bytes([full[12], full[13], full[14], full[15]]),
+        diag_x: f32::from_le_bytes([full[16], full[17], full[18], full[19]]),
+        diag_y: f32::from_le_bytes([full[20], full[21], full[22], full[23]]),
+        diag_z: f32::from_le_bytes([full[24], full[25], full[26], full[27]]),
+        offdiag_x: f32::from_le_bytes([full[28], full[29], full[30], full[31]]),
+        offdiag_y: f32::from_le_bytes([full[32], full[33], full[34], full[35]]),
+        offdiag_z: f32::from_le_bytes([full[36], full[37], full[38], full[39]]),
+        compass_id: full[40],
+        cal_mask: full[41],
+        cal_status: full[42],
+        autosaved: full[43],
+    })
+}
+
+/// v0.4 校准与电机测试高层语义命令（从 `COMMAND_LONG` 解析）
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum V04Command {
+    /// `MAV_CMD_DO_MOTOR_TEST (209)`
+    MotorTest {
+        motor_seq: u8,
+        throttle_type: u8,
+        throttle_val: f32,
+        timeout_s: f32,
+        motor_count: u8,
+        test_order: u8,
+    },
+    /// `MAV_CMD_PREFLIGHT_CALIBRATION (241)`
+    ///
+    /// - `param1 == 1` -> `gyro`
+    /// - `param2 == 1` -> `mag`
+    /// - `param3 == 1` -> `baro`
+    /// - `param5 == 1` -> `accel_6pt`（6 面加速度计校准）
+    /// - `param5 == 2 || param5 == 4` -> `accel_simple`（水平 / 简易单点加速度计校准）
+    PreflightCalibration {
+        gyro: bool,
+        mag: bool,
+        baro: bool,
+        accel_6pt: bool,
+        accel_simple: bool,
+    },
+    /// `MAV_CMD_ACCELCAL_VEHICLE_POS (42429)`
+    AccelCalVehiclePos { pos: u8 },
+    /// `MAV_CMD_DO_START_MAG_CAL (42424)`
+    StartMagCal {
+        mag_mask: u8,
+        retry_on_fail: bool,
+        autosave: bool,
+    },
+    /// `MAV_CMD_DO_ACCEPT_MAG_CAL (42425)`
+    AcceptMagCal { mag_mask: u8 },
+    /// `MAV_CMD_DO_CANCEL_MAG_CAL (42426)`
+    CancelMagCal { mag_mask: u8 },
+}
+
+#[inline]
+fn param_to_u8(val: f32) -> u8 {
+    if !val.is_finite() || val < 0.0 {
+        return 0;
+    }
+    let rounded = val + 0.5;
+    if rounded >= u8::MAX as f32 {
+        u8::MAX
+    } else {
+        rounded as u8
+    }
+}
+
+/// 将 `COMMAND_LONG` 解析为 v0.4 校准 / 电机测试高层命令；非目标命令返回 `None`。
+pub fn parse_v04_command(cmd: &CommandLong) -> Option<V04Command> {
+    match cmd.command {
+        MAV_CMD_DO_MOTOR_TEST => Some(V04Command::MotorTest {
+            motor_seq: param_to_u8(cmd.params[0]),
+            throttle_type: param_to_u8(cmd.params[1]),
+            throttle_val: if cmd.params[2].is_finite() {
+                cmd.params[2]
+            } else {
+                0.0
+            },
+            timeout_s: if cmd.params[3].is_finite() && cmd.params[3] >= 0.0 {
+                cmd.params[3]
+            } else {
+                0.0
+            },
+            motor_count: param_to_u8(cmd.params[4]),
+            test_order: param_to_u8(cmd.params[5]),
+        }),
+        MAV_CMD_PREFLIGHT_CALIBRATION => {
+            let p5 = param_to_u8(cmd.params[4]);
+            Some(V04Command::PreflightCalibration {
+                gyro: param_to_u8(cmd.params[0]) == 1,
+                mag: param_to_u8(cmd.params[1]) == 1,
+                baro: param_to_u8(cmd.params[2]) == 1,
+                accel_6pt: p5 == 1,
+                accel_simple: p5 == 2 || p5 == 4,
+            })
+        }
+        MAV_CMD_ACCELCAL_VEHICLE_POS => Some(V04Command::AccelCalVehiclePos {
+            pos: param_to_u8(cmd.params[0]),
+        }),
+        MAV_CMD_DO_START_MAG_CAL => Some(V04Command::StartMagCal {
+            mag_mask: param_to_u8(cmd.params[0]),
+            retry_on_fail: cmd.params[1].is_finite() && cmd.params[1] >= 0.5,
+            autosave: cmd.params[2].is_finite() && cmd.params[2] >= 0.5,
+        }),
+        MAV_CMD_DO_ACCEPT_MAG_CAL => Some(V04Command::AcceptMagCal {
+            mag_mask: param_to_u8(cmd.params[0]),
+        }),
+        MAV_CMD_DO_CANCEL_MAG_CAL => Some(V04Command::CancelMagCal {
+            mag_mask: param_to_u8(cmd.params[0]),
+        }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1585,6 +1931,56 @@ mod tests {
                     ("uint8_t", "frame", 0),
                     ("uint8_t", "current", 0),
                     ("uint8_t", "autocontinue", 0),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_POWER_STATUS,
+            compute_crc_extra(
+                "POWER_STATUS",
+                &[
+                    ("uint16_t", "Vcc", 0),
+                    ("uint16_t", "Vservo", 0),
+                    ("uint16_t", "flags", 0),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_MAG_CAL_PROGRESS,
+            compute_crc_extra(
+                "MAG_CAL_PROGRESS",
+                &[
+                    ("float", "direction_x", 0),
+                    ("float", "direction_y", 0),
+                    ("float", "direction_z", 0),
+                    ("uint8_t", "compass_id", 0),
+                    ("uint8_t", "cal_mask", 0),
+                    ("uint8_t", "cal_status", 0),
+                    ("uint8_t", "attempt", 0),
+                    ("uint8_t", "completion_pct", 0),
+                    ("uint8_t", "completion_mask", 10),
+                ]
+            )
+        );
+        assert_eq!(
+            CRC_EXTRA_MAG_CAL_REPORT,
+            compute_crc_extra(
+                "MAG_CAL_REPORT",
+                &[
+                    ("float", "fitness", 0),
+                    ("float", "ofs_x", 0),
+                    ("float", "ofs_y", 0),
+                    ("float", "ofs_z", 0),
+                    ("float", "diag_x", 0),
+                    ("float", "diag_y", 0),
+                    ("float", "diag_z", 0),
+                    ("float", "offdiag_x", 0),
+                    ("float", "offdiag_y", 0),
+                    ("float", "offdiag_z", 0),
+                    ("uint8_t", "compass_id", 0),
+                    ("uint8_t", "cal_mask", 0),
+                    ("uint8_t", "cal_status", 0),
+                    ("uint8_t", "autosaved", 0),
                 ]
             )
         );
@@ -1964,5 +2360,252 @@ mod tests {
         // 10. 损坏的 CRC 必须被拒绝
         buf[n - 1] ^= 0x55;
         assert!(decode_gcs_mavlink_v2(&buf[..n]).is_none());
+    }
+
+    #[test]
+    fn v04_power_status_and_mag_cal_messages_roundtrip_and_zero_trim() {
+        let mut buf = [0u8; 128];
+
+        // 1. POWER_STATUS (msg 125, CRC_EXTRA=203, 6B)
+        let pwr = PowerStatus {
+            vcc_mv: 5012,
+            vservo_mv: 5120,
+            flags: MAV_POWER_STATUS_BRICK_VALID | MAV_POWER_STATUS_USB_CONNECTED,
+        };
+        let n = encode_power_status(1, 1, 1, &pwr, &mut buf).unwrap();
+        assert_valid_frame(&buf[..n], MSG_ID_POWER_STATUS, CRC_EXTRA_POWER_STATUS);
+        assert_eq!(buf[1], 5); // flags=0x0005 -> high byte 0x00 trimmed
+        assert_eq!(decode_power_status(&buf[..n]).unwrap(), pwr);
+
+        let pwr_full = PowerStatus {
+            flags: 0x0105,
+            ..pwr
+        };
+        let n = encode_power_status(1, 1, 2, &pwr_full, &mut buf).unwrap();
+        assert_valid_frame(&buf[..n], MSG_ID_POWER_STATUS, CRC_EXTRA_POWER_STATUS);
+        assert_eq!(buf[1], 6);
+        assert_eq!(decode_power_status(&buf[..n]).unwrap(), pwr_full);
+
+        // 损坏 CRC 必须拒绝
+        buf[n - 1] ^= 0xFF;
+        assert!(decode_power_status(&buf[..n]).is_none());
+
+        // 2. MAG_CAL_PROGRESS (msg 191, CRC_EXTRA=92, 27B)
+        let prog = MagCalProgress {
+            direction_x: 0.25,
+            direction_y: -0.5,
+            direction_z: 0.829,
+            compass_id: 0,
+            cal_mask: 0x01,
+            cal_status: MAG_CAL_RUNNING_STEP_ONE,
+            attempt: 1,
+            completion_pct: 64,
+            completion_mask: [0xFF, 0xFE, 0xFC, 0xF8, 0xF0, 0xE0, 0xC0, 0x80, 0x01, 0x55],
+        };
+        let n = encode_mag_cal_progress(1, 1, 3, &prog, &mut buf).unwrap();
+        assert_valid_frame(
+            &buf[..n],
+            MSG_ID_MAG_CAL_PROGRESS,
+            CRC_EXTRA_MAG_CAL_PROGRESS,
+        );
+        assert_eq!(buf[1], 27);
+        assert_eq!(decode_mag_cal_progress(&buf[..n]).unwrap(), prog);
+
+        // 尾部 completion_mask 全零时应正确尾零截断并完整解码
+        let prog_trimmed = MagCalProgress {
+            completion_mask: [0u8; 10],
+            ..prog
+        };
+        let n = encode_mag_cal_progress(1, 1, 4, &prog_trimmed, &mut buf).unwrap();
+        assert_valid_frame(
+            &buf[..n],
+            MSG_ID_MAG_CAL_PROGRESS,
+            CRC_EXTRA_MAG_CAL_PROGRESS,
+        );
+        assert_eq!(buf[1], 17);
+        assert_eq!(decode_mag_cal_progress(&buf[..n]).unwrap(), prog_trimmed);
+
+        // 3. MAG_CAL_REPORT (msg 192, CRC_EXTRA=36, 44B base)
+        let rep = MagCalReport {
+            fitness: 14.75,
+            ofs_x: 120.5,
+            ofs_y: -64.25,
+            ofs_z: 240.0,
+            diag_x: 1.02,
+            diag_y: 0.98,
+            diag_z: 1.01,
+            offdiag_x: 0.005,
+            offdiag_y: -0.003,
+            offdiag_z: 0.002,
+            compass_id: 0,
+            cal_mask: 0x01,
+            cal_status: MAG_CAL_SUCCESS,
+            autosaved: 1,
+        };
+        let n = encode_mag_cal_report(1, 1, 5, &rep, &mut buf).unwrap();
+        assert_valid_frame(&buf[..n], MSG_ID_MAG_CAL_REPORT, CRC_EXTRA_MAG_CAL_REPORT);
+        assert_eq!(buf[1], 44);
+        assert_eq!(decode_mag_cal_report(&buf[..n]).unwrap(), rep);
+
+        // autosaved == 0 时尾零截断至 43B 并完整解码
+        let rep_manual = MagCalReport {
+            autosaved: 0,
+            ..rep
+        };
+        let n = encode_mag_cal_report(1, 1, 6, &rep_manual, &mut buf).unwrap();
+        assert_valid_frame(&buf[..n], MSG_ID_MAG_CAL_REPORT, CRC_EXTRA_MAG_CAL_REPORT);
+        assert_eq!(buf[1], 43);
+        assert_eq!(decode_mag_cal_report(&buf[..n]).unwrap(), rep_manual);
+    }
+
+    #[test]
+    fn parse_v04_command_handles_all_calibration_and_motor_test_cmds() {
+        let mut buf = [0u8; 64];
+
+        let decode_cmd = |command: u16, params: [f32; 7], buf: &mut [u8]| -> CommandLong {
+            let n = encode_command_long(255, 190, 1, 1, 1, command, 0, params, buf).unwrap();
+            match decode_gcs_mavlink_v2(&buf[..n]).unwrap() {
+                GcsInboundFrame::CommandLong(c) => c,
+                other => panic!("expected CommandLong, got {other:?}"),
+            }
+        };
+
+        // 1. MAV_CMD_DO_MOTOR_TEST (209)
+        let cmd = decode_cmd(
+            MAV_CMD_DO_MOTOR_TEST,
+            [
+                2.0,
+                MOTOR_TEST_THROTTLE_PERCENT as f32,
+                15.0,
+                3.5,
+                4.0,
+                MOTOR_TEST_ORDER_SEQUENCE as f32,
+                0.0,
+            ],
+            &mut buf,
+        );
+        assert_eq!(
+            parse_v04_command(&cmd),
+            Some(V04Command::MotorTest {
+                motor_seq: 2,
+                throttle_type: MOTOR_TEST_THROTTLE_PERCENT,
+                throttle_val: 15.0,
+                timeout_s: 3.5,
+                motor_count: 4,
+                test_order: MOTOR_TEST_ORDER_SEQUENCE,
+            })
+        );
+
+        // 2. MAV_CMD_PREFLIGHT_CALIBRATION (241): gyro + baro + 6-point accel
+        let cmd = decode_cmd(
+            MAV_CMD_PREFLIGHT_CALIBRATION,
+            [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            &mut buf,
+        );
+        assert_eq!(
+            parse_v04_command(&cmd),
+            Some(V04Command::PreflightCalibration {
+                gyro: true,
+                mag: false,
+                baro: true,
+                accel_6pt: true,
+                accel_simple: false,
+            })
+        );
+
+        // 2b. MAV_CMD_PREFLIGHT_CALIBRATION (241): simple accel (param5=4) & level (param5=2)
+        for p5 in [2.0f32, 4.0f32] {
+            let cmd = decode_cmd(
+                MAV_CMD_PREFLIGHT_CALIBRATION,
+                [0.0, 1.0, 0.0, 0.0, p5, 0.0, 0.0],
+                &mut buf,
+            );
+            assert_eq!(
+                parse_v04_command(&cmd),
+                Some(V04Command::PreflightCalibration {
+                    gyro: false,
+                    mag: true,
+                    baro: false,
+                    accel_6pt: false,
+                    accel_simple: true,
+                })
+            );
+        }
+
+        // 3. MAV_CMD_ACCELCAL_VEHICLE_POS (42429)
+        let cmd = decode_cmd(
+            MAV_CMD_ACCELCAL_VEHICLE_POS,
+            [ACCELCAL_VEHICLE_POS_NOSEDOWN as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &mut buf,
+        );
+        assert_eq!(
+            parse_v04_command(&cmd),
+            Some(V04Command::AccelCalVehiclePos {
+                pos: ACCELCAL_VEHICLE_POS_NOSEDOWN
+            })
+        );
+
+        // 4. MAV_CMD_DO_START_MAG_CAL (42424)
+        let cmd = decode_cmd(
+            MAV_CMD_DO_START_MAG_CAL,
+            [0x03 as f32, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+            &mut buf,
+        );
+        assert_eq!(
+            parse_v04_command(&cmd),
+            Some(V04Command::StartMagCal {
+                mag_mask: 0x03,
+                retry_on_fail: true,
+                autosave: false,
+            })
+        );
+
+        // 5. MAV_CMD_DO_ACCEPT_MAG_CAL (42425)
+        let cmd = decode_cmd(
+            MAV_CMD_DO_ACCEPT_MAG_CAL,
+            [0x01 as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &mut buf,
+        );
+        assert_eq!(
+            parse_v04_command(&cmd),
+            Some(V04Command::AcceptMagCal { mag_mask: 0x01 })
+        );
+
+        // 6. MAV_CMD_DO_CANCEL_MAG_CAL (42426)
+        let cmd = decode_cmd(
+            MAV_CMD_DO_CANCEL_MAG_CAL,
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &mut buf,
+        );
+        assert_eq!(
+            parse_v04_command(&cmd),
+            Some(V04Command::CancelMagCal { mag_mask: 0 })
+        );
+
+        // 7. 非 v0.4 命令（如 ARM_DISARM）返回 None
+        let cmd = decode_cmd(
+            MAV_CMD_COMPONENT_ARM_DISARM,
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &mut buf,
+        );
+        assert_eq!(parse_v04_command(&cmd), None);
+
+        // 8. NaN 参数安全防御（不 panic、合理清零）
+        let cmd = decode_cmd(
+            MAV_CMD_DO_MOTOR_TEST,
+            [1.0, 0.0, f32::NAN, -5.0, f32::NAN, f32::NAN, f32::NAN],
+            &mut buf,
+        );
+        assert_eq!(
+            parse_v04_command(&cmd),
+            Some(V04Command::MotorTest {
+                motor_seq: 1,
+                throttle_type: 0,
+                throttle_val: 0.0,
+                timeout_s: 0.0,
+                motor_count: 0,
+                test_order: 0,
+            })
+        );
     }
 }

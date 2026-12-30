@@ -50,9 +50,10 @@ pub const FRAM_32K_SLOT_A_OFFSET: usize = 0;
 pub const FRAM_32K_SLOT_B_OFFSET: usize = 16_384;
 pub const FRAM_32K_SLOT_SIZE: usize = 16_384;
 
-/// 当前 64 项参数表完整单帧字节数（12B 头 + 64×20B 记录 + 4B CRC32 = 1296B）
+/// 当前 86 项参数表完整单帧字节数（12B 头 + 86×20B 记录 + 4B CRC32 = 1736B）
 pub const CURRENT_FRAME_LEN: usize = HEADER_LEN + crate::PARAM_TABLE.len() * RECORD_LEN + CRC_LEN;
 
+const _: () = assert!(CURRENT_FRAME_LEN == 1736);
 const _: () = assert!(CURRENT_FRAME_LEN <= DEFAULT_SLOT_SIZE);
 const _: () = assert!(CURRENT_FRAME_LEN <= FRAM_32K_SLOT_SIZE);
 
@@ -668,20 +669,22 @@ mod tests {
     }
 
     #[test]
-    fn fram_32k_full_64_param_roundtrip_and_power_loss_recovery() {
+    fn fram_32k_full_86_param_roundtrip_and_power_loss_recovery() {
         let mut fram = MemStorage::<32_768>::new(0xFF);
         let storage = ParamStorage::for_fram_32k();
 
-        assert_eq!(CoreParams::param_count(), 64);
+        assert_eq!(CoreParams::param_count(), 86);
+        assert_eq!(CURRENT_FRAME_LEN, 1736);
         assert_eq!(
             ParamStorage::frame_len(CoreParams::param_count()),
             CURRENT_FRAME_LEN
         );
+        const { assert!(CURRENT_FRAME_LEN < DEFAULT_SLOT_SIZE) };
         const { assert!(CURRENT_FRAME_LEN < FRAM_32K_SLOT_SIZE) };
 
-        // 将全部 64 项参数改写为与默认值不同的合法值
+        // 将全部 86 项参数改写为与默认值不同的合法值
         let mut customized = CoreParams::const_default();
-        let mut expected_ap = [0.0f32; 64];
+        let mut expected_ap = [0.0f32; 86];
         for (idx, meta) in crate::PARAM_TABLE.iter().enumerate() {
             let candidate = if (meta.max - meta.default_ap).abs() > 1e-4 {
                 meta.max
@@ -698,13 +701,13 @@ mod tests {
         assert_eq!(r1.seq, 1);
         assert_eq!(r1.bytes_written, CURRENT_FRAME_LEN);
 
-        // 全量加载并逐一核验全部 64 项参数
+        // 全量加载并逐一核验全部 86 项参数（含 v0.4 传感器校准/电池/安全开关/DShot）
         let mut reloaded = CoreParams::const_default();
         let l1 = storage.load(&mut fram, &mut reloaded).unwrap();
         assert_eq!(l1.slot, SlotId::A);
         assert_eq!(l1.seq, 1);
-        assert_eq!(l1.record_count, 64);
-        assert_eq!(l1.applied, 64);
+        assert_eq!(l1.record_count, 86);
+        assert_eq!(l1.applied, 86);
         assert_eq!(l1.ignored, 0);
 
         for (idx, &want) in expected_ap.iter().enumerate() {
@@ -712,31 +715,37 @@ mod tests {
             let tol = 1e-3 * want.abs().max(1.0);
             assert!(
                 (got - want).abs() <= tol,
-                "FRAM 64-param roundtrip mismatch for {}: got {}, expected {}",
+                "FRAM 86-param roundtrip mismatch for {}: got {}, expected {}",
                 meta.ap_name,
                 got,
                 want
             );
         }
 
-        // 模拟向 Slot B (seq=2) 写入到第 40 项参数中途突发断电
+        // 模拟向 Slot B (seq=2) 写入到第 70 项参数（传感器校准区）中途突发断电
         let mut updated = customized;
         updated.set_ap_by_name("FENCE_RADIUS", 555.0).unwrap();
         updated.set_ap_by_name("Q_TRANSITION_MS", 9000.0).unwrap();
-        fram.arm_power_cut(HEADER_LEN + 40 * RECORD_LEN + 7);
+        updated.set_ap_by_name("INS_ACCOFFS_X", -0.42).unwrap();
+        updated.set_ap_by_name("COMPASS_OFS_Z", 215.5).unwrap();
+        updated.set_ap_by_name("BATT_VOLT_MULT", 18.25).unwrap();
+        updated.set_ap_by_name("BRD_SAFETY_DEFLT", 1.0).unwrap();
+        updated.set_ap_by_name("MOT_PWM_TYPE", 6.0).unwrap();
+        fram.arm_power_cut(HEADER_LEN + 70 * RECORD_LEN + 7);
         assert_eq!(
             storage.save(&mut fram, &updated),
             Err(JournalError::Storage(MemError::PowerLost))
         );
         fram.disarm_power_cut();
 
-        // 重启恢复必须回退至完好的 Slot A (seq=1)，全部 64 项参数零损
+        // 重启恢复必须回退至完好的 Slot A (seq=1)，全部 86 项参数零损
         let mut after_cut = CoreParams::const_default();
         let l2 = storage.load(&mut fram, &mut after_cut).unwrap();
         assert_eq!(l2.slot, SlotId::A);
         assert_eq!(l2.seq, 1);
-        assert_eq!(l2.applied, 64);
+        assert_eq!(l2.applied, 86);
         assert!((after_cut.fence_radius_m - expected_ap[49]).abs() < 1e-3);
+        assert!((after_cut.ins_accoffs_x - expected_ap[64]).abs() < 1e-3);
 
         // 再次完整保存将覆盖损坏的 Slot B 并推进至 seq=2
         let r2 = storage.save(&mut fram, &updated).unwrap();
@@ -747,8 +756,13 @@ mod tests {
         let l3 = storage.load(&mut fram, &mut final_params).unwrap();
         assert_eq!(l3.slot, SlotId::B);
         assert_eq!(l3.seq, 2);
-        assert_eq!(l3.applied, 64);
+        assert_eq!(l3.applied, 86);
         assert!((final_params.fence_radius_m - 555.0).abs() < 1e-3);
         assert!((final_params.q_transition_s - 9.0).abs() < 1e-4);
+        assert!((final_params.ins_accoffs_x - (-0.42)).abs() < 1e-4);
+        assert!((final_params.compass_ofs_z - 215.5).abs() < 1e-3);
+        assert!((final_params.batt_volt_mult - 18.25).abs() < 1e-4);
+        assert!(final_params.brd_safety_deflt);
+        assert_eq!(final_params.mot_pwm_type, 6);
     }
 }
