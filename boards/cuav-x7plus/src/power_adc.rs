@@ -259,19 +259,19 @@ impl<'d> X7PowerAdc<'d> {
     ) -> PowerReadings {
         let raw_batt_v = self
             .adc
-            .blocking_read(&mut self.batt_v_pin, SampleTime::CYCLES64_5);
+            .blocking_read(&mut self.batt_v_pin, SampleTime::CYCLES810_5);
         let raw_batt_i = self
             .adc
-            .blocking_read(&mut self.batt_i_pin, SampleTime::CYCLES64_5);
+            .blocking_read(&mut self.batt_i_pin, SampleTime::CYCLES810_5);
         let raw_vdd_5v = self
             .adc
-            .blocking_read(&mut self.vdd_5v_pin, SampleTime::CYCLES64_5);
+            .blocking_read(&mut self.vdd_5v_pin, SampleTime::CYCLES810_5);
         let raw_vdd_3v3 = self
             .adc
-            .blocking_read(&mut self.vdd_3v3_pin, SampleTime::CYCLES64_5);
+            .blocking_read(&mut self.vdd_3v3_pin, SampleTime::CYCLES810_5);
         let raw_vservo = self
             .adc
-            .blocking_read(&mut self.vservo_pin, SampleTime::CYCLES64_5);
+            .blocking_read(&mut self.vservo_pin, SampleTime::CYCLES810_5);
 
         let v_pa0 = raw_to_volts(raw_batt_v);
         let v_pa1 = raw_to_volts(raw_batt_i);
