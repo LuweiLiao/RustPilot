@@ -180,6 +180,8 @@ enum NotifyLedState {
 const MAV_CMD_DO_SET_MODE: u16 = 176;
 const MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES: u16 = 520;
 const MSG_ID_AUTOPILOT_VERSION_U32: u32 = 148;
+const MAV_CMD_DO_DIGICAM_CONTROL: u16 = 203;
+const MAV_CMD_DO_MOUNT_CONTROL: u16 = 205;
 
 static LED_STATE: AtomicU8 = AtomicU8::new(NotifyLedState::Initializing as u8);
 static FRAM_SAVE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -190,6 +192,7 @@ static TELEM1_PARAM_DUMP: AtomicBool = AtomicBool::new(false);
 static TELEM1_PARAM_IDX: AtomicU16 = AtomicU16::new(u16::MAX);
 static MAG_CAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PENDING_ACCEL_FACE: AtomicU8 = AtomicU8::new(0);
+static CAMERA_TRIGGER_SEQ: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Copy, Clone)]
 struct LogDownloadJob {
@@ -3058,6 +3061,14 @@ async fn handle_gcs_frame(
                             send_ardupilot_banner(sink, sys_id, reply_seq);
                             MAV_RESULT_ACCEPTED
                         } else if command == MAV_CMD_SET_MESSAGE_INTERVAL {
+                            MAV_RESULT_ACCEPTED
+                        } else if command == MAV_CMD_DO_DIGICAM_CONTROL {
+                            if params[0] >= 0.5 {
+                                CAMERA_TRIGGER_SEQ.fetch_add(1, Ordering::Relaxed);
+                                push_statustext(MAV_SEVERITY_INFO, "Camera trigger");
+                            }
+                            MAV_RESULT_ACCEPTED
+                        } else if command == MAV_CMD_DO_MOUNT_CONTROL {
                             MAV_RESULT_ACCEPTED
                         } else if command == MAV_CMD_DO_SET_HOME {
                             let snap = rt_loop::read_snapshot();
