@@ -1,7 +1,8 @@
 //! 原生 ArduPilot DataFlash `.bin` 编码器（纯 `no_std`，零堆分配）。
 //!
 //! 兼容 Mission Planner / PlotJuggler / pymavlink `DFReader` / `replay-bench`，
-//! 覆盖自描述头 `FMT` 以及 `PARM` / `ATT` / `IMU` / `RCOU` / `BARO` / `MAG` / `MSG`。
+//! 覆盖自描述头 `FMT` 以及 `PARM` / `ATT` / `IMU` / `RCOU` / `BARO` / `MAG` / `MSG` /
+//! `GPS` / `MODE` / `EV` / `VIBE` / `XKF1` 共 13 种标准记录格式。
 
 pub const DF_HEAD1: u8 = 0xA3;
 pub const DF_HEAD2: u8 = 0x95;
@@ -14,6 +15,11 @@ pub const DF_MSG_RCOU: u8 = 0x84; // 132: 执行器 PWM 输出记录（长度 19
 pub const DF_MSG_BARO: u8 = 0x85; // 133: 气压计高度/气压/温度记录（长度 21 字节）
 pub const DF_MSG_MAG: u8 = 0x86; // 134: 磁力计三轴磁场记录（长度 17 字节）
 pub const DF_MSG_MSG: u8 = 0x87; // 135: 文本事件消息记录（长度 75 字节）
+pub const DF_MSG_GPS: u8 = 0x88; // 136: GPS 定位记录（长度 38 字节）
+pub const DF_MSG_MODE: u8 = 0x89; // 137: 飞行模式切换记录（长度 13 字节）
+pub const DF_MSG_EV: u8 = 0x8A; // 138: 离散飞行事件记录（长度 12 字节）
+pub const DF_MSG_VIBE: u8 = 0x8B; // 139: IMU 振动与削波统计记录（长度 27 字节）
+pub const DF_MSG_XKF1: u8 = 0x8C; // 140: ESKF 姿态与速度状态记录（长度 35 字节）
 
 pub const DF_LEN_FMT: usize = 89;
 pub const DF_LEN_PARM: usize = 31;
@@ -23,6 +29,21 @@ pub const DF_LEN_RCOU: usize = 19;
 pub const DF_LEN_BARO: usize = 21;
 pub const DF_LEN_MAG: usize = 17;
 pub const DF_LEN_MSG: usize = 75;
+pub const DF_LEN_GPS: usize = 38;
+pub const DF_LEN_MODE: usize = 13;
+pub const DF_LEN_EV: usize = 12;
+pub const DF_LEN_VIBE: usize = 27;
+pub const DF_LEN_XKF1: usize = 35;
+
+/// ArduPilot 标准 `EV` 事件 ID 常量
+pub const DF_EV_ARMED: u8 = 10;
+pub const DF_EV_DISARMED: u8 = 11;
+pub const DF_EV_AUTO_ARMED: u8 = 15;
+pub const DF_EV_LAND_COMPLETE_MAYBE: u8 = 17;
+pub const DF_EV_LAND_COMPLETE: u8 = 18;
+pub const DF_EV_SET_HOME: u8 = 25;
+pub const DF_EV_NOT_LANDED: u8 = 28;
+pub const DF_EV_EKF_ALT_RESET: u8 = 57;
 
 /// DataFlash `FMT` 自描述规格条目
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -91,6 +112,41 @@ pub const DF_STANDARD_FMTS: &[DfFmtSpec] = &[
         name: "MSG",
         format: "QZ",
         columns: "TimeUS,Message",
+    },
+    DfFmtSpec {
+        msg_type: DF_MSG_GPS,
+        msg_len: DF_LEN_GPS as u8,
+        name: "GPS",
+        format: "QBBBfiiiff",
+        columns: "TimeUS,Status,NSats,Fix,HDop,Lat,Lng,Alt,Spd,VZ",
+    },
+    DfFmtSpec {
+        msg_type: DF_MSG_MODE,
+        msg_len: DF_LEN_MODE as u8,
+        name: "MODE",
+        format: "QBB",
+        columns: "TimeUS,Mode,Rsn",
+    },
+    DfFmtSpec {
+        msg_type: DF_MSG_EV,
+        msg_len: DF_LEN_EV as u8,
+        name: "EV",
+        format: "QB",
+        columns: "TimeUS,Id",
+    },
+    DfFmtSpec {
+        msg_type: DF_MSG_VIBE,
+        msg_len: DF_LEN_VIBE as u8,
+        name: "VIBE",
+        format: "QfffI",
+        columns: "TimeUS,VibeX,VibeY,VibeZ,Clip",
+    },
+    DfFmtSpec {
+        msg_type: DF_MSG_XKF1,
+        msg_len: DF_LEN_XKF1 as u8,
+        name: "XKF1",
+        format: "Qffffff",
+        columns: "TimeUS,Roll,Pitch,Yaw,VN,VE,VD",
     },
 ];
 
@@ -277,13 +333,114 @@ pub fn df_encode_msg(time_us: u64, message: &str, out: &mut [u8; DF_LEN_MSG]) {
     copy_ascii_padded(&mut out[11..75], message);
 }
 
+/// 编码一条 `GPS`（格式 `QBBBfiiiff`，总长 3 + 8 + 1 + 1 + 1 + 4 + 4 + 4 + 4 + 4 + 4 = 38 字节）
+#[allow(clippy::too_many_arguments)]
+pub fn df_encode_gps(
+    time_us: u64,
+    status: u8,
+    nsats: u8,
+    fix: u8,
+    hdop: f32,
+    lat_e7: i32,
+    lng_e7: i32,
+    alt_mm: i32,
+    spd_mps: f32,
+    vz_mps: f32,
+    out: &mut [u8; DF_LEN_GPS],
+) {
+    out[0] = DF_HEAD1;
+    out[1] = DF_HEAD2;
+    out[2] = DF_MSG_GPS;
+    out[3..11].copy_from_slice(&time_us.to_le_bytes());
+    out[11] = status;
+    out[12] = nsats;
+    out[13] = fix;
+    out[14..18].copy_from_slice(&hdop.to_le_bytes());
+    out[18..22].copy_from_slice(&lat_e7.to_le_bytes());
+    out[22..26].copy_from_slice(&lng_e7.to_le_bytes());
+    out[26..30].copy_from_slice(&alt_mm.to_le_bytes());
+    out[30..34].copy_from_slice(&spd_mps.to_le_bytes());
+    out[34..38].copy_from_slice(&vz_mps.to_le_bytes());
+}
+
+/// 编码一条 `MODE`（格式 `QBB`，总长 3 + 8 + 1 + 1 = 13 字节）
+pub fn df_encode_mode(time_us: u64, mode: u8, reason: u8, out: &mut [u8; DF_LEN_MODE]) {
+    out[0] = DF_HEAD1;
+    out[1] = DF_HEAD2;
+    out[2] = DF_MSG_MODE;
+    out[3..11].copy_from_slice(&time_us.to_le_bytes());
+    out[11] = mode;
+    out[12] = reason;
+}
+
+/// 编码一条 `EV`（格式 `QB`，总长 3 + 8 + 1 = 12 字节）
+pub fn df_encode_ev(time_us: u64, id: u8, out: &mut [u8; DF_LEN_EV]) {
+    out[0] = DF_HEAD1;
+    out[1] = DF_HEAD2;
+    out[2] = DF_MSG_EV;
+    out[3..11].copy_from_slice(&time_us.to_le_bytes());
+    out[11] = id;
+}
+
+/// 编码一条 `VIBE`（格式 `QfffI`，总长 3 + 8 + 12 + 4 = 27 字节）
+pub fn df_encode_vibe(
+    time_us: u64,
+    vibe_x: f32,
+    vibe_y: f32,
+    vibe_z: f32,
+    clip: u32,
+    out: &mut [u8; DF_LEN_VIBE],
+) {
+    out[0] = DF_HEAD1;
+    out[1] = DF_HEAD2;
+    out[2] = DF_MSG_VIBE;
+    out[3..11].copy_from_slice(&time_us.to_le_bytes());
+    out[11..15].copy_from_slice(&vibe_x.to_le_bytes());
+    out[15..19].copy_from_slice(&vibe_y.to_le_bytes());
+    out[19..23].copy_from_slice(&vibe_z.to_le_bytes());
+    out[23..27].copy_from_slice(&clip.to_le_bytes());
+}
+
+/// 编码一条 `XKF1`（格式 `Qffffff`，姿态单位度、NED 速度单位 m/s，总长 3 + 8 + 24 = 35 字节）
+#[allow(clippy::too_many_arguments)]
+pub fn df_encode_xkf1(
+    time_us: u64,
+    roll_deg: f32,
+    pitch_deg: f32,
+    yaw_deg: f32,
+    vn_mps: f32,
+    ve_mps: f32,
+    vd_mps: f32,
+    out: &mut [u8; DF_LEN_XKF1],
+) {
+    out[0] = DF_HEAD1;
+    out[1] = DF_HEAD2;
+    out[2] = DF_MSG_XKF1;
+    out[3..11].copy_from_slice(&time_us.to_le_bytes());
+    out[11..15].copy_from_slice(&roll_deg.to_le_bytes());
+    out[15..19].copy_from_slice(&pitch_deg.to_le_bytes());
+    out[19..23].copy_from_slice(&yaw_deg.to_le_bytes());
+    out[23..27].copy_from_slice(&vn_mps.to_le_bytes());
+    out[27..31].copy_from_slice(&ve_mps.to_le_bytes());
+    out[31..35].copy_from_slice(&vd_mps.to_le_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn all_standard_fmt_specs_match_declared_lengths() {
+        assert_eq!(DF_STANDARD_FMTS.len(), 13);
+        let mut seen = [false; 256];
         for spec in DF_STANDARD_FMTS {
+            assert!(
+                !seen[spec.msg_type as usize],
+                "duplicate DF msg_type {} for {}",
+                spec.msg_type,
+                spec.name
+            );
+            seen[spec.msg_type as usize] = true;
             assert_eq!(
                 df_format_total_len(spec.format),
                 Some(spec.msg_len as usize),
@@ -335,5 +492,55 @@ mod tests {
         assert_eq!(u64::from_le_bytes(msg[3..11].try_into().unwrap()), 400_000);
         assert_eq!(&msg[11..29], b"RustPilot X7+ Boot");
         assert_eq!(msg[29], 0);
+
+        let mut gps = [0u8; DF_LEN_GPS];
+        df_encode_gps(
+            500_000,
+            3,
+            15,
+            3,
+            0.85,
+            312_304_160,
+            1_214_737_010,
+            45_600,
+            6.25,
+            -0.4,
+            &mut gps,
+        );
+        assert_eq!(&gps[0..3], &[DF_HEAD1, DF_HEAD2, DF_MSG_GPS]);
+        assert_eq!(u64::from_le_bytes(gps[3..11].try_into().unwrap()), 500_000);
+        assert_eq!((gps[11], gps[12], gps[13]), (3, 15, 3));
+        assert!((f32::from_le_bytes(gps[14..18].try_into().unwrap()) - 0.85).abs() < 1e-6);
+        assert_eq!(i32::from_le_bytes(gps[18..22].try_into().unwrap()), 312_304_160);
+        assert_eq!(i32::from_le_bytes(gps[22..26].try_into().unwrap()), 1_214_737_010);
+        assert_eq!(i32::from_le_bytes(gps[26..30].try_into().unwrap()), 45_600);
+        assert!((f32::from_le_bytes(gps[30..34].try_into().unwrap()) - 6.25).abs() < 1e-6);
+        assert!((f32::from_le_bytes(gps[34..38].try_into().unwrap()) - (-0.4)).abs() < 1e-6);
+
+        let mut mode = [0u8; DF_LEN_MODE];
+        df_encode_mode(600_000, 5, 1, &mut mode);
+        assert_eq!(&mode[0..3], &[DF_HEAD1, DF_HEAD2, DF_MSG_MODE]);
+        assert_eq!(u64::from_le_bytes(mode[3..11].try_into().unwrap()), 600_000);
+        assert_eq!((mode[11], mode[12]), (5, 1));
+
+        let mut ev = [0u8; DF_LEN_EV];
+        df_encode_ev(700_000, DF_EV_ARMED, &mut ev);
+        assert_eq!(&ev[0..3], &[DF_HEAD1, DF_HEAD2, DF_MSG_EV]);
+        assert_eq!(u64::from_le_bytes(ev[3..11].try_into().unwrap()), 700_000);
+        assert_eq!(ev[11], DF_EV_ARMED);
+
+        let mut vibe = [0u8; DF_LEN_VIBE];
+        df_encode_vibe(800_000, 4.2, 3.8, 6.1, 12, &mut vibe);
+        assert_eq!(&vibe[0..3], &[DF_HEAD1, DF_HEAD2, DF_MSG_VIBE]);
+        assert!((f32::from_le_bytes(vibe[11..15].try_into().unwrap()) - 4.2).abs() < 1e-5);
+        assert!((f32::from_le_bytes(vibe[19..23].try_into().unwrap()) - 6.1).abs() < 1e-5);
+        assert_eq!(u32::from_le_bytes(vibe[23..27].try_into().unwrap()), 12);
+
+        let mut xkf1 = [0u8; DF_LEN_XKF1];
+        df_encode_xkf1(900_000, 1.5, -2.5, 180.0, 3.0, -1.2, 0.25, &mut xkf1);
+        assert_eq!(&xkf1[0..3], &[DF_HEAD1, DF_HEAD2, DF_MSG_XKF1]);
+        assert!((f32::from_le_bytes(xkf1[11..15].try_into().unwrap()) - 1.5).abs() < 1e-6);
+        assert!((f32::from_le_bytes(xkf1[19..23].try_into().unwrap()) - 180.0).abs() < 1e-5);
+        assert!((f32::from_le_bytes(xkf1[31..35].try_into().unwrap()) - 0.25).abs() < 1e-6);
     }
 }

@@ -5,23 +5,83 @@
 //! 1. 标准 MAVLink v2 封包/解包（含 X.25 CRC-16/MCRF4XX、CRC_EXTRA 与尾零截断）
 //! 2. 扩展 MAVLink v2 遥测/命令/文件传输（`SYS_STATUS` / `SCALED_IMU` / `SCALED_PRESSURE` /
 //!    `SERVO_OUTPUT_RAW` / `STATUSTEXT` / `COMMAND_LONG` / `COMMAND_ACK` / `FILE_TRANSFER_PROTOCOL`）
-//! 3. 纯 `no_std` MAVFTP 服务端状态机（`mavftp`）
-//! 4. 原生 ArduPilot DataFlash `.bin` 自描述黑匣子编码器（`FMT`/`PARM`/`ATT`/`IMU`/`RCOU`/`BARO`/`MAG`/`MSG`）
+//! 3. 完整 ArduPilot/QGC 地面站协议扩展（`mavlink_gcs`：`AUTOPILOT_VERSION` / `GLOBAL_POSITION_INT` /
+//!    `VFR_HUD` / `GPS_RAW_INT` / `RC_CHANNELS` / `EKF_STATUS_REPORT` / `SET_MODE` /
+//!    `PARAM_REQUEST_READ` / Mission v2 INT 航点协议）
+//! 4. 纯 `no_std` MAVFTP 服务端状态机（`mavftp`）
+//! 5. 纯 `no_std` MSP DisplayPort OSD 渲染器（`osd`：兼容 DJI O3 / Walksnail / HDZero）
+//! 6. 原生 ArduPilot DataFlash `.bin` 自描述黑匣子编码器（`FMT`/`PARM`/`ATT`/`IMU`/`RCOU`/`BARO`/`MAG`/`MSG`/`GPS`/`MODE`/`EV`/`VIBE`/`XKF1`）
 
 pub mod dataflash;
 pub mod mavftp;
 pub mod mavlink_ext;
+pub mod mavlink_gcs;
+pub mod osd;
 
 use rp_params::CoreParams;
 use rp_vehicles::{to_ardupilot_custom_mode, FlightMode, VehicleClass};
 
 // 向后兼容重导出全部 DataFlash 常量与函数
 pub use dataflash::{
-    df_encode_att, df_encode_baro, df_encode_fmt, df_encode_fmt_spec, df_encode_imu, df_encode_mag,
-    df_encode_msg, df_encode_parm, df_encode_rcou, df_format_char_size, df_format_total_len,
-    DfFmtSpec, DF_HEAD1, DF_HEAD2, DF_LEN_ATT, DF_LEN_BARO, DF_LEN_FMT, DF_LEN_IMU, DF_LEN_MAG,
-    DF_LEN_MSG, DF_LEN_PARM, DF_LEN_RCOU, DF_MSG_ATT, DF_MSG_BARO, DF_MSG_FMT, DF_MSG_IMU,
-    DF_MSG_MAG, DF_MSG_MSG, DF_MSG_PARM, DF_MSG_RCOU, DF_STANDARD_FMTS,
+    df_encode_att, df_encode_baro, df_encode_ev, df_encode_fmt, df_encode_fmt_spec, df_encode_gps,
+    df_encode_imu, df_encode_mag, df_encode_mode, df_encode_msg, df_encode_parm, df_encode_rcou,
+    df_encode_vibe, df_encode_xkf1, df_format_char_size, df_format_total_len, DfFmtSpec,
+    DF_EV_ARMED, DF_EV_AUTO_ARMED, DF_EV_DISARMED, DF_EV_EKF_ALT_RESET, DF_EV_LAND_COMPLETE,
+    DF_EV_LAND_COMPLETE_MAYBE, DF_EV_NOT_LANDED, DF_EV_SET_HOME, DF_HEAD1, DF_HEAD2, DF_LEN_ATT,
+    DF_LEN_BARO, DF_LEN_EV, DF_LEN_FMT, DF_LEN_GPS, DF_LEN_IMU, DF_LEN_MAG, DF_LEN_MODE,
+    DF_LEN_MSG, DF_LEN_PARM, DF_LEN_RCOU, DF_LEN_VIBE, DF_LEN_XKF1, DF_MSG_ATT, DF_MSG_BARO,
+    DF_MSG_EV, DF_MSG_FMT, DF_MSG_GPS, DF_MSG_IMU, DF_MSG_MAG, DF_MSG_MODE, DF_MSG_MSG,
+    DF_MSG_PARM, DF_MSG_RCOU, DF_MSG_VIBE, DF_MSG_XKF1, DF_STANDARD_FMTS,
+};
+
+// 重导出完整 GCS MAVLink v2 协议扩展与 MSP DisplayPort OSD 渲染器
+pub use mavlink_gcs::{
+    decode_autopilot_version, decode_ekf_status_report, decode_gcs_mavlink_v2,
+    decode_global_position_int, decode_gps_raw_int, decode_mission_ack, decode_mission_clear_all,
+    decode_mission_count, decode_mission_current, decode_mission_item_int,
+    decode_mission_request_int, decode_mission_request_list, decode_param_request_read,
+    decode_rc_channels, decode_set_mode, decode_vfr_hud, encode_autopilot_version,
+    encode_ekf_status_report, encode_global_position_int, encode_gps_raw_int, encode_mission_ack,
+    encode_mission_clear_all, encode_mission_count, encode_mission_current,
+    encode_mission_item_int, encode_mission_request_int, encode_mission_request_list,
+    encode_param_request_read, encode_rc_channels, encode_set_mode, encode_vfr_hud,
+    AutopilotVersion, EkfStatusReport, GcsInboundFrame, GlobalPositionInt, GpsRawInt, MissionAck,
+    MissionClearAll, MissionCount, MissionItemInt, MissionRequestInt, MissionRequestList,
+    ParamRequestRead, RcChannels, SetMode, VfrHud, CRC_EXTRA_AUTOPILOT_VERSION,
+    CRC_EXTRA_EKF_STATUS_REPORT, CRC_EXTRA_GLOBAL_POSITION_INT, CRC_EXTRA_GPS_RAW_INT,
+    CRC_EXTRA_MISSION_ACK, CRC_EXTRA_MISSION_CLEAR_ALL, CRC_EXTRA_MISSION_COUNT,
+    CRC_EXTRA_MISSION_CURRENT, CRC_EXTRA_MISSION_ITEM_INT, CRC_EXTRA_MISSION_REQUEST_INT,
+    CRC_EXTRA_MISSION_REQUEST_LIST, CRC_EXTRA_PARAM_REQUEST_READ, CRC_EXTRA_RC_CHANNELS,
+    CRC_EXTRA_SET_MODE, CRC_EXTRA_VFR_HUD, EKF_ATTITUDE, EKF_CONST_POS_MODE, EKF_POS_HORIZ_ABS,
+    EKF_POS_HORIZ_REL, EKF_POS_VERT_ABS, EKF_POS_VERT_AGL, EKF_PRED_POS_HORIZ_ABS,
+    EKF_PRED_POS_HORIZ_REL, EKF_UNINITIALIZED, EKF_VELOCITY_HORIZ, EKF_VELOCITY_VERT,
+    GPS_FIX_TYPE_2D_FIX, GPS_FIX_TYPE_3D_FIX, GPS_FIX_TYPE_DGPS, GPS_FIX_TYPE_NO_FIX,
+    GPS_FIX_TYPE_NO_GPS, GPS_FIX_TYPE_RTK_FIXED, GPS_FIX_TYPE_RTK_FLOAT, MAV_MISSION_ACCEPTED,
+    MAV_MISSION_DENIED, MAV_MISSION_ERROR, MAV_MISSION_INVALID, MAV_MISSION_INVALID_SEQUENCE,
+    MAV_MISSION_NO_SPACE, MAV_MISSION_OPERATION_CANCELLED, MAV_MISSION_TYPE_ALL,
+    MAV_MISSION_TYPE_FENCE, MAV_MISSION_TYPE_MISSION, MAV_MISSION_TYPE_RALLY,
+    MAV_MISSION_UNSUPPORTED, MAV_MISSION_UNSUPPORTED_FRAME, MAV_PROTOCOL_CAPABILITY_COMMAND_INT,
+    MAV_PROTOCOL_CAPABILITY_COMPASS_CALIBRATION, MAV_PROTOCOL_CAPABILITY_FTP,
+    MAV_PROTOCOL_CAPABILITY_MAVLINK2, MAV_PROTOCOL_CAPABILITY_MISSION_FLOAT,
+    MAV_PROTOCOL_CAPABILITY_MISSION_INT, MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE,
+    MAV_PROTOCOL_CAPABILITY_PARAM_FLOAT, MAV_PROTOCOL_CAPABILITY_SET_ATTITUDE_TARGET,
+    MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_GLOBAL_INT,
+    MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED, MAV_PROTOCOL_CAPABILITY_TERRAIN,
+    MSG_ID_AUTOPILOT_VERSION, MSG_ID_EKF_STATUS_REPORT, MSG_ID_GLOBAL_POSITION_INT,
+    MSG_ID_GPS_RAW_INT, MSG_ID_MISSION_ACK, MSG_ID_MISSION_CLEAR_ALL, MSG_ID_MISSION_COUNT,
+    MSG_ID_MISSION_CURRENT, MSG_ID_MISSION_ITEM_INT, MSG_ID_MISSION_REQUEST_INT,
+    MSG_ID_MISSION_REQUEST_LIST, MSG_ID_PARAM_REQUEST_READ, MSG_ID_RC_CHANNELS, MSG_ID_SET_MODE,
+    MSG_ID_VFR_HUD, RUSTPILOT_CAPABILITIES,
+};
+
+pub use osd::{
+    encode_dp_clear_screen, encode_dp_draw_screen, encode_dp_heartbeat, encode_dp_options,
+    encode_dp_release, encode_dp_write_string, encode_msp_v1_frame, msp_v1_checksum,
+    render_displayport_frame, OsdCanvas, OsdTelemetry, DP_ATTR_BLINK, DP_ATTR_NORMAL,
+    DP_OPTION_HD_30X16, DP_OPTION_HD_50X18, DP_OPTION_HD_60X22, DP_OPTION_SD_30X16,
+    DP_SUBCMD_CLEAR_SCREEN, DP_SUBCMD_DRAW_SCREEN, DP_SUBCMD_HEARTBEAT, DP_SUBCMD_OPTIONS,
+    DP_SUBCMD_RELEASE, DP_SUBCMD_WRITE_STRING, MSP_DISPLAYPORT, MSP_V1_HEADER, OSD_DEFAULT_COLS,
+    OSD_DEFAULT_ROWS,
 };
 
 // 重导出扩展 MAVLink v2 常用项

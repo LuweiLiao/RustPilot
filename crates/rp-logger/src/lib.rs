@@ -4,8 +4,8 @@
 //! RustPilot 无锁高频黑匣子日志聚合器（纯 `no_std`，零堆分配）。
 //!
 //! 职责：
-//! - 将硬实时域产出的 `ATT` / `IMU` / `BARO` / `MAG` / `RCOU` / `PARM` / `MSG` 编码为标准
-//!   ArduPilot DataFlash `.bin` 字节流
+//! - 将硬实时域产出的 `ATT` / `IMU` / `BARO` / `MAG` / `RCOU` / `PARM` / `MSG` /
+//!   `GPS` / `MODE` / `EV` / `VIBE` / `XKF1` 编码为标准 ArduPilot DataFlash `.bin` 字节流
 //! - 缓存至固定大小环形块缓冲区，满块后由低优先级异步任务（或双核 M4）刷盘，绝不阻塞控制环
 //! - 通过 [`BlackboxStore`] 提供 SDMMC 512B 扇区刷盘 + 片上 RAM 回退 MAVFTP 虚拟文件系统视图
 

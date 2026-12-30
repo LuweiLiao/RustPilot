@@ -12,9 +12,11 @@
 use core::fmt;
 
 use rp_ap_compat::dataflash::{
-    df_encode_att, df_encode_baro, df_encode_fmt_spec, df_encode_imu, df_encode_mag, df_encode_msg,
-    df_encode_parm, df_encode_rcou, DF_LEN_ATT, DF_LEN_BARO, DF_LEN_FMT, DF_LEN_IMU, DF_LEN_MAG,
-    DF_LEN_MSG, DF_LEN_PARM, DF_LEN_RCOU, DF_STANDARD_FMTS,
+    df_encode_att, df_encode_baro, df_encode_ev, df_encode_fmt_spec, df_encode_gps, df_encode_imu,
+    df_encode_mag, df_encode_mode, df_encode_msg, df_encode_parm, df_encode_rcou, df_encode_vibe,
+    df_encode_xkf1, DF_LEN_ATT, DF_LEN_BARO, DF_LEN_EV, DF_LEN_FMT, DF_LEN_GPS, DF_LEN_IMU,
+    DF_LEN_MAG, DF_LEN_MODE, DF_LEN_MSG, DF_LEN_PARM, DF_LEN_RCOU, DF_LEN_VIBE, DF_LEN_XKF1,
+    DF_STANDARD_FMTS,
 };
 use rp_ap_compat::mavftp::{DirEntry, FtpError, VirtualFs};
 use rp_params::{crc32_ieee, CoreParams};
@@ -32,21 +34,6 @@ const HANDLE_BOARD_TXT: u16 = 2;
 
 const DEFAULT_BOARD_INFO: &[u8] =
     b"RustPilot Blackbox VirtualFS\nBoard: CUAV-X7Plus (STM32H743)\nLogFormat: ArduPilot DataFlash .bin\n";
-
-const fn make_default_board_info() -> ([u8; BOARD_INFO_CAP], usize) {
-    let mut buf = [0u8; BOARD_INFO_CAP];
-    let mut i = 0usize;
-    let n = if DEFAULT_BOARD_INFO.len() < BOARD_INFO_CAP {
-        DEFAULT_BOARD_INFO.len()
-    } else {
-        BOARD_INFO_CAP
-    };
-    while i < n {
-        buf[i] = DEFAULT_BOARD_INFO[i];
-        i += 1;
-    }
-    (buf, n)
-}
 
 /// 双模式黑匣子存储（SDMMC 512B 扇区刷盘 + 片上 RAM 回退 MAVFTP `.bin` 视图）
 #[derive(Clone)]
@@ -80,16 +67,15 @@ impl<const RAM_CAP: usize> Default for BlackboxStore<RAM_CAP> {
 }
 
 impl<const RAM_CAP: usize> BlackboxStore<RAM_CAP> {
-    /// 常量构造函数（可直接置于 `static Mutex<..., BlackboxStore<32768>>` 静态内存）
+    /// 常量构造函数（全零初始化，确保 `static BLACKBOX` 落入 `.bss` 而非 `.data`，节省 37 KB MCU Flash）
     pub const fn new() -> Self {
-        let (board_info, board_info_len) = make_default_board_info();
         Self {
             sd_stage: DataFlashRing::new(),
             ram_buf: [0u8; RAM_CAP],
             ram_len: 0,
             ram_dropped_bytes: 0,
-            board_info,
-            board_info_len,
+            board_info: [0u8; BOARD_INFO_CAP],
+            board_info_len: 0,
             total_records: 0,
         }
     }
@@ -103,9 +89,13 @@ impl<const RAM_CAP: usize> BlackboxStore<RAM_CAP> {
         self.board_info_len = n;
     }
 
-    /// 返回 `/SYS/BOARD.TXT` 当前内容
+    /// 返回 `/SYS/BOARD.TXT` 当前内容（若未显式设置，则返回只读常量默认诊断文本）
     pub fn board_info_bytes(&self) -> &[u8] {
-        &self.board_info[..self.board_info_len]
+        if self.board_info_len == 0 {
+            DEFAULT_BOARD_INFO
+        } else {
+            &self.board_info[..self.board_info_len]
+        }
     }
 
     /// 写入标准 ArduPilot DataFlash 开机头（全量 `FMT` 表 + 全量 `PARM` + 启动 `MSG`）
@@ -233,6 +223,77 @@ impl<const RAM_CAP: usize> BlackboxStore<RAM_CAP> {
         self.push_record(&rec)
     }
 
+    /// 记录 `GPS`（格式 `QBBBfiiiff`，定位状态、星数、Fix、HDOP、degE7 经纬度、mm 高度、地速与垂速）
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_gps(
+        &mut self,
+        time_us: u64,
+        status: u8,
+        nsats: u8,
+        fix: u8,
+        hdop: f32,
+        lat_e7: i32,
+        lng_e7: i32,
+        alt_mm: i32,
+        spd_mps: f32,
+        vz_mps: f32,
+    ) -> bool {
+        let mut rec = [0u8; DF_LEN_GPS];
+        df_encode_gps(
+            time_us, status, nsats, fix, hdop, lat_e7, lng_e7, alt_mm, spd_mps, vz_mps, &mut rec,
+        );
+        self.push_record(&rec)
+    }
+
+    /// 记录 `MODE`（格式 `QBB`，飞行模式与切换原因）
+    pub fn log_mode(&mut self, time_us: u64, mode: u8, reason: u8) -> bool {
+        let mut rec = [0u8; DF_LEN_MODE];
+        df_encode_mode(time_us, mode, reason, &mut rec);
+        self.push_record(&rec)
+    }
+
+    /// 记录 `EV`（格式 `QB`，离散飞行事件 ID）
+    pub fn log_ev(&mut self, time_us: u64, id: u8) -> bool {
+        let mut rec = [0u8; DF_LEN_EV];
+        df_encode_ev(time_us, id, &mut rec);
+        self.push_record(&rec)
+    }
+
+    /// 记录 `VIBE`（格式 `QfffI`，三轴振动加速度 m/s² 与削波计数）
+    pub fn log_vibe(&mut self, time_us: u64, vibe_mps2: [f32; 3], clip: u32) -> bool {
+        let mut rec = [0u8; DF_LEN_VIBE];
+        df_encode_vibe(
+            time_us,
+            vibe_mps2[0],
+            vibe_mps2[1],
+            vibe_mps2[2],
+            clip,
+            &mut rec,
+        );
+        self.push_record(&rec)
+    }
+
+    /// 记录 `XKF1`（格式 `Qffffff`，ESKF 欧拉角 deg 与 NED 速度 m/s）
+    pub fn log_xkf1(
+        &mut self,
+        time_us: u64,
+        rpy_deg: [f32; 3],
+        vel_ned_mps: [f32; 3],
+    ) -> bool {
+        let mut rec = [0u8; DF_LEN_XKF1];
+        df_encode_xkf1(
+            time_us,
+            rpy_deg[0],
+            rpy_deg[1],
+            rpy_deg[2],
+            vel_ned_mps[0],
+            vel_ned_mps[1],
+            vel_ned_mps[2],
+            &mut rec,
+        );
+        self.push_record(&rec)
+    }
+
     /// 从 SDMMC 暂存环中弹出一个完整 512 字节扇区供异步落盘。
     ///
     /// 若待刷数据不足 512 字节，返回 `false` 且不消耗缓冲。
@@ -310,7 +371,10 @@ impl<const RAM_CAP: usize> VirtualFs for BlackboxStore<RAM_CAP> {
                 _ => Ok(None),
             },
             "/SYS" | "SYS" => match index {
-                0 => Ok(Some(DirEntry::file("BOARD.TXT", self.board_info_len as u32))),
+                0 => Ok(Some(DirEntry::file(
+                    "BOARD.TXT",
+                    self.board_info_bytes().len() as u32,
+                ))),
                 _ => Ok(None),
             },
             _ => Err(FtpError::FileNotFound),
@@ -323,7 +387,7 @@ impl<const RAM_CAP: usize> VirtualFs for BlackboxStore<RAM_CAP> {
                 Ok((HANDLE_LOG_BIN, self.ram_len as u32))
             }
             "/SYS/BOARD.TXT" | "SYS/BOARD.TXT" => {
-                Ok((HANDLE_BOARD_TXT, self.board_info_len as u32))
+                Ok((HANDLE_BOARD_TXT, self.board_info_bytes().len() as u32))
             }
             _ => Err(FtpError::FileNotFound),
         }
@@ -332,7 +396,7 @@ impl<const RAM_CAP: usize> VirtualFs for BlackboxStore<RAM_CAP> {
     fn read_file(&self, handle: u16, offset: u32, dst: &mut [u8]) -> Result<usize, FtpError> {
         let src: &[u8] = match handle {
             HANDLE_LOG_BIN => &self.ram_buf[..self.ram_len],
-            HANDLE_BOARD_TXT => &self.board_info[..self.board_info_len],
+            HANDLE_BOARD_TXT => self.board_info_bytes(),
             _ => return Err(FtpError::InvalidSession),
         };
         let off = offset as usize;
@@ -349,9 +413,7 @@ impl<const RAM_CAP: usize> VirtualFs for BlackboxStore<RAM_CAP> {
             "/LOGS/00000001.BIN" | "LOGS/00000001.BIN" => {
                 Ok(crc32_ieee(&self.ram_buf[..self.ram_len]))
             }
-            "/SYS/BOARD.TXT" | "SYS/BOARD.TXT" => {
-                Ok(crc32_ieee(&self.board_info[..self.board_info_len]))
-            }
+            "/SYS/BOARD.TXT" | "SYS/BOARD.TXT" => Ok(crc32_ieee(self.board_info_bytes())),
             _ => Err(FtpError::FileNotFound),
         }
     }
@@ -373,27 +435,49 @@ mod tests {
         bb.set_board_info("CUAV-X7Plus | STM32H743 @ 480MHz | SD=RamOnly\n");
         bb.write_boot_header(&CoreParams::default(), "RustPilot: Boot Ready");
 
-        // 写入多类传感器与控制记录，确保总量超过 2 个 512B 扇区
-        let pwm = [1500u16; 16];
-        for i in 0..20u64 {
-            let t = (i + 1) * 20_000;
-            assert!(bb.log_imu(t, [0.01, -0.02, 0.03], [0.0, 0.0, -9.80665], 0));
-            assert!(bb.log_baro(t, 12.3, 101_280.0, 2750));
-            assert!(bb.log_mag(t, [210, -40, 425]));
-            assert!(bb.log_att(t, 0.0, 0.5, 0.0, -0.4, 0.0, 12.0));
-            assert!(bb.log_rcou(t, &pwm));
-        }
-        assert!(bb.ram_used_bytes() > 2500);
-        assert_eq!(bb.ram_dropped_bytes(), 0);
-
-        // 1. 验证 512B 扇区连续刷出，首块字节与 RAM 视图完全一致且以 0xA3 0x95 0x80 开头
-        let mut drained = [0u8; 4096];
+        // 写入多类传感器与控制记录（含新增 GPS/MODE/EV/VIBE/XKF1），并模拟异步任务按 512B 扇区边写边刷
+        let mut drained = [0u8; 8192];
         let mut drained_len = 0usize;
         let mut sector = [0u8; 512];
         while bb.drain_block_512(&mut sector) {
             drained[drained_len..drained_len + 512].copy_from_slice(&sector);
             drained_len += 512;
         }
+
+        let pwm = [1500u16; 16];
+        for i in 0..8u64 {
+            let t = (i + 1) * 20_000;
+            assert!(bb.log_imu(t, [0.01, -0.02, 0.03], [0.0, 0.0, -9.80665], 0));
+            assert!(bb.log_baro(t, 12.3, 101_280.0, 2750));
+            assert!(bb.log_mag(t, [210, -40, 425]));
+            assert!(bb.log_att(t, 0.0, 0.5, 0.0, -0.4, 0.0, 12.0));
+            assert!(bb.log_rcou(t, &pwm));
+            assert!(bb.log_gps(
+                t,
+                3,
+                14,
+                3,
+                0.9,
+                312_304_160,
+                1_214_737_010,
+                25_000,
+                3.2,
+                -0.1
+            ));
+            assert!(bb.log_mode(t, 5, 1));
+            assert!(bb.log_ev(t, 10));
+            assert!(bb.log_vibe(t, [3.1, 2.8, 5.4], 0));
+            assert!(bb.log_xkf1(t, [0.5, -0.4, 12.0], [1.2, -0.3, 0.05]));
+            while bb.drain_block_512(&mut sector) {
+                drained[drained_len..drained_len + 512].copy_from_slice(&sector);
+                drained_len += 512;
+            }
+        }
+        assert!(bb.ram_used_bytes() > 2500);
+        assert_eq!(bb.ram_dropped_bytes(), 0);
+        assert_eq!(bb.sd_dropped_bytes(), 0);
+
+        // 1. 验证 512B 扇区连续刷出，首块字节与 RAM 视图完全一致且以 0xA3 0x95 0x80 开头
         assert!(drained_len >= 2048);
         assert_eq!(&drained[0..3], &[DF_HEAD1, DF_HEAD2, DF_MSG_FMT]);
         assert_eq!(&drained[..drained_len], &bb.ram_bytes()[..drained_len]);
@@ -458,14 +542,16 @@ mod tests {
         let remote_crc = u32::from_le_bytes(r.data[0..4].try_into().unwrap());
         assert_eq!(remote_crc, crc32_ieee(&downloaded[..offset]));
 
-        // 4. 按 DataFlash FMT 表逐帧遍历整个下载的 .bin，验证所有帧头与长度零错位
+        // 4. 按 DataFlash FMT 表逐帧遍历整个下载的 .bin，验证所有 13 种帧头与长度零错位
         let mut lengths = [0usize; 256];
+        let mut counts = [0usize; 256];
         let mut pos = 0usize;
         let mut frame_count = 0usize;
         while pos < offset {
             assert_eq!(downloaded[pos], DF_HEAD1, "bad magic1 at offset {pos}");
             assert_eq!(downloaded[pos + 1], DF_HEAD2, "bad magic2 at offset {pos}");
             let msg_type = downloaded[pos + 2];
+            counts[msg_type as usize] += 1;
             if msg_type == DF_MSG_FMT {
                 let decl_type = downloaded[pos + 3] as usize;
                 let decl_len = downloaded[pos + 4] as usize;
@@ -480,6 +566,14 @@ mod tests {
         }
         assert_eq!(pos, offset);
         assert!(frame_count > 100);
+        assert_eq!(counts[DF_MSG_FMT as usize], DF_STANDARD_FMTS.len());
+        for spec in DF_STANDARD_FMTS {
+            assert!(
+                counts[spec.msg_type as usize] > 0,
+                "expected at least one {} record in downloaded .bin",
+                spec.name
+            );
+        }
 
         // 5. 关闭会话并验证 /SYS/BOARD.TXT 可读
         let r = ftp.handle_packet(
@@ -511,22 +605,61 @@ mod tests {
 
     #[test]
     fn ram_view_stops_cleanly_at_record_boundary_when_full() {
-        let mut bb: BlackboxStore<1600> = BlackboxStore::new();
+        const CAP: usize = 4096;
+        let mut bb: BlackboxStore<CAP> = BlackboxStore::new();
         bb.write_boot_header(&CoreParams::default(), "Boot");
-        // 开机头占 8*89 + 20*31 + 75 = 1407 字节，剩余 193 字节
-        assert_eq!(bb.ram_used_bytes(), 1407);
+        // 开机头占 13*89 + param_count*31 + 75 字节
+        let boot_len =
+            DF_STANDARD_FMTS.len() * DF_LEN_FMT + CoreParams::param_count() * DF_LEN_PARM + DF_LEN_MSG;
+        assert!(boot_len + DF_LEN_IMU * 2 < CAP);
+        assert_eq!(bb.ram_used_bytes(), boot_len);
         assert_eq!(bb.ram_dropped_bytes(), 0);
 
-        // 写入 10 条 39B IMU 记录：前 4 条落入 RAM (4*39=156, 总 1563 <= 1600)，后 6 条在 RAM 丢弃但仍进入 SD 暂存环
+        let expected_fit = (CAP - boot_len) / DF_LEN_IMU;
+        let overflow_recs = 6usize;
+        let total_writes = expected_fit + overflow_recs;
+
+        // 先把开机头从 SD 暂存环刷出，再写入 total_writes 条 39B IMU 记录
         let mut sector = [0u8; 512];
-        for i in 0..10u64 {
+        while bb.drain_block_512(&mut sector) {}
+        for i in 0..total_writes as u64 {
             bb.log_imu(i * 2000, [0.0; 3], [0.0, 0.0, -9.8], 0);
             while bb.drain_block_512(&mut sector) {}
         }
-        assert_eq!(bb.ram_used_bytes(), 1407 + 4 * 39);
-        assert_eq!(bb.ram_dropped_bytes(), 6 * 39);
+        assert_eq!(bb.ram_used_bytes(), boot_len + expected_fit * DF_LEN_IMU);
+        assert_eq!(bb.ram_dropped_bytes(), (overflow_recs * DF_LEN_IMU) as u64);
         assert_eq!(bb.sd_dropped_bytes(), 0);
         // 首字节仍是合法 FMT 魔数
         assert_eq!(&bb.ram_bytes()[0..3], &[0xA3, 0x95, 0x80]);
+    }
+
+    #[test]
+    fn blackbox_new_is_all_zero_for_bss_and_virtual_fs_falls_back_to_default_board_info() {
+        let bb: BlackboxStore<1024> = BlackboxStore::new();
+        // 验证所有字段全零（保证静态实例化置于 .bss 而非 .data）
+        assert_eq!(bb.sd_pending_bytes(), 0);
+        assert_eq!(bb.sd_dropped_bytes(), 0);
+        assert!(bb.ram_buf.iter().all(|&b| b == 0));
+        assert_eq!(bb.ram_len, 0);
+        assert_eq!(bb.ram_dropped_bytes, 0);
+        assert!(bb.board_info.iter().all(|&b| b == 0));
+        assert_eq!(bb.board_info_len, 0);
+        assert_eq!(bb.total_records, 0);
+
+        // 未调用 set_board_info 时，VirtualFS 仍返回只读常量默认诊断信息
+        assert_eq!(bb.board_info_bytes(), DEFAULT_BOARD_INFO);
+        let entry = bb.list_dir_entry("/SYS", 0).unwrap().unwrap();
+        assert_eq!(entry.name_bytes(), b"BOARD.TXT");
+        assert_eq!(entry.size as usize, DEFAULT_BOARD_INFO.len());
+
+        let (handle, size) = bb.open_read("/SYS/BOARD.TXT").unwrap();
+        assert_eq!(size as usize, DEFAULT_BOARD_INFO.len());
+        let mut out = [0u8; 256];
+        let n = bb.read_file(handle, 0, &mut out).unwrap();
+        assert_eq!(&out[..n], DEFAULT_BOARD_INFO);
+        assert_eq!(
+            bb.calc_crc32("/SYS/BOARD.TXT").unwrap(),
+            crc32_ieee(DEFAULT_BOARD_INFO)
+        );
     }
 }
