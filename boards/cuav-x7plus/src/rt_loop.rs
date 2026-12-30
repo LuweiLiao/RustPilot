@@ -607,8 +607,9 @@ pub async fn rt_control_loop_task(
         params.ins_hntch_att_db,
     );
     notch.set_freq_smoothing(0.15);
-    let mut fft_tracker = FftPeakTracker::new(RT_FREQ_HZ, 25.0, 380.0);
+    let mut fft_tracker = FftPeakTracker::new(RT_FREQ_HZ * 0.5, 25.0, 220.0);
     let mut last_fft_peak_hz: f32 = params.ins_hntch_freq_hz;
+    let mut pending_notch_hz: Option<f32> = None;
 
     let mut eskf = EskfCore::new(EskfConfig::default());
     let mut mode_mgr = FlightModeManager::new(FlightMode::Stabilize);
@@ -771,13 +772,20 @@ pub async fn rt_control_loop_task(
             });
         }
 
-        // 3. 三冗余投票 -> 64 点 FFT 振动追踪 + 动态谐波陷波 -> 前端低通滤波
+        // 3. 三冗余投票 -> 错峰 500 Hz 64 点 FFT 追踪 + 错峰动态谐波陷波更新 -> 前端低通滤波
+        //    时间片错峰：%4==0 跑 ESKF，%4==1 跑 FFT 采样/计算，%4==2 跑陷波系数重算，彻底消除单拍过载
         let mut voted = voter.vote(now_ts);
         let raw_g = voted.sample.gyro.raw;
-        if let Some(peak_hz) = fft_tracker.push_sample(raw_g[0]) {
-            last_fft_peak_hz = peak_hz;
-            if params.harmonic_notch_enable {
-                notch.update_center_freq(peak_hz);
+        if loop_count % 2 == 1 {
+            if let Some(peak_hz) = fft_tracker.push_sample(raw_g[0]) {
+                last_fft_peak_hz = peak_hz;
+                if params.harmonic_notch_enable && (peak_hz - notch.center_hz()).abs() > 2.0 {
+                    pending_notch_hz = Some(peak_hz);
+                }
+            }
+        } else if loop_count % 4 == 2 {
+            if let Some(hz) = pending_notch_hz.take() {
+                notch.update_center_freq(hz);
             }
         }
         if params.harmonic_notch_enable {
