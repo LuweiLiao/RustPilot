@@ -1,0 +1,261 @@
+//! ArduPilot 风格的分层 Failsafe 仲裁器。
+//!
+//! 这里把触发条件、去抖时间和恢复滞回集中在一个确定性状态机里，避免不同
+//! 飞行模式各自实现一套互相冲突的失控逻辑。
+
+use rp_math::clamp_f32;
+
+/// 触发失控的来源，按安全优先级排序。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FailsafeSource {
+    None,
+    GcsLink,
+    RcLink,
+    Gps,
+    Terrain,
+    Ekf,
+    BatteryLow,
+    BatteryCritical,
+    Geofence,
+    Crash,
+    EmergencyStop,
+}
+
+/// 单次评估的所有输入，均为已经由传感器和通信层确认的状态。
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct FailsafeInputs {
+    pub emergency_stop: bool,
+    pub crash_detected: bool,
+    pub rc_lost: bool,
+    pub gcs_lost: bool,
+    pub gps_unhealthy: bool,
+    pub ekf_unhealthy: bool,
+    pub terrain_unhealthy: bool,
+    pub geofence_breached: bool,
+    pub battery_voltage_v: f32,
+    pub battery_remaining_pct: f32,
+    pub battery_healthy: bool,
+    pub landed: bool,
+    pub armed: bool,
+}
+
+/// 各类失控的动作策略。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FailsafePolicy {
+    pub rc_action: super::FailsafeAction,
+    pub gcs_action: super::FailsafeAction,
+    pub gps_action: super::FailsafeAction,
+    pub ekf_action: super::FailsafeAction,
+    pub terrain_action: super::FailsafeAction,
+    pub geofence_action: super::FailsafeAction,
+    pub battery_low_action: super::FailsafeAction,
+    pub battery_critical_action: super::FailsafeAction,
+}
+
+impl Default for FailsafePolicy {
+    fn default() -> Self {
+        Self {
+            rc_action: super::FailsafeAction::ReturnToLaunch,
+            gcs_action: super::FailsafeAction::ReturnToLaunch,
+            gps_action: super::FailsafeAction::LandImmediately,
+            ekf_action: super::FailsafeAction::LandImmediately,
+            terrain_action: super::FailsafeAction::LandImmediately,
+            geofence_action: super::FailsafeAction::ReturnToLaunch,
+            battery_low_action: super::FailsafeAction::ReturnToLaunch,
+            battery_critical_action: super::FailsafeAction::LandImmediately,
+        }
+    }
+}
+
+/// 仲裁结果，附带来源和持续时间，便于 STATUSTEXT/DataFlash 记录。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FailsafeDecision {
+    pub action: super::FailsafeAction,
+    pub source: FailsafeSource,
+    pub active: bool,
+    pub duration_ms: u32,
+}
+
+impl Default for FailsafeDecision {
+    fn default() -> Self {
+        Self {
+            action: super::FailsafeAction::None,
+            source: FailsafeSource::None,
+            active: false,
+            duration_ms: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AdvancedFailsafeArbiter {
+    pub policy: FailsafePolicy,
+    pub low_voltage_v: f32,
+    pub critical_voltage_v: f32,
+    pub low_remaining_pct: f32,
+    pub trigger_delay_s: f32,
+    pub recover_delay_s: f32,
+    active_source: FailsafeSource,
+    active_action: super::FailsafeAction,
+    active_time_s: f32,
+    clear_time_s: f32,
+}
+
+impl Default for AdvancedFailsafeArbiter {
+    fn default() -> Self {
+        Self {
+            policy: FailsafePolicy::default(),
+            low_voltage_v: 21.6,
+            critical_voltage_v: 20.4,
+            low_remaining_pct: 15.0,
+            trigger_delay_s: 0.5,
+            recover_delay_s: 2.0,
+            active_source: FailsafeSource::None,
+            active_action: super::FailsafeAction::None,
+            active_time_s: 0.0,
+            clear_time_s: 0.0,
+        }
+    }
+}
+
+impl AdvancedFailsafeArbiter {
+    pub fn reset(&mut self) {
+        self.active_source = FailsafeSource::None;
+        self.active_action = super::FailsafeAction::None;
+        self.active_time_s = 0.0;
+        self.clear_time_s = 0.0;
+    }
+
+    pub fn evaluate(&mut self, dt_s: f32, input: FailsafeInputs) -> FailsafeDecision {
+        let dt = clamp_f32(dt_s, 0.0, 1.0);
+        let (source, action) = self.select(input);
+        if source != FailsafeSource::None {
+            self.clear_time_s = 0.0;
+            if source != self.active_source || action != self.active_action {
+                self.active_time_s = 0.0;
+            }
+            self.active_time_s += dt;
+            if source >= FailsafeSource::BatteryCritical
+                || source >= FailsafeSource::Crash
+                || self.active_time_s >= self.trigger_delay_s
+            {
+                self.active_source = source;
+                self.active_action = action;
+            }
+        } else if self.active_source != FailsafeSource::None {
+            self.clear_time_s += dt;
+            if self.clear_time_s >= self.recover_delay_s && !input.armed {
+                self.reset();
+            }
+        }
+        FailsafeDecision {
+            action: self.active_action,
+            source: self.active_source,
+            active: self.active_source != FailsafeSource::None,
+            duration_ms: (self.active_time_s * 1000.0).min(u32::MAX as f32) as u32,
+        }
+    }
+
+    fn select(&self, input: FailsafeInputs) -> (FailsafeSource, super::FailsafeAction) {
+        if input.emergency_stop {
+            return (
+                FailsafeSource::EmergencyStop,
+                super::FailsafeAction::DisarmKill,
+            );
+        }
+        if input.crash_detected {
+            return (FailsafeSource::Crash, super::FailsafeAction::DisarmKill);
+        }
+        if input.battery_healthy
+            && (input.battery_voltage_v <= self.critical_voltage_v
+                || input.battery_remaining_pct <= 3.0)
+        {
+            return (
+                FailsafeSource::BatteryCritical,
+                self.policy.battery_critical_action,
+            );
+        }
+        if input.ekf_unhealthy {
+            return (FailsafeSource::Ekf, self.policy.ekf_action);
+        }
+        if input.terrain_unhealthy {
+            return (FailsafeSource::Terrain, self.policy.terrain_action);
+        }
+        if input.geofence_breached {
+            return (FailsafeSource::Geofence, self.policy.geofence_action);
+        }
+        if input.battery_healthy
+            && (input.battery_voltage_v <= self.low_voltage_v
+                || input.battery_remaining_pct <= self.low_remaining_pct)
+        {
+            return (FailsafeSource::BatteryLow, self.policy.battery_low_action);
+        }
+        if input.rc_lost {
+            return (FailsafeSource::RcLink, self.policy.rc_action);
+        }
+        if input.gcs_lost {
+            return (FailsafeSource::GcsLink, self.policy.gcs_action);
+        }
+        if input.gps_unhealthy && !input.landed {
+            return (FailsafeSource::Gps, self.policy.gps_action);
+        }
+        (FailsafeSource::None, super::FailsafeAction::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debounces_link_loss_and_recovers_after_disarm() {
+        let mut arbiter = AdvancedFailsafeArbiter::default();
+        let input = FailsafeInputs {
+            rc_lost: true,
+            armed: true,
+            ..FailsafeInputs::default()
+        };
+        assert!(!arbiter.evaluate(0.1, input).active);
+        let d = arbiter.evaluate(0.5, input);
+        assert_eq!(d.source, FailsafeSource::RcLink);
+        assert_eq!(d.action, super::super::FailsafeAction::ReturnToLaunch);
+        let _ = arbiter.evaluate(
+            1.0,
+            FailsafeInputs {
+                armed: false,
+                ..FailsafeInputs::default()
+            },
+        );
+        let clear = arbiter.evaluate(
+            1.0,
+            FailsafeInputs {
+                armed: false,
+                ..FailsafeInputs::default()
+            },
+        );
+        assert!(!clear.active, "clear={clear:?} arbiter={arbiter:?}");
+    }
+
+    #[test]
+    fn emergency_and_critical_battery_bypass_delay() {
+        let mut arbiter = AdvancedFailsafeArbiter::default();
+        let e = arbiter.evaluate(
+            0.001,
+            FailsafeInputs {
+                emergency_stop: true,
+                ..FailsafeInputs::default()
+            },
+        );
+        assert_eq!(e.action, super::super::FailsafeAction::DisarmKill);
+        arbiter.reset();
+        let b = arbiter.evaluate(
+            0.001,
+            FailsafeInputs {
+                battery_healthy: true,
+                battery_voltage_v: 18.0,
+                ..FailsafeInputs::default()
+            },
+        );
+        assert!(b.active);
+    }
+}

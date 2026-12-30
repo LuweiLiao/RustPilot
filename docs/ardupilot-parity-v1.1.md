@@ -1,0 +1,50 @@
+# RustPilot v1.1 ArduPilot 对齐清单
+
+本轮按照本地 ArduPilot 源码和 Mission Planner 参数元数据做了第一批功能扩展。这里区分已经写入 Rust 代码的功能、已经通过仿真验证的功能，以及还需要继续实现的功能。
+
+## 本轮已经落地
+
+### 参数和地面站
+
+- 核心控制参数仍然保留在 `CoreParams`，热路径直接读结构体字段。
+- 新增 735 项 Mission Planner 参数目录，`ExtendedParams` 使用固定数组保存参数值。
+- SITL 和 CUAV X7+ 的 USB/TELEM1 参数读写都支持核心参数加扩展参数，参数编号连续。
+- 扩展参数当前保存在运行内存中。核心参数继续使用原有 FRAM A/B 日志。扩展参数的 FRAM 版本会在下一轮加入版本化存储格式。
+
+### 飞行模式和安全
+
+- 增加 Circle、Drift、Sport、AutoTune、PosHold、Brake、Throw、GuidedNoGps、SmartRTL、FlowHold、Follow、ZigZag、SystemID、Autorotate、Turtle 的统一模式编号。
+- SmartRTL 使用固定容量路径记录器，满载时丢弃最早轨迹点。
+- Brake、Circle、Follow、Throw、SystemID 已有独立的无堆制导组件，并接入 `FlightModeManager`。
+- 增加分层失控仲裁，支持遥控链路、地面站链路、GPS、EKF、地形、围栏、电池、碰撞和急停，带触发去抖与恢复滞回。
+- 增加 `MultiLaneEskf`，每条 lane 独立运行 ESKF，并按健康度和新息比选择活动 lane。
+
+### MAVLink 外部控制
+
+- 新增 common.xml 中的 `SET_ATTITUDE_TARGET`、`SET_POSITION_TARGET_LOCAL_NED`、`SET_POSITION_TARGET_GLOBAL_INT`、`COMMAND_INT`、`MISSION_REQUEST`、`MISSION_SET_CURRENT` 解码。
+- `SET_ATTITUDE_TARGET` 直接进入四元数姿态目标，协议层和控制热路径都不经过欧拉角。
+- SITL 已验证四元数姿态直控、局部 NED 位置直控、全球坐标位置直控和 `COMMAND_INT` 导航命令。
+- MAVLink v2 尾零截断已经在这些新消息的解码器中补齐，缺省尾字段会恢复为零。
+
+## 验证结果
+
+- 工作空间单测全部通过，当前测试总数为 191 项。
+- 工作空间 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- CUAV X7+ 默认固件 `cargo check`、`cargo build --release` 通过。
+- CUAV X7+ `renode-sim` 固件 `cargo check`、`cargo clippy -D warnings`、`cargo build --release --features renode-sim` 通过。
+- SITL 新增 common MAVLink 外部控制测试，确认姿态四元数保持原值，局部 NED 目标保持米制坐标。
+
+## 还没有达到完整 ArduPilot 功能覆盖的部分
+
+这些项目不能因为参数名或 MAVLink 消息已经存在就算完成，仍需继续写入真实控制和设备逻辑。
+
+- EKF3 的完整 24 态风速、机体磁场、多 lane 观测亲和性和光流/VIO/空速融合。
+- Terrain 数据下载、地形跟随、避障数据库和 BendyRuler/Dijkstra 避障。
+- 相机触发、云台挂载、测距仪、ADSB、OpenDroneID、精确着陆和绞盘等设备链路。
+- DroneCAN 全量服务，包括节点动态分配、参数服务、GNSS/ESC/电池/执行器的全部标准数据类型。
+- 固定翼自动起飞、自动着陆、Soaring、AutoTune 真机流程，直升机 autorotation 和完整 CCPM 保护逻辑。
+- Rover/Boat 的完整导航、航向控制、船体动力学和速度传感器融合。
+- 真实硬件上的扩展参数掉电保存和扩展参数元数据分型。当前扩展参数在真机重启后恢复元数据默认值，核心参数仍按现有 FRAM 逻辑保存。
+- ArduPilot Lua API 的逐项兼容。RustPilot 继续使用受限的 Rust/Wasm 沙箱，需要按 API 清单逐项补齐桥接。
+
+因此，v1.1 是“功能继续向 ArduPilot 靠拢”的可验证代码增量，不把尚未实现的设备和控制功能写成已经完成。

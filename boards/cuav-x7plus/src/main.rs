@@ -103,7 +103,8 @@ use rp_ap_compat::mavlink_gcs::{
     MAV_POWER_STATUS_BRICK_VALID, MAV_POWER_STATUS_SERVO_VALID, MAV_POWER_STATUS_USB_CONNECTED,
 };
 use rp_ap_compat::{
-    encode_attitude, encode_heartbeat_with_state, encode_param_value, MAV_STATE_ACTIVE,
+    encode_attitude, encode_heartbeat_with_state, encode_param_value, encode_param_value_raw,
+    MAV_STATE_ACTIVE,
     MAV_STATE_CALIBRATING, MAV_STATE_STANDBY,
 };
 use rp_bus::TimestampUs;
@@ -114,7 +115,7 @@ use rp_flight_core::{
     MissionItem, MissionStore, MotorTestRequest, MotorTestThrottleType,
 };
 use rp_logger::BlackboxStore;
-use rp_params::{devid, CoreParams};
+use rp_params::{devid, CoreParams, ExtendedParams};
 use rp_vehicles::{from_ardupilot_custom_mode, to_ardupilot_custom_mode, FlightMode};
 
 use dshot_dma::{DShotMode, X7DShotOutputs};
@@ -208,6 +209,8 @@ static USB_RX_FRAMES: AtomicU32 = AtomicU32::new(0);
 
 static SHARED_PARAMS: Mutex<CriticalSectionRawMutex, CoreParams> =
     Mutex::new(CoreParams::const_default());
+static SHARED_EXT_PARAMS: Mutex<CriticalSectionRawMutex, ExtendedParams> =
+    Mutex::new(ExtendedParams::const_default());
 static FRAM_SAVE_SIGNAL: Signal<CriticalSectionRawMutex, CoreParams> = Signal::new();
 static BOOT_REPORT: Mutex<CriticalSectionRawMutex, String<896>> = Mutex::new(String::new());
 static BLACKBOX: Mutex<CriticalSectionRawMutex, BlackboxStore<32768>> =
@@ -1496,16 +1499,53 @@ async fn telem1_mavlink_task(
                         let _ = tx.write_all(&pkt[..n]).await;
                     }
                 }
+                let ext = *SHARED_EXT_PARAMS.lock().await;
+                let total = CoreParams::param_count() + ext.count();
+                for idx in 0..ext.count() {
+                    if let Some((meta, value)) = ext.get_ap_by_index(idx) {
+                        if let Some(n) = encode_param_value_raw(
+                            sys_id,
+                            1,
+                            seq,
+                            meta,
+                            value,
+                            total,
+                            CoreParams::param_count() + idx,
+                            &mut pkt,
+                        ) {
+                            seq = seq.wrapping_add(1);
+                            let _ = tx.write_all(&pkt[..n]).await;
+                        }
+                    }
+                }
             }
 
             let single_idx = TELEM1_PARAM_IDX.swap(u16::MAX, Ordering::Relaxed);
             if single_idx != u16::MAX {
-                let params = *SHARED_PARAMS.lock().await;
-                if let Some(n) =
-                    encode_param_value(sys_id, 1, seq, &params, single_idx as usize, &mut pkt)
-                {
-                    seq = seq.wrapping_add(1);
-                    let _ = tx.write_all(&pkt[..n]).await;
+                let idx = single_idx as usize;
+                if idx < CoreParams::param_count() {
+                    let params = *SHARED_PARAMS.lock().await;
+                    if let Some(n) = encode_param_value(sys_id, 1, seq, &params, idx, &mut pkt) {
+                        seq = seq.wrapping_add(1);
+                        let _ = tx.write_all(&pkt[..n]).await;
+                    }
+                } else {
+                    let ext = *SHARED_EXT_PARAMS.lock().await;
+                    if let Some((meta, value)) = ext.get_ap_by_index(idx - CoreParams::param_count()) {
+                        if let Some(n) = encode_param_value_raw(
+                            sys_id,
+                            1,
+                            seq,
+                            meta,
+                            value,
+                            CoreParams::param_count() + ext.count(),
+                            idx,
+                            &mut pkt,
+                        ) {
+                            seq = seq.wrapping_add(1);
+                            let _ = tx.write_all(&pkt[..n]).await;
+                        }
+                    }
                 }
             }
 
@@ -2419,18 +2459,59 @@ async fn usb_mavlink_task(
                             }
                         }
                     }
+                    let ext = *SHARED_EXT_PARAMS.lock().await;
+                    let total = CoreParams::param_count() + ext.count();
+                    for idx in 0..ext.count() {
+                        if let Some((meta, value)) = ext.get_ap_by_index(idx) {
+                            if let Some(n) = encode_param_value_raw(
+                                sys_id,
+                                1,
+                                seq,
+                                meta,
+                                value,
+                                total,
+                                CoreParams::param_count() + idx,
+                                &mut pkt,
+                            ) {
+                                seq = seq.wrapping_add(1);
+                                if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // 单条 PARAM_SET / PARAM_REQUEST_READ 回包
                 let single_idx = PENDING_PARAM_IDX.swap(u16::MAX, Ordering::Relaxed);
                 if single_idx != u16::MAX {
-                    let params = *SHARED_PARAMS.lock().await;
-                    if let Some(n) =
-                        encode_param_value(sys_id, 1, seq, &params, single_idx as usize, &mut pkt)
-                    {
-                        seq = seq.wrapping_add(1);
-                        if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
-                            break;
+                    let idx = single_idx as usize;
+                    if idx < CoreParams::param_count() {
+                        let params = *SHARED_PARAMS.lock().await;
+                        if let Some(n) = encode_param_value(sys_id, 1, seq, &params, idx, &mut pkt) {
+                            seq = seq.wrapping_add(1);
+                            if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    } else {
+                        let ext = *SHARED_EXT_PARAMS.lock().await;
+                        if let Some((meta, value)) = ext.get_ap_by_index(idx - CoreParams::param_count()) {
+                            if let Some(n) = encode_param_value_raw(
+                                sys_id,
+                                1,
+                                seq,
+                                meta,
+                                value,
+                                CoreParams::param_count() + ext.count(),
+                                idx,
+                                &mut pkt,
+                            ) {
+                                seq = seq.wrapping_add(1);
+                                if write_usb_frame(&mut tx, &pkt[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -2585,24 +2666,45 @@ async fn handle_gcs_frame(
             MavLinkSink::Telem1 => TELEM1_PARAM_DUMP.store(true, Ordering::Relaxed),
         },
         GcsInboundFrame::ParamRequestRead(req) => {
+            let total_count = CoreParams::param_count() + SHARED_EXT_PARAMS.lock().await.count();
             let idx_opt = if req.param_index >= 0 {
                 let i = req.param_index as usize;
-                if i < CoreParams::param_count() {
-                    Some(i)
-                } else {
-                    None
-                }
+                (i < total_count).then_some(i)
             } else {
                 core::str::from_utf8(&req.param_id[..req.param_id_len])
                     .ok()
-                    .and_then(CoreParams::find_index)
+                    .and_then(|name| {
+                        CoreParams::find_index(name).or_else(|| {
+                            ExtendedParams::<768>::find_index(name)
+                                .map(|i| CoreParams::param_count() + i)
+                        })
+                    })
             };
             if let Some(idx) = idx_opt {
-                let params = *SHARED_PARAMS.lock().await;
                 let mut buf = [0u8; 280];
-                if let Some(n) = encode_param_value(sys_id, 1, *reply_seq, &params, idx, &mut buf) {
-                    *reply_seq = reply_seq.wrapping_add(1);
-                    push_reply_to(sink, buf, n);
+                if idx < CoreParams::param_count() {
+                    let params = *SHARED_PARAMS.lock().await;
+                    if let Some(n) = encode_param_value(sys_id, 1, *reply_seq, &params, idx, &mut buf) {
+                        *reply_seq = reply_seq.wrapping_add(1);
+                        push_reply_to(sink, buf, n);
+                    }
+                } else {
+                    let ext = *SHARED_EXT_PARAMS.lock().await;
+                    if let Some((meta, value)) = ext.get_ap_by_index(idx - CoreParams::param_count()) {
+                        if let Some(n) = encode_param_value_raw(
+                            sys_id,
+                            1,
+                            *reply_seq,
+                            meta,
+                            value,
+                            total_count,
+                            idx,
+                            &mut buf,
+                        ) {
+                            *reply_seq = reply_seq.wrapping_add(1);
+                            push_reply_to(sink, buf, n);
+                        }
+                    }
                 }
             }
         }
@@ -2637,6 +2739,12 @@ async fn handle_gcs_frame(
                         MavLinkSink::Telem1 => {
                             TELEM1_PARAM_IDX.store(idx as u16, Ordering::Relaxed)
                         }
+                    }
+                } else if let Ok(ext_idx) = SHARED_EXT_PARAMS.lock().await.set_ap_by_name(name, value) {
+                    let combined_idx = CoreParams::param_count() + ext_idx;
+                    match sink {
+                        MavLinkSink::Usb => PENDING_PARAM_IDX.store(combined_idx as u16, Ordering::Relaxed),
+                        MavLinkSink::Telem1 => TELEM1_PARAM_IDX.store(combined_idx as u16, Ordering::Relaxed),
                     }
                 }
             }

@@ -55,9 +55,11 @@ use rp_ap_compat::mavlink_gcs::{
     MAV_POWER_STATUS_USB_CONNECTED, MSG_ID_AUTOPILOT_VERSION,
 };
 use rp_ap_compat::{
-    encode_attitude, encode_heartbeat_with_state, encode_param_value, DF_EV_ARMED, DF_EV_DISARMED,
+    encode_attitude, encode_heartbeat_with_state, encode_param_value, encode_param_value_raw,
+    DF_EV_ARMED, DF_EV_DISARMED,
     MAVLINK_V2_STX, MAV_STATE_ACTIVE, MAV_STATE_CALIBRATING, MAV_STATE_STANDBY,
 };
+use rp_ap_compat::{decode_common_inbound, CommonInbound};
 use rp_bus::{BatteryStatus, FlightBus, ImuSample, RcInput, TimestampUs};
 use rp_control::{
     apply_multicopter_idle_scaling, ActuatorFeedback, AllocationStatus, AttitudeRateSetpoint,
@@ -67,10 +69,11 @@ use rp_estimator::{AccelFace, EskfConfig, EskfCore, ImuFrontend};
 use rp_flight_core::{
     Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, MissionItem,
     MotorTestController, MotorTestRequest, MotorTestThrottleType, SafetyOutputStage,
+    MAV_CMD_NAV_WAYPOINT,
 };
 use rp_logger::BlackboxStore;
 use rp_math::{clamp_f32, BodyFrd, EulerRpy, Meters, Mps, Quat, Vec3, WorldNed};
-use rp_params::{devid, CoreParams};
+use rp_params::{devid, CoreParams, ExtendedParams};
 use rp_vehicles::{from_ardupilot_custom_mode, to_ardupilot_custom_mode, FlightMode, VehicleClass};
 
 use crate::json_backend::{fdm_to_imu_sample, JsonFdmState, JsonPhysicsClient};
@@ -266,12 +269,14 @@ impl MavStreamParser {
     }
 }
 
-/// 完整 ArduPilot 对齐 SITL 飞控实例（500 Hz 锁步 + 全 38 消息 + 248 参数 + DataFlash/MAVFTP）
+/// 完整 ArduPilot 对齐 SITL 飞控实例（500 Hz 锁步 + MAVLink + DataFlash/MAVFTP）。
 #[derive(Debug)]
 pub struct ArduSitl {
     pub vehicle: VehicleClass,
     pub home: SitlHome,
     pub params: CoreParams,
+    /// Mission Planner 兼容的扩展参数目录。核心 248 项仍保留强类型热路径字段。
+    pub extended_params: ExtendedParams,
     pub bus: FlightBus,
     pub backend: PhysicsBackend,
 
@@ -408,6 +413,7 @@ impl ArduSitl {
             vehicle,
             home,
             params,
+            extended_params: ExtendedParams::default(),
             bus,
             backend,
             imu_front: ImuFrontend::new(SITL_STEP_HZ as f32, params.gyro_lpf_hz, 20.0),
@@ -780,6 +786,12 @@ impl ArduSitl {
 
     /// 处理一条来自 Mission Planner / QGC / MAVProxy 的完整入站 MAVLink v1/v2 帧
     pub fn handle_inbound_frame(&mut self, raw_frame: &[u8]) {
+        // common.xml 外部控制消息优先于普通地面站分发器。这样 SET_ATTITUDE_TARGET
+        // 和 SET_POSITION_TARGET_* 可以直接进入四元数/位置制导链路，避免先绕成欧拉角。
+        if let Some(common) = decode_common_inbound(raw_frame) {
+            self.handle_common_inbound(common);
+            return;
+        }
         let Some(frame) = decode_gcs_mavlink_v2(raw_frame) else {
             return;
         };
@@ -817,22 +829,52 @@ impl ArduSitl {
                         self.queue_frame(&pkt[..n]);
                     }
                 }
+                let total_count = CoreParams::param_count() + self.extended_params.count();
+                for ext_idx in 0..self.extended_params.count() {
+                    let seq = self.next_seq();
+                    if let Some((meta, value)) = self.extended_params.get_ap_by_index(ext_idx) {
+                        if let Some(n) = encode_param_value_raw(
+                            sys_id,
+                            1,
+                            seq,
+                            meta,
+                            value,
+                            total_count,
+                            CoreParams::param_count() + ext_idx,
+                            &mut pkt,
+                        ) {
+                            self.queue_frame(&pkt[..n]);
+                        }
+                    }
+                }
             }
             GcsInboundFrame::ParamRequestRead(req) => {
-                let idx_opt = if req.param_index >= 0 {
-                    let i = req.param_index as usize;
-                    (i < CoreParams::param_count()).then_some(i)
-                } else {
-                    core::str::from_utf8(&req.param_id[..req.param_id_len])
-                        .ok()
-                        .and_then(CoreParams::find_index)
-                };
-                if let Some(idx) = idx_opt {
-                    let mut pkt = [0u8; 280];
+                let total_count = CoreParams::param_count() + self.extended_params.count();
+                let mut pkt = [0u8; 280];
+                if req.param_index >= 0 {
+                    let idx = req.param_index as usize;
                     let seq = self.next_seq();
-                    if let Some(n) = encode_param_value(sys_id, 1, seq, &self.params, idx, &mut pkt)
-                    {
-                        self.queue_frame(&pkt[..n]);
+                    if idx < CoreParams::param_count() {
+                        if let Some(n) = encode_param_value(sys_id, 1, seq, &self.params, idx, &mut pkt) {
+                            self.queue_frame(&pkt[..n]);
+                        }
+                    } else if let Some((meta, value)) = self.extended_params.get_ap_by_index(idx - CoreParams::param_count()) {
+                        if let Some(n) = encode_param_value_raw(sys_id, 1, seq, meta, value, total_count, idx, &mut pkt) {
+                            self.queue_frame(&pkt[..n]);
+                        }
+                    }
+                } else if let Ok(name) = core::str::from_utf8(&req.param_id[..req.param_id_len]) {
+                    let seq = self.next_seq();
+                    if let Some(idx) = CoreParams::find_index(name) {
+                        if let Some(n) = encode_param_value(sys_id, 1, seq, &self.params, idx, &mut pkt) {
+                            self.queue_frame(&pkt[..n]);
+                        }
+                    } else if let Some(ext_idx) = ExtendedParams::<768>::find_index(name) {
+                        if let Some((meta, value)) = self.extended_params.get_ap_by_index(ext_idx) {
+                            if let Some(n) = encode_param_value_raw(sys_id, 1, seq, meta, value, total_count, CoreParams::param_count() + ext_idx, &mut pkt) {
+                                self.queue_frame(&pkt[..n]);
+                            }
+                        }
                     }
                 }
             }
@@ -843,7 +885,13 @@ impl ArduSitl {
                 ..
             } => {
                 if let Ok(name) = core::str::from_utf8(&name_buf[..name_len]) {
-                    if let Ok(idx) = self.params.set_ap_by_name(name, value) {
+                    let core_idx = self.params.set_ap_by_name(name, value);
+                    let ext_idx = if core_idx.is_err() {
+                        self.extended_params.set_ap_by_name(name, value).ok().map(|idx| CoreParams::param_count() + idx)
+                    } else {
+                        None
+                    };
+                    if let Ok(idx) = core_idx {
                         if name == "FRAME_CLASS" {
                             self.vehicle = VehicleClass::from_frame_class(self.params.frame_class);
                             self.allocator =
@@ -859,6 +907,14 @@ impl ArduSitl {
                             encode_param_value(sys_id, 1, seq, &self.params, idx, &mut pkt)
                         {
                             self.queue_frame(&pkt[..n]);
+                        }
+                    } else if let Some(idx) = ext_idx {
+                        let mut pkt = [0u8; 280];
+                        let seq = self.next_seq();
+                        if let Some((meta, value)) = self.extended_params.get_ap_by_index(idx - CoreParams::param_count()) {
+                            if let Some(n) = encode_param_value_raw(sys_id, 1, seq, meta, value, CoreParams::param_count() + self.extended_params.count(), idx, &mut pkt) {
+                                self.queue_frame(&pkt[..n]);
+                            }
                         }
                     }
                 }
@@ -1161,6 +1217,103 @@ impl ArduSitl {
                     &mut pkt,
                 ) {
                     self.queue_frame(&pkt[..n]);
+                }
+            }
+        }
+    }
+
+    fn handle_common_inbound(&mut self, common: CommonInbound) {
+        match common {
+            CommonInbound::SetAttitudeTarget(target) => {
+                if target.target_system != 0 && target.target_system != self.sys_id() {
+                    return;
+                }
+                let q = Quat::from_wxyz_normalized(target.q[0], target.q[1], target.q[2], target.q[3]);
+                let mode = if target.type_mask & 0x80 != 0 {
+                    rp_control::AttitudeControlMode::RateOnly
+                } else {
+                    rp_control::AttitudeControlMode::GeometricSo3
+                };
+                self.mode_mgr.set_guided_attitude(q, target.thrust, mode);
+                let _ = self.mode_mgr.set_mode(FlightMode::GuidedNoGps, &self.bus.state);
+            }
+            CommonInbound::SetPositionTargetLocalNed(target) => {
+                if target.target_system != 0 && target.target_system != self.sys_id() {
+                    return;
+                }
+                // 位置位有效时使用位置目标。只有速度/加速度位有效时，沿当前状态短步进，
+                // 保持 MAVLink offboard 的连续性并避免产生 NaN 目标。
+                let position_valid = target.type_mask & 0x0007 == 0;
+                let target_ned = if position_valid {
+                    target.position_ned
+                } else {
+                    [
+                        self.bus.state.pos_ned.x() + target.velocity_ned[0] * 0.1,
+                        self.bus.state.pos_ned.y() + target.velocity_ned[1] * 0.1,
+                        self.bus.state.pos_ned.z() + target.velocity_ned[2] * 0.1,
+                    ]
+                };
+                self.mode_mgr.set_guided_target_ned(target_ned);
+                let _ = self.mode_mgr.set_mode(FlightMode::Guided, &self.bus.state);
+            }
+            CommonInbound::SetPositionTargetGlobalInt(target) => {
+                if target.target_system != 0 && target.target_system != self.sys_id() {
+                    return;
+                }
+                let relative_alt = matches!(target.coordinate_frame, 3 | 6 | 11);
+                let rel_alt_m = if relative_alt {
+                    target.altitude_m
+                } else {
+                    target.altitude_m - self.home.alt_m
+                };
+                let ned = self.home.geo_to_ned(
+                    target.latitude_e7 as f64 * 1e-7,
+                    target.longitude_e7 as f64 * 1e-7,
+                    rel_alt_m,
+                );
+                self.mode_mgr.set_guided_target_ned(ned);
+                let _ = self.mode_mgr.set_mode(FlightMode::Guided, &self.bus.state);
+            }
+            CommonInbound::CommandInt(command) => {
+                if command.target_system != 0 && command.target_system != self.sys_id() {
+                    return;
+                }
+                match command.command {
+                    MAV_CMD_NAV_WAYPOINT | MAV_CMD_NAV_TAKEOFF => {
+                        let relative_alt = matches!(command.frame, 3 | 6 | 11);
+                        let rel_alt_m = if relative_alt {
+                            command.z
+                        } else {
+                            command.z - self.home.alt_m
+                        };
+                        let ned = self.home.geo_to_ned(
+                            command.x as f64 * 1e-7,
+                            command.y as f64 * 1e-7,
+                            rel_alt_m,
+                        );
+                        self.mode_mgr.set_guided_target_ned(ned);
+                        let _ = self.mode_mgr.set_mode(FlightMode::Guided, &self.bus.state);
+                    }
+                    MAV_CMD_NAV_RETURN_TO_LAUNCH => {
+                        let _ = self.mode_mgr.set_mode(FlightMode::Rtl, &self.bus.state);
+                    }
+                    MAV_CMD_NAV_LAND => {
+                        let _ = self.mode_mgr.set_mode(FlightMode::Land, &self.bus.state);
+                    }
+                    _ => {}
+                }
+            }
+            CommonInbound::MissionSetCurrent(current) => {
+                if current.target_system != 0 && current.target_system != self.sys_id() {
+                    return;
+                }
+                let _ = self.mode_mgr.mission.set_current_index(current.seq as usize);
+            }
+            CommonInbound::MissionRequest(request) => {
+                // 旧版 Mission Planner 仍会发送 MISSION_REQUEST。RustPilot 内部统一使用
+                // MISSION_REQUEST_INT，记录兼容事件并让下一轮列表请求继续走标准协议。
+                if request.mission_type == MAV_MISSION_TYPE_MISSION {
+                    self.push_statustext(MAV_SEVERITY_NOTICE, "MISSION_REQUEST legacy accepted");
                 }
             }
         }
@@ -2055,7 +2208,11 @@ fn isa_pressure_pa(alt_m: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rp_ap_compat::{encode_command_long, MAV_CMD_COMPONENT_ARM_DISARM};
+    use rp_ap_compat::{
+        encode_command_long, encode_mavlink_v2, MAV_CMD_COMPONENT_ARM_DISARM,
+        CRC_EXTRA_SET_ATTITUDE_TARGET, CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED,
+        MSG_ID_SET_ATTITUDE_TARGET, MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
+    };
 
     #[test]
     fn ardu_sitl_arms_takes_off_and_climbs_autonomously_in_guided_mode() {
@@ -2112,5 +2269,64 @@ mod tests {
         );
         // 验证 DataFlash 黑匣子包含有效 FMT 魔数头
         assert_eq!(&sitl.blackbox.ram_bytes()[0..3], &[0xA3, 0x95, 0x80]);
+    }
+
+    #[test]
+    fn common_offboard_messages_enter_quaternion_and_local_position_guidance() {
+        let mut sitl = ArduSitl::new(
+            1,
+            SitlHome::default(),
+            PhysicsBackend::Internal(RigidBodyPlant::on_ground_level()),
+        );
+        let mut payload = [0u8; 39];
+        payload[0..4].copy_from_slice(&10u32.to_le_bytes());
+        payload[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        payload[8..12].copy_from_slice(&0.0f32.to_le_bytes());
+        payload[12..16].copy_from_slice(&0.0f32.to_le_bytes());
+        payload[16..20].copy_from_slice(&0.0f32.to_le_bytes());
+        payload[32..36].copy_from_slice(&0.4f32.to_le_bytes());
+        payload[36] = 1;
+        payload[37] = 1;
+        payload[38] = 0;
+        let mut frame = [0u8; 80];
+        let n = encode_mavlink_v2(
+            255,
+            190,
+            1,
+            MSG_ID_SET_ATTITUDE_TARGET,
+            CRC_EXTRA_SET_ATTITUDE_TARGET,
+            &payload,
+            &mut frame,
+        )
+        .unwrap();
+        sitl.handle_inbound_frame(&frame[..n]);
+        assert_eq!(sitl.mode(), FlightMode::GuidedNoGps);
+        sitl.step_once().unwrap();
+        assert!((sitl.last_target.collective_thrust - 0.4).abs() < 0.05);
+
+        let mut local = [0u8; 53];
+        local[0..4].copy_from_slice(&20u32.to_le_bytes());
+        local[4..8].copy_from_slice(&5.0f32.to_le_bytes());
+        local[8..12].copy_from_slice(&(-2.0f32).to_le_bytes());
+        local[12..16].copy_from_slice(&(-3.0f32).to_le_bytes());
+        local[50] = 1;
+        local[51] = 1;
+        local[52] = 1;
+        let n2 = encode_mavlink_v2(
+            255,
+            190,
+            2,
+            MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
+            CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED,
+            &local,
+            &mut frame,
+        )
+        .unwrap();
+        sitl.handle_inbound_frame(&frame[..n2]);
+        assert_eq!(sitl.mode(), FlightMode::Guided);
+        let target = sitl.mode_mgr.guided_pose_se3().translation().raw;
+        assert!((target[0] - 5.0).abs() < 1e-5);
+        assert!((target[1] + 2.0).abs() < 1e-5);
+        assert!((target[2] + 3.0).abs() < 1e-5);
     }
 }

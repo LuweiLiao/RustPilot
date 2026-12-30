@@ -15,11 +15,12 @@
 pub mod dataflash;
 pub mod mavftp;
 pub mod mavlink_ardupilot;
+pub mod mavlink_common;
 pub mod mavlink_ext;
 pub mod mavlink_gcs;
 pub mod osd;
 
-use rp_params::CoreParams;
+use rp_params::{CoreParams, ParamMeta};
 use rp_vehicles::{to_ardupilot_custom_mode, FlightMode, VehicleClass};
 
 // 向后兼容重导出全部 DataFlash 常量与函数
@@ -73,6 +74,19 @@ pub use mavlink_gcs::{
     MSG_ID_MISSION_CURRENT, MSG_ID_MISSION_ITEM_INT, MSG_ID_MISSION_REQUEST_INT,
     MSG_ID_MISSION_REQUEST_LIST, MSG_ID_PARAM_REQUEST_READ, MSG_ID_RC_CHANNELS, MSG_ID_SET_MODE,
     MSG_ID_VFR_HUD, RUSTPILOT_CAPABILITIES,
+};
+
+pub use mavlink_common::{
+    decode_command_int, decode_common_inbound, decode_mission_request,
+    decode_mission_set_current, decode_set_attitude_target,
+    decode_set_position_target_global_int, decode_set_position_target_local_ned,
+    CommandInt, CommonInbound, MissionRequest, MissionSetCurrent, SetAttitudeTarget,
+    SetPositionTargetGlobalInt, SetPositionTargetLocalNed, CRC_EXTRA_COMMAND_INT,
+    CRC_EXTRA_MISSION_ITEM, CRC_EXTRA_MISSION_REQUEST, CRC_EXTRA_MISSION_SET_CURRENT,
+    CRC_EXTRA_SET_ATTITUDE_TARGET, CRC_EXTRA_SET_POSITION_TARGET_GLOBAL_INT,
+    CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED, MSG_ID_COMMAND_INT, MSG_ID_MISSION_ITEM,
+    MSG_ID_MISSION_REQUEST, MSG_ID_MISSION_SET_CURRENT, MSG_ID_SET_ATTITUDE_TARGET,
+    MSG_ID_SET_POSITION_TARGET_GLOBAL_INT, MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
 };
 
 pub use osd::{
@@ -286,9 +300,27 @@ pub fn encode_param_value(
     out: &mut [u8],
 ) -> Option<usize> {
     let (meta, ap_val) = params.get_ap_by_index(index)?;
+    encode_param_value_raw(sys_id, comp_id, seq, meta, ap_val, CoreParams::param_count(), index, out)
+}
+
+/// 编码任意参数目录条目。
+///
+/// `PARAM_VALUE` 的线缆格式只关心名称、值、总数和索引。扩展参数因此可以
+/// 和核心 `CoreParams` 使用同一套 MAVLink 编码，而不会复制一份协议实现。
+#[allow(clippy::too_many_arguments)]
+pub fn encode_param_value_raw(
+    sys_id: u8,
+    comp_id: u8,
+    seq: u8,
+    meta: &ParamMeta,
+    ap_val: f32,
+    total_count: usize,
+    index: usize,
+    out: &mut [u8],
+) -> Option<usize> {
     let mut payload = [0u8; 25];
     payload[0..4].copy_from_slice(&ap_val.to_le_bytes());
-    payload[4..6].copy_from_slice(&(CoreParams::param_count() as u16).to_le_bytes());
+    payload[4..6].copy_from_slice(&(total_count as u16).to_le_bytes());
     payload[6..8].copy_from_slice(&(index as u16).to_le_bytes());
     let name_bytes = meta.ap_name.as_bytes();
     let copy_len = name_bytes.len().min(16);

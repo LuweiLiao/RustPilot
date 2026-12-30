@@ -1644,6 +1644,15 @@ const fn decode_flight_mode_id(mode_id: i32) -> Option<FlightMode> {
         18 => Some(FlightMode::QHover),
         19 => Some(FlightMode::QLoiter),
         21 => Some(FlightMode::QRtl),
+        8 => Some(FlightMode::Drift),
+        13 => Some(FlightMode::Sport),
+        16 => Some(FlightMode::PosHold),
+        22 => Some(FlightMode::FlowHold),
+        23 => Some(FlightMode::Follow),
+        24 => Some(FlightMode::ZigZag),
+        25 => Some(FlightMode::SystemId),
+        26 => Some(FlightMode::Autorotate),
+        27 => Some(FlightMode::Turtle),
         _ => None,
     }
 }

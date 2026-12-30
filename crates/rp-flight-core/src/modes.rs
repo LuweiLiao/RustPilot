@@ -16,6 +16,10 @@ use crate::mission::{
     MAV_CMD_NAV_LAND, MAV_CMD_NAV_LOITER_TIME, MAV_CMD_NAV_LOITER_TURNS, MAV_CMD_NAV_LOITER_UNLIM,
     MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_CMD_NAV_TAKEOFF, MAV_CMD_NAV_WAYPOINT,
 };
+use crate::advanced_modes::{
+    BrakeController, CircleController, FollowController, SmartRtlPath, SystemIdExcitation,
+    ThrowDetector, ThrowState,
+};
 use crate::nav::{
     L1Controller, LandingDetector, MulticopterNavController, TecsController, VtolPhase,
     VtolTransitionManager,
@@ -54,6 +58,16 @@ pub struct FlightModeManager {
     pub l1: L1Controller,
     pub tecs: TecsController,
     pub vtol: VtolTransitionManager,
+    pub smart_rtl_path: SmartRtlPath<128>,
+    pub brake: BrakeController,
+    pub circle: CircleController,
+    pub follow: FollowController,
+    pub throw_detector: ThrowDetector,
+    pub system_id: SystemIdExcitation,
+    pub follow_target_valid: bool,
+    pub follow_target_pos_ned: [f32; 3],
+    pub follow_target_vel_ned: [f32; 3],
+    smart_rtl_index: usize,
 
     /// 最低 RTL 安全爬升高度（相对 Home，米）
     pub rtl_altitude_m: f32,
@@ -102,6 +116,16 @@ impl FlightModeManager {
             l1: L1Controller::default(),
             tecs: TecsController::default(),
             vtol: VtolTransitionManager::default(),
+            smart_rtl_path: SmartRtlPath::default(),
+            brake: BrakeController::default(),
+            circle: CircleController::default(),
+            follow: FollowController::default(),
+            throw_detector: ThrowDetector::default(),
+            system_id: SystemIdExcitation::default(),
+            follow_target_valid: false,
+            follow_target_pos_ned: [0.0; 3],
+            follow_target_vel_ned: [0.0; 3],
+            smart_rtl_index: 0,
             rtl_altitude_m: 15.0,
             max_lean_rad: 0.52,
             max_acro_rate_rad_s: 3.5,
@@ -194,6 +218,21 @@ impl FlightModeManager {
         self.target_heading_ne = norm.rotation().heading_ne();
     }
 
+    /// 更新 Follow 模式的目标机状态。目标数据通常来自 MAVLink FOLLOW_TARGET 或 DroneCAN。
+    pub fn set_follow_target(&mut self, position_ned: [f32; 3], velocity_ned: [f32; 3]) {
+        self.follow_target_pos_ned = position_ned;
+        self.follow_target_vel_ned = velocity_ned;
+        self.follow_target_valid = true;
+    }
+
+    pub fn clear_follow_target(&mut self) {
+        self.follow_target_valid = false;
+    }
+
+    pub fn clear_smart_rtl_path(&mut self) {
+        self.smart_rtl_path.clear();
+    }
+
     /// 获取当前 Guided 6-DOF 对偶四元数目标（若未设定则由 `guided_target_ned` 与期望航向构造）
     pub fn guided_pose_se3(&self) -> DualQuat<BodyFrd, WorldNed> {
         if let Some(pose) = self.guided_pose_se3 {
@@ -225,6 +264,13 @@ impl FlightModeManager {
                 | FlightMode::Cruise
                 | FlightMode::QLoiter
                 | FlightMode::QRtl
+                | FlightMode::Circle
+                | FlightMode::PosHold
+                | FlightMode::SmartRtl
+                | FlightMode::Follow
+                | FlightMode::FlowHold
+                | FlightMode::ZigZag
+                | FlightMode::SystemId
         );
         let requires_attitude = !matches!(new_mode, FlightMode::Manual | FlightMode::Acro);
 
@@ -252,6 +298,22 @@ impl FlightModeManager {
             FlightMode::Rtl | FlightMode::QRtl => {
                 self.rtl_phase = RtlPhase::Climb;
             }
+            FlightMode::SmartRtl => {
+                self.rtl_phase = RtlPhase::Cruise;
+                self.smart_rtl_index = self
+                    .smart_rtl_path
+                    .nearest_reverse_index(state.pos_ned.raw)
+                    .unwrap_or(0);
+            }
+            FlightMode::Circle => {
+                self.circle.reset(
+                    [state.pos_ned.x(), state.pos_ned.y()],
+                    -state.pos_ned.z(),
+                    heading_angle(state.att_b2n.heading_ne()),
+                );
+            }
+            FlightMode::Throw => self.throw_detector.reset(),
+            FlightMode::SystemId => self.system_id.reset(),
             FlightMode::QStabilize | FlightMode::QHover | FlightMode::QLoiter => {
                 self.vtol.request_multicopter();
             }
@@ -278,6 +340,11 @@ impl FlightModeManager {
         let (breach, fence_action) = self.fence.check(state.pos_ned.raw, self.home.ned_origin);
         self.last_fence_breach = breach;
         let eff_failsafe = higher_priority_failsafe(failsafe_action, fence_action);
+
+        // SmartRTL 记录有效位置，反向轨迹只在低频模式层使用，不进入 4 kHz 热路径。
+        if state.position_healthy && self.mode != FlightMode::SmartRtl {
+            self.smart_rtl_path.push(state.pos_ned.raw);
+        }
 
         // 2. 强制安全覆盖：紧急停桨 / 立即降落 / 无 GPS 降级返航
         match eff_failsafe {
@@ -342,6 +409,20 @@ impl FlightModeManager {
                 sp
             }
             FlightMode::QRtl => self.update_rtl(dt, vehicle_class, state, params, true),
+            FlightMode::Circle => self.update_circle(dt, vehicle_class, state, params),
+            FlightMode::PosHold => self.update_pos_hold(dt, vehicle_class, rc, state, params),
+            FlightMode::Brake => self.update_brake(dt, vehicle_class, state, params),
+            FlightMode::Follow => self.update_follow(dt, vehicle_class, state, params),
+            FlightMode::SmartRtl => self.update_smart_rtl(dt, vehicle_class, state, params),
+            FlightMode::Throw => self.update_throw(dt, vehicle_class, state, params),
+            FlightMode::SystemId => self.update_system_id(dt, vehicle_class, state, params),
+            FlightMode::GuidedNoGps => self.update_guided(dt, vehicle_class, state, params),
+            FlightMode::FlowHold => self.update_loiter(dt, vehicle_class, rc, state, params),
+            FlightMode::ZigZag => self.update_loiter(dt, vehicle_class, rc, state, params),
+            FlightMode::Drift | FlightMode::Sport | FlightMode::Autorotate | FlightMode::Turtle => {
+                self.update_acro(dt, vehicle_class, rc, state)
+            }
+            FlightMode::AutoTune => self.update_stabilize(dt, vehicle_class, rc, state),
         }
     }
 
@@ -546,6 +627,180 @@ impl FlightModeManager {
             attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
             yaw_weight: 1.0,
             collective_thrust: collective,
+            forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
+            tilt_angle_rad: 0.0,
+        }
+    }
+
+    fn update_position_target(
+        &mut self,
+        dt: f32,
+        state: &VehicleState,
+        target_ned: [f32; 3],
+        target_heading: [f32; 2],
+        target_speed: f32,
+    ) -> AttitudeRateSetpoint {
+        let target_att = self.mc_nav.update_horizontal_pos_quat(
+            dt,
+            [target_ned[0], target_ned[1]],
+            [state.pos_ned.x(), state.pos_ned.y()],
+            [state.vel_ned.x(), state.vel_ned.y()],
+            target_heading,
+            target_speed.max(0.5),
+        );
+        let collective = self.mc_nav.update_altitude(
+            dt,
+            -target_ned[2],
+            -state.pos_ned.z(),
+            -state.vel_ned.z(),
+            state.body_z_ned()[2],
+        );
+        AttitudeRateSetpoint {
+            target_att,
+            target_rate_ff: [0.0; 3],
+            attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
+            yaw_weight: 1.0,
+            collective_thrust: collective,
+            forward_thrust: 0.0,
+            force_body_ff: [0.0; 3],
+            tilt_angle_rad: 0.0,
+        }
+    }
+
+    fn update_circle(
+        &mut self,
+        dt: f32,
+        _vehicle_class: VehicleClass,
+        state: &VehicleState,
+        _params: &CoreParams,
+    ) -> AttitudeRateSetpoint {
+        let target = self.circle.update(dt);
+        self.update_position_target(dt, state, target.position_ned, target.heading_ne, 8.0)
+    }
+
+    fn update_pos_hold(
+        &mut self,
+        dt: f32,
+        vehicle_class: VehicleClass,
+        rc: &RcInput,
+        state: &VehicleState,
+        params: &CoreParams,
+    ) -> AttitudeRateSetpoint {
+        // PosHold 允许小范围横向操纵，松杆后由位置环自动刹停。
+        self.update_loiter(dt, vehicle_class, rc, state, params)
+    }
+
+    fn update_brake(
+        &mut self,
+        dt: f32,
+        _vehicle_class: VehicleClass,
+        state: &VehicleState,
+        _params: &CoreParams,
+    ) -> AttitudeRateSetpoint {
+        let target = self.brake.target(
+            state.pos_ned.raw,
+            [state.vel_ned.x(), state.vel_ned.y(), state.vel_ned.z()],
+        );
+        self.update_position_target(dt, state, target.position_ned, target.heading_ne, 4.0)
+    }
+
+    fn update_follow(
+        &mut self,
+        dt: f32,
+        _vehicle_class: VehicleClass,
+        state: &VehicleState,
+        _params: &CoreParams,
+    ) -> AttitudeRateSetpoint {
+        if !self.follow_target_valid {
+            return self.update_position_target(
+                dt,
+                state,
+                [state.pos_ned.x(), state.pos_ned.y(), state.pos_ned.z()],
+                state.att_b2n.heading_ne(),
+                1.0,
+            );
+        }
+        let target = self.follow.target(
+            self.follow_target_pos_ned,
+            self.follow_target_vel_ned,
+            state.pos_ned.raw,
+        );
+        self.update_position_target(dt, state, target.position_ned, target.heading_ne, self.follow.max_speed_mps)
+    }
+
+    fn update_smart_rtl(
+        &mut self,
+        dt: f32,
+        _vehicle_class: VehicleClass,
+        state: &VehicleState,
+        _params: &CoreParams,
+    ) -> AttitudeRateSetpoint {
+        let current = state.pos_ned.raw;
+        if let Some(target) = self.smart_rtl_path.reverse_target(self.smart_rtl_index) {
+            let dx = target[0] - current[0];
+            let dy = target[1] - current[1];
+            let dz = target[2] - current[2];
+            if dx * dx + dy * dy + dz * dz < 2.25 {
+                self.smart_rtl_index = self.smart_rtl_index.saturating_add(1);
+            }
+            if self.smart_rtl_index < self.smart_rtl_path.len() {
+                let p = self
+                    .smart_rtl_path
+                    .reverse_target(self.smart_rtl_index)
+                    .unwrap_or(self.home.ned_origin);
+                let h = horizontal_heading([p[0] - current[0], p[1] - current[1]]);
+                return self.update_position_target(dt, state, p, h, 6.0);
+            }
+        }
+        self.update_rtl(dt, VehicleClass::QuadCopter, state, _params, false)
+    }
+
+    fn update_throw(
+        &mut self,
+        dt: f32,
+        vehicle_class: VehicleClass,
+        state: &VehicleState,
+        params: &CoreParams,
+    ) -> AttitudeRateSetpoint {
+        let throw_state = self.throw_detector.update(
+            dt,
+            [state.vel_ned.x(), state.vel_ned.y(), state.vel_ned.z()],
+            [0.0, 0.0, 9.80665],
+        );
+        if throw_state == ThrowState::Detected {
+            self.target_alt_m = (-state.pos_ned.z()).max(self.target_alt_m + 5.0);
+            self.update_position_target(
+                dt,
+                state,
+                [state.pos_ned.x(), state.pos_ned.y(), -self.target_alt_m],
+                state.att_b2n.heading_ne(),
+                params.wpnav_speed_mps,
+            )
+        } else {
+            let mut sp = AttitudeRateSetpoint::from_quat(state.att_b2n, 0.0);
+            sp.attitude_mode = AttitudeControlMode::GeometricSo3;
+            if is_vtol(vehicle_class) {
+                sp.tilt_angle_rad = 0.0;
+            }
+            sp
+        }
+    }
+
+    fn update_system_id(
+        &mut self,
+        dt: f32,
+        _vehicle_class: VehicleClass,
+        state: &VehicleState,
+        params: &CoreParams,
+    ) -> AttitudeRateSetpoint {
+        let (rates, _) = self.system_id.update(dt);
+        AttitudeRateSetpoint {
+            target_att: state.att_b2n,
+            target_rate_ff: rates,
+            attitude_mode: AttitudeControlMode::RateOnly,
+            yaw_weight: 1.0,
+            collective_thrust: params.mot_thst_hover,
             forward_thrust: 0.0,
             force_body_ff: [0.0; 3],
             tilt_angle_rad: 0.0,
@@ -1259,6 +1514,16 @@ fn heading_ne_to_bearing_rad(h: [f32; 2]) -> f32 {
 fn bearing_rad_to_heading_ne(bearing_rad: f32) -> [f32; 2] {
     let (s, c) = libm::sincosf(bearing_rad);
     [c, s]
+}
+
+#[inline(always)]
+fn heading_angle(h: [f32; 2]) -> f32 {
+    libm::atan2f(h[1], h[0])
+}
+
+#[inline(always)]
+fn horizontal_heading(v: [f32; 2]) -> [f32; 2] {
+    normalize_ne(v)
 }
 
 #[inline(always)]

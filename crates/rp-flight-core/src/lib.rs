@@ -7,6 +7,16 @@ pub mod mission;
 pub mod modes;
 pub mod motor_test;
 pub mod nav;
+pub mod advanced_modes;
+pub mod failsafe;
+
+pub use advanced_modes::{
+    BrakeController, CircleController, FollowController, GuidanceTarget, SmartRtlPath,
+    SystemIdExcitation, ThrowDetector, ThrowState,
+};
+pub use failsafe::{
+    AdvancedFailsafeArbiter, FailsafeDecision, FailsafeInputs, FailsafePolicy, FailsafeSource,
+};
 
 pub use mission::{
     point_in_polygon, FenceBreach, GeoFenceChecker, GeoFenceConfig, MissionItem, MissionStore,
@@ -165,6 +175,7 @@ pub enum FailsafeAction {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FailsafeArbiter {
     pub active_action: Option<FailsafeAction>,
+    pub advanced: AdvancedFailsafeArbiter,
 }
 
 impl FailsafeArbiter {
@@ -189,6 +200,17 @@ impl FailsafeArbiter {
         };
         self.active_action = Some(action);
         action
+    }
+
+    /// 使用 ArduPilot 风格的多来源、带去抖和恢复滞回的失控仲裁。
+    pub fn evaluate_extended(
+        &mut self,
+        dt_s: f32,
+        input: FailsafeInputs,
+    ) -> FailsafeDecision {
+        let decision = self.advanced.evaluate(dt_s, input);
+        self.active_action = Some(decision.action);
+        decision
     }
 }
 

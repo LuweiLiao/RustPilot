@@ -707,6 +707,21 @@ fn flight_mode_short_name(mode: FlightMode) -> &'static str {
         FlightMode::QHover => "QHOVER",
         FlightMode::QLoiter => "QLOITER",
         FlightMode::QRtl => "QRTL",
+        FlightMode::Circle => "CIRCLE",
+        FlightMode::Drift => "DRIFT",
+        FlightMode::Sport => "SPORT",
+        FlightMode::AutoTune => "AUTOTUNE",
+        FlightMode::PosHold => "POSHOLD",
+        FlightMode::Brake => "BRAKE",
+        FlightMode::Throw => "THROW",
+        FlightMode::GuidedNoGps => "GUIDED_NOGPS",
+        FlightMode::SmartRtl => "SMART_RTL",
+        FlightMode::FlowHold => "FLOWHOLD",
+        FlightMode::Follow => "FOLLOW",
+        FlightMode::ZigZag => "ZIGZAG",
+        FlightMode::SystemId => "SYSTEMID",
+        FlightMode::Autorotate => "AUTOROTATE",
+        FlightMode::Turtle => "TURTLE",
     }
 }
 

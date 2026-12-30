@@ -10,6 +10,7 @@
 pub mod calibration;
 pub mod eskf;
 pub mod voter;
+pub mod lane_manager;
 
 pub use calibration::{
     AccelCalResult, AccelCalibrator, AccelFace, CalError, GyroCalStatus, GyroCalibrator,
@@ -21,6 +22,7 @@ pub use eskf::{
     STATE_DIM,
 };
 pub use voter::{ImuSlotHealth, MultiImuVoter, VoterConfig, VoterMode, VoterOutput, MAX_IMUS};
+pub use lane_manager::MultiLaneEskf;
 
 use rp_bus::{ImuFiltered, ImuSample, VehicleState};
 use rp_math::{clamp_f32, BiquadFilter, BodyFrd, EulerRpy, Mps, Mps2, Meters, Quat, RadPerSec, Vec3, WorldNed};

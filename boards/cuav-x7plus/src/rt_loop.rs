@@ -2261,6 +2261,21 @@ fn mode_change_banner(mode: FlightMode) -> &'static str {
         FlightMode::QHover => "Flight mode: QHOVER",
         FlightMode::QLoiter => "Flight mode: QLOITER",
         FlightMode::QRtl => "Flight mode: QRTL",
+        FlightMode::Circle => "Flight mode: CIRCLE",
+        FlightMode::Drift => "Flight mode: DRIFT",
+        FlightMode::Sport => "Flight mode: SPORT",
+        FlightMode::AutoTune => "Flight mode: AUTOTUNE",
+        FlightMode::PosHold => "Flight mode: POSHOLD",
+        FlightMode::Brake => "Flight mode: BRAKE",
+        FlightMode::Throw => "Flight mode: THROW",
+        FlightMode::GuidedNoGps => "Flight mode: GUIDED_NOGPS",
+        FlightMode::SmartRtl => "Flight mode: SMART_RTL",
+        FlightMode::FlowHold => "Flight mode: FLOWHOLD",
+        FlightMode::Follow => "Flight mode: FOLLOW",
+        FlightMode::ZigZag => "Flight mode: ZIGZAG",
+        FlightMode::SystemId => "Flight mode: SYSTEMID",
+        FlightMode::Autorotate => "Flight mode: AUTOROTATE",
+        FlightMode::Turtle => "Flight mode: TURTLE",
     }
 }
 
