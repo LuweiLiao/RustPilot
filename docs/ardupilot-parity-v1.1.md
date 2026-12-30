@@ -18,6 +18,7 @@
 - Brake、Circle、Follow、Throw、SystemID 已有独立的无堆制导组件，并接入 `FlightModeManager`。
 - 增加分层失控仲裁，支持遥控链路、地面站链路、GPS、EKF、地形、围栏、电池、碰撞和急停，带触发去抖与恢复滞回。
 - 增加 `MultiLaneEskf`，每条 lane 独立运行 ESKF，并按健康度和新息比选择活动 lane。
+- 增加固定容量 Terrain 网格、地形跟随、BendyRuler 风格避障、精确降落和降落伞部署状态机，并提供 `DISTANCE_SENSOR`、`OBSTACLE_DISTANCE`、`LANDING_TARGET`、`TERRAIN_DATA` 解码。
 
 ### MAVLink 外部控制
 
@@ -26,6 +27,7 @@
 - `SET_ATTITUDE_TARGET` 直接进入四元数姿态目标，协议层和控制热路径都不经过欧拉角。
 - SITL 已验证四元数姿态直控、局部 NED 位置直控、全球坐标位置直控和 `COMMAND_INT` 导航命令。
 - CUAV X7+ USB/TELEM1 已把这些外部控制消息送入 P2 导航环，姿态消息直接写入四元数目标，不经过欧拉角。
+- CUAV X7+ USB/TELEM1 已接收距离传感器、障碍物距离和精确降落目标，交给 P2 的避障和降落服务。
 - MAVLink v2 尾零截断已经在这些新消息的解码器中补齐，缺省尾字段会恢复为零。
 
 ## 验证结果

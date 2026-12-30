@@ -108,6 +108,7 @@ use rp_ap_compat::{
     MAV_STATE_CALIBRATING, MAV_STATE_STANDBY,
 };
 use rp_ap_compat::{decode_common_inbound, CommonInbound};
+use rp_ap_compat::{decode_service_inbound, ServiceInbound};
 use rp_bus::TimestampUs;
 use rp_drivers::ms5611::Ms5611Prom;
 use rp_drivers::{icm20689, icm42688p, rm3100, SensorRotation};
@@ -1627,7 +1628,11 @@ async fn telem1_mavlink_task(
                             }
                             let mut frame_copy = [0u8; 280];
                             frame_copy[..expect].copy_from_slice(&acc[..expect]);
-                            if let Some(common) = decode_common_inbound(&frame_copy[..expect]) {
+                            if let Some(service) = decode_service_inbound(&frame_copy[..expect]) {
+                                TELEM1_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                                handle_service_frame(service).await;
+                                resync_next_stx(&mut acc, &mut acc_len, expect);
+                            } else if let Some(common) = decode_common_inbound(&frame_copy[..expect]) {
                                 TELEM1_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
                                 handle_common_offboard_frame(common).await;
                                 resync_next_stx(&mut acc, &mut acc_len, expect);
@@ -2604,7 +2609,11 @@ async fn usb_mavlink_task(
                                 }
                                 let mut frame_copy = [0u8; 280];
                                 frame_copy[..expect].copy_from_slice(&acc[..expect]);
-                                if let Some(common) = decode_common_inbound(&frame_copy[..expect]) {
+                                if let Some(service) = decode_service_inbound(&frame_copy[..expect]) {
+                                    USB_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                                    handle_service_frame(service).await;
+                                    resync_next_stx(&mut acc, &mut acc_len, expect);
+                                } else if let Some(common) = decode_common_inbound(&frame_copy[..expect]) {
                                     USB_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
                                     handle_common_offboard_frame(common).await;
                                     resync_next_stx(&mut acc, &mut acc_len, expect);
@@ -2631,6 +2640,58 @@ async fn usb_mavlink_task(
 
         select(tx_fut, rx_fut).await;
         rt_loop::set_usb_connected_hint(false);
+    }
+}
+
+async fn handle_service_frame(service: ServiceInbound) {
+    match service {
+        ServiceInbound::DistanceSensor(msg) => {
+            if msg.current_distance_cm > 0 {
+                rt_loop::request_obstacle_sector(
+                    msg.orientation as usize % rp_flight_core::AVOIDANCE_SECTORS,
+                    msg.current_distance_cm as f32 * 0.01,
+                );
+            }
+        }
+        ServiceInbound::ObstacleDistance(msg) => {
+            for (index, distance) in msg.distances_cm.iter().enumerate() {
+                if *distance != 0 && *distance != u16::MAX {
+                    let angle = msg.angle_offset_rad + index as f32 * msg.increment_f_rad;
+                    let period = core::f32::consts::TAU;
+                    let mut wrapped = libm::fmodf(angle, period);
+                    if wrapped < 0.0 {
+                        wrapped += period;
+                    }
+                    let sector = ((wrapped / period)
+                        * rp_flight_core::AVOIDANCE_SECTORS as f32)
+                        as usize
+                        % rp_flight_core::AVOIDANCE_SECTORS;
+                    rt_loop::request_obstacle_sector(sector, *distance as f32 * 0.01);
+                }
+            }
+        }
+        ServiceInbound::LandingTarget(msg) => {
+            let distance = msg.distance_m.max(0.0);
+            let x = if msg.position_valid != 0 {
+                msg.x
+            } else {
+                libm::tanf(msg.angle_x_rad) * distance
+            };
+            let y = if msg.position_valid != 0 {
+                msg.y
+            } else {
+                libm::tanf(msg.angle_y_rad) * distance
+            };
+            rt_loop::request_landing_target(rp_flight_core::LandingTargetObservation {
+                timestamp_us: msg.time_usec,
+                x_body_m: x,
+                y_body_m: y,
+                distance_m: distance,
+                size_rad: msg.size_x_rad.max(msg.size_y_rad),
+                valid: msg.position_valid != 0 || distance > 0.0,
+            });
+        }
+        ServiceInbound::TerrainData(_) => {}
     }
 }
 

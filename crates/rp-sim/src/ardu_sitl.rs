@@ -54,12 +54,13 @@ use rp_ap_compat::mavlink_gcs::{
     MAV_MISSION_TYPE_MISSION, MAV_POWER_STATUS_BRICK_VALID, MAV_POWER_STATUS_SERVO_VALID,
     MAV_POWER_STATUS_USB_CONNECTED, MSG_ID_AUTOPILOT_VERSION,
 };
+use rp_ap_compat::{decode_common_inbound, CommonInbound};
+use rp_ap_compat::{decode_service_inbound, ServiceInbound};
 use rp_ap_compat::{
     encode_attitude, encode_heartbeat_with_state, encode_param_value, encode_param_value_raw,
-    DF_EV_ARMED, DF_EV_DISARMED,
-    MAVLINK_V2_STX, MAV_STATE_ACTIVE, MAV_STATE_CALIBRATING, MAV_STATE_STANDBY,
+    DF_EV_ARMED, DF_EV_DISARMED, MAVLINK_V2_STX, MAV_STATE_ACTIVE, MAV_STATE_CALIBRATING,
+    MAV_STATE_STANDBY,
 };
-use rp_ap_compat::{decode_common_inbound, CommonInbound};
 use rp_bus::{BatteryStatus, FlightBus, ImuSample, RcInput, TimestampUs};
 use rp_control::{
     apply_multicopter_idle_scaling, ActuatorFeedback, AllocationStatus, AttitudeRateSetpoint,
@@ -67,8 +68,8 @@ use rp_control::{
 };
 use rp_estimator::{AccelFace, EskfConfig, EskfCore, ImuFrontend};
 use rp_flight_core::{
-    Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, MissionItem,
-    MotorTestController, MotorTestRequest, MotorTestThrottleType, SafetyOutputStage,
+    Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, LandingTargetObservation,
+    MissionItem, MotorTestController, MotorTestRequest, MotorTestThrottleType, SafetyOutputStage,
     MAV_CMD_NAV_WAYPOINT,
 };
 use rp_logger::BlackboxStore;
@@ -571,7 +572,8 @@ impl ArduSitl {
         // 2. 前端低通滤波 + 500 Hz 15 态 Joseph ESKF 预测
         let filt = self.imu_front.process(&raw_imu, SITL_DT_S);
         self.bus.imu_filtered = filt;
-        self.eskf.predict_imu_at(now, SITL_DT_S, filt.gyro, filt.accel);
+        self.eskf
+            .predict_imu_at(now, SITL_DT_S, filt.gyro, filt.accel);
 
         // 50 Hz 合成气压计（MS5611 ISA）与三轴磁罗盘（机体 FRD 投影）融合
         if self.step_count.is_multiple_of(10) {
@@ -719,13 +721,10 @@ impl ArduSitl {
                 tgt_e.yaw * rad2deg,
                 e.yaw * rad2deg,
             );
-            self.blackbox.log_rcou(self.sim_time_us, &self.bus.actuators.pwm_us);
-            self.blackbox.log_imu(
-                self.sim_time_us,
-                filt.gyro.raw,
-                filt.accel.raw,
-                0,
-            );
+            self.blackbox
+                .log_rcou(self.sim_time_us, &self.bus.actuators.pwm_us);
+            self.blackbox
+                .log_imu(self.sim_time_us, filt.gyro.raw, filt.accel.raw, 0);
             self.blackbox.log_xkf1(
                 self.sim_time_us,
                 [e.roll * rad2deg, e.pitch * rad2deg, e.yaw * rad2deg],
@@ -767,7 +766,8 @@ impl ArduSitl {
     fn step_physics(&mut self, now: TimestampUs) -> io::Result<ImuSample> {
         match &mut self.backend {
             PhysicsBackend::Internal(plant) => {
-                let imu = plant.step_quad_x_with_drag(&self.bus.actuators.normalized, SITL_DT_S, now);
+                let imu =
+                    plant.step_quad_x_with_drag(&self.bus.actuators.normalized, SITL_DT_S, now);
                 let e = plant.att_b2n.to_euler();
                 self.truth_pos_ned = plant.pos_ned.raw;
                 self.truth_vel_ned = plant.vel_ned.raw;
@@ -786,6 +786,10 @@ impl ArduSitl {
 
     /// 处理一条来自 Mission Planner / QGC / MAVProxy 的完整入站 MAVLink v1/v2 帧
     pub fn handle_inbound_frame(&mut self, raw_frame: &[u8]) {
+        if let Some(service) = decode_service_inbound(raw_frame) {
+            self.handle_service_inbound(service);
+            return;
+        }
         // common.xml 外部控制消息优先于普通地面站分发器。这样 SET_ATTITUDE_TARGET
         // 和 SET_POSITION_TARGET_* 可以直接进入四元数/位置制导链路，避免先绕成欧拉角。
         if let Some(common) = decode_common_inbound(raw_frame) {
@@ -855,23 +859,48 @@ impl ArduSitl {
                     let idx = req.param_index as usize;
                     let seq = self.next_seq();
                     if idx < CoreParams::param_count() {
-                        if let Some(n) = encode_param_value(sys_id, 1, seq, &self.params, idx, &mut pkt) {
+                        if let Some(n) =
+                            encode_param_value(sys_id, 1, seq, &self.params, idx, &mut pkt)
+                        {
                             self.queue_frame(&pkt[..n]);
                         }
-                    } else if let Some((meta, value)) = self.extended_params.get_ap_by_index(idx - CoreParams::param_count()) {
-                        if let Some(n) = encode_param_value_raw(sys_id, 1, seq, meta, value, total_count, idx, &mut pkt) {
+                    } else if let Some((meta, value)) = self
+                        .extended_params
+                        .get_ap_by_index(idx - CoreParams::param_count())
+                    {
+                        if let Some(n) = encode_param_value_raw(
+                            sys_id,
+                            1,
+                            seq,
+                            meta,
+                            value,
+                            total_count,
+                            idx,
+                            &mut pkt,
+                        ) {
                             self.queue_frame(&pkt[..n]);
                         }
                     }
                 } else if let Ok(name) = core::str::from_utf8(&req.param_id[..req.param_id_len]) {
                     let seq = self.next_seq();
                     if let Some(idx) = CoreParams::find_index(name) {
-                        if let Some(n) = encode_param_value(sys_id, 1, seq, &self.params, idx, &mut pkt) {
+                        if let Some(n) =
+                            encode_param_value(sys_id, 1, seq, &self.params, idx, &mut pkt)
+                        {
                             self.queue_frame(&pkt[..n]);
                         }
                     } else if let Some(ext_idx) = ExtendedParams::<768>::find_index(name) {
                         if let Some((meta, value)) = self.extended_params.get_ap_by_index(ext_idx) {
-                            if let Some(n) = encode_param_value_raw(sys_id, 1, seq, meta, value, total_count, CoreParams::param_count() + ext_idx, &mut pkt) {
+                            if let Some(n) = encode_param_value_raw(
+                                sys_id,
+                                1,
+                                seq,
+                                meta,
+                                value,
+                                total_count,
+                                CoreParams::param_count() + ext_idx,
+                                &mut pkt,
+                            ) {
                                 self.queue_frame(&pkt[..n]);
                             }
                         }
@@ -887,7 +916,10 @@ impl ArduSitl {
                 if let Ok(name) = core::str::from_utf8(&name_buf[..name_len]) {
                     let core_idx = self.params.set_ap_by_name(name, value);
                     let ext_idx = if core_idx.is_err() {
-                        self.extended_params.set_ap_by_name(name, value).ok().map(|idx| CoreParams::param_count() + idx)
+                        self.extended_params
+                            .set_ap_by_name(name, value)
+                            .ok()
+                            .map(|idx| CoreParams::param_count() + idx)
                     } else {
                         None
                     };
@@ -911,8 +943,20 @@ impl ArduSitl {
                     } else if let Some(idx) = ext_idx {
                         let mut pkt = [0u8; 280];
                         let seq = self.next_seq();
-                        if let Some((meta, value)) = self.extended_params.get_ap_by_index(idx - CoreParams::param_count()) {
-                            if let Some(n) = encode_param_value_raw(sys_id, 1, seq, meta, value, CoreParams::param_count() + self.extended_params.count(), idx, &mut pkt) {
+                        if let Some((meta, value)) = self
+                            .extended_params
+                            .get_ap_by_index(idx - CoreParams::param_count())
+                        {
+                            if let Some(n) = encode_param_value_raw(
+                                sys_id,
+                                1,
+                                seq,
+                                meta,
+                                value,
+                                CoreParams::param_count() + self.extended_params.count(),
+                                idx,
+                                &mut pkt,
+                            ) {
                                 self.queue_frame(&pkt[..n]);
                             }
                         }
@@ -1222,20 +1266,89 @@ impl ArduSitl {
         }
     }
 
+    fn handle_service_inbound(&mut self, service: ServiceInbound) {
+        match service {
+            ServiceInbound::DistanceSensor(msg) => {
+                let sector = (msg.orientation as usize) % rp_flight_core::AVOIDANCE_SECTORS;
+                if msg.current_distance_cm > 0 {
+                    let _ = self
+                        .mode_mgr
+                        .update_obstacle_sector(sector, msg.current_distance_cm as f32 * 0.01);
+                }
+            }
+            ServiceInbound::ObstacleDistance(msg) => {
+                for (index, distance) in msg.distances_cm.iter().enumerate() {
+                    if *distance == 0 || *distance == u16::MAX {
+                        continue;
+                    }
+                    let angle = msg.angle_offset_rad + index as f32 * msg.increment_f_rad;
+                    let _ = self
+                        .mode_mgr
+                        .avoidance
+                        .update_angle(angle, *distance as f32 * 0.01);
+                }
+            }
+            ServiceInbound::LandingTarget(msg) => {
+                let distance = msg.distance_m.max(0.0);
+                let x = if msg.position_valid != 0 {
+                    msg.x
+                } else {
+                    msg.angle_x_rad.tan() * distance
+                };
+                let y = if msg.position_valid != 0 {
+                    msg.y
+                } else {
+                    msg.angle_y_rad.tan() * distance
+                };
+                let _ = msg.z;
+                self.mode_mgr
+                    .update_landing_target(LandingTargetObservation {
+                        timestamp_us: msg.time_usec,
+                        x_body_m: x,
+                        y_body_m: y,
+                        distance_m: distance,
+                        size_rad: msg.size_x_rad.max(msg.size_y_rad),
+                        valid: msg.position_valid != 0 || distance > 0.0,
+                    });
+            }
+            ServiceInbound::TerrainData(msg) => {
+                let spacing = msg.grid_spacing_m.max(1) as f32;
+                let ned = self.home.geo_to_ned(
+                    msg.latitude_e7 as f64 * 1e-7,
+                    msg.longitude_e7 as f64 * 1e-7,
+                    0.0,
+                );
+                self.mode_mgr
+                    .configure_terrain([ned[0] - spacing * 2.0, ned[1] - spacing * 2.0], spacing);
+                for (index, height_dm) in msg.heights_dm.iter().enumerate() {
+                    let x = index % 4;
+                    let y = index / 4;
+                    let _ = self
+                        .mode_mgr
+                        .set_terrain_cell(x, y, *height_dm as f32 * 0.1);
+                }
+                self.mode_mgr.terrain_follower.enabled = true;
+            }
+        }
+    }
+
     fn handle_common_inbound(&mut self, common: CommonInbound) {
         match common {
             CommonInbound::SetAttitudeTarget(target) => {
                 if target.target_system != 0 && target.target_system != self.sys_id() {
                     return;
                 }
-                let q = Quat::from_wxyz_normalized(target.q[0], target.q[1], target.q[2], target.q[3]);
+                let q =
+                    Quat::from_wxyz_normalized(target.q[0], target.q[1], target.q[2], target.q[3]);
                 let mode = if target.type_mask & 0x80 != 0 {
                     rp_control::AttitudeControlMode::RateOnly
                 } else {
                     rp_control::AttitudeControlMode::GeometricSo3
                 };
                 self.mode_mgr.set_guided_attitude(q, target.thrust, mode);
-                let _ = self.mode_mgr.set_mode(FlightMode::GuidedNoGps, &self.bus.state);
+                let _ = self
+                    .mode_mgr
+                    .set_mode(FlightMode::GuidedNoGps, &self.bus.state);
             }
             CommonInbound::SetPositionTargetLocalNed(target) => {
                 if target.target_system != 0 && target.target_system != self.sys_id() {
@@ -1307,13 +1420,21 @@ impl ArduSitl {
                 if current.target_system != 0 && current.target_system != self.sys_id() {
                     return;
                 }
-                let _ = self.mode_mgr.mission.set_current_index(current.seq as usize);
+                let _ = self
+                    .mode_mgr
+                    .mission
+                    .set_current_index(current.seq as usize);
             }
             CommonInbound::MissionRequest(request) => {
                 if request.target_system != 0 && request.target_system != self.sys_id() {
                     return;
                 }
-                if let Some(it) = self.mode_mgr.mission.get_item(request.seq as usize).copied() {
+                if let Some(it) = self
+                    .mode_mgr
+                    .mission
+                    .get_item(request.seq as usize)
+                    .copied()
+                {
                     let wire = MissionItemInt {
                         src_sys_id: self.sys_id(),
                         src_comp_id: 1,
@@ -1335,7 +1456,8 @@ impl ArduSitl {
                     };
                     let mut pkt = [0u8; 280];
                     let seq = self.next_seq();
-                    if let Some(n) = encode_mission_item_int(self.sys_id(), 1, seq, &wire, &mut pkt) {
+                    if let Some(n) = encode_mission_item_int(self.sys_id(), 1, seq, &wire, &mut pkt)
+                    {
                         self.queue_frame(&pkt[..n]);
                     }
                 }
@@ -1682,10 +1804,16 @@ impl ArduSitl {
     }
 
     fn send_ardupilot_banner(&mut self) {
-        self.push_statustext(MAV_SEVERITY_INFO, "ArduCopter V4.6.0-RustPilot (v1.0.0 SITL)");
+        self.push_statustext(
+            MAV_SEVERITY_INFO,
+            "ArduCopter V4.6.0-RustPilot (v1.0.0 SITL)",
+        );
         let b2 = format!("SITL Backend: {} | 500Hz ESKF", self.backend.name());
         self.push_statustext(MAV_SEVERITY_INFO, &b2);
-        self.push_statustext(MAV_SEVERITY_INFO, "CUAV-X7Plus-SITL 51710001 52500900 00000001");
+        self.push_statustext(
+            MAV_SEVERITY_INFO,
+            "CUAV-X7Plus-SITL 51710001 52500900 00000001",
+        );
         let b4 = format!(
             "Frame: {:?} | PARAMS={}",
             self.vehicle,
@@ -1693,9 +1821,18 @@ impl ArduSitl {
         );
         self.push_statustext(MAV_SEVERITY_INFO, &b4);
         self.push_statustext(MAV_SEVERITY_INFO, "RCOut: PWM400:1-4 PWM50:5-8");
-        self.push_statustext(MAV_SEVERITY_INFO, "IMU0:ICM42688P IMU1:ICM20689 IMU2:ICM20689");
-        self.push_statustext(MAV_SEVERITY_INFO, "BARO:2xMS5611 MAG:RM3100(SITL) GPS:3D-14sat");
-        self.push_statustext(MAV_SEVERITY_NOTICE, "PreArm: All checks passed, ready to arm");
+        self.push_statustext(
+            MAV_SEVERITY_INFO,
+            "IMU0:ICM42688P IMU1:ICM20689 IMU2:ICM20689",
+        );
+        self.push_statustext(
+            MAV_SEVERITY_INFO,
+            "BARO:2xMS5611 MAG:RM3100(SITL) GPS:3D-14sat",
+        );
+        self.push_statustext(
+            MAV_SEVERITY_NOTICE,
+            "PreArm: All checks passed, ready to arm",
+        );
     }
 
     fn send_autopilot_version(&mut self) {
@@ -2010,17 +2147,7 @@ impl ArduSitl {
         // 20 Hz ATTITUDE
         let seq = self.next_seq();
         if let Some(n) = encode_attitude(
-            sys_id,
-            1,
-            seq,
-            boot_ms,
-            e.roll,
-            e.pitch,
-            e.yaw,
-            g[0],
-            g[1],
-            g[2],
-            &mut pkt,
+            sys_id, 1, seq, boot_ms, e.roll, e.pitch, e.yaw, g[0], g[1], g[2], &mut pkt,
         ) {
             self.queue_frame(&pkt[..n]);
         }
@@ -2110,15 +2237,9 @@ impl ArduSitl {
             let mut pwm8 = [1000u16; 8];
             pwm8.copy_from_slice(&self.bus.actuators.pwm_us[..8]);
             let seq = self.next_seq();
-            if let Some(n) = encode_servo_output_raw(
-                sys_id,
-                1,
-                seq,
-                self.sim_time_us as u32,
-                0,
-                &pwm8,
-                &mut pkt,
-            ) {
+            if let Some(n) =
+                encode_servo_output_raw(sys_id, 1, seq, self.sim_time_us as u32, 0, &pwm8, &mut pkt)
+            {
                 self.queue_frame(&pkt[..n]);
             }
 
@@ -2260,8 +2381,8 @@ fn isa_pressure_pa(alt_m: f32) -> f32 {
 mod tests {
     use super::*;
     use rp_ap_compat::{
-        encode_command_long, encode_mavlink_v2, MAV_CMD_COMPONENT_ARM_DISARM,
-        CRC_EXTRA_SET_ATTITUDE_TARGET, CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED,
+        encode_command_long, encode_mavlink_v2, CRC_EXTRA_SET_ATTITUDE_TARGET,
+        CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED, MAV_CMD_COMPONENT_ARM_DISARM,
         MSG_ID_SET_ATTITUDE_TARGET, MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
     };
 

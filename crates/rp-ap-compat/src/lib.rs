@@ -16,6 +16,7 @@ pub mod dataflash;
 pub mod mavftp;
 pub mod mavlink_ardupilot;
 pub mod mavlink_common;
+pub mod mavlink_services;
 pub mod mavlink_ext;
 pub mod mavlink_gcs;
 pub mod osd;
@@ -87,6 +88,14 @@ pub use mavlink_common::{
     CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED, MSG_ID_COMMAND_INT, MSG_ID_MISSION_ITEM,
     MSG_ID_MISSION_REQUEST, MSG_ID_MISSION_SET_CURRENT, MSG_ID_SET_ATTITUDE_TARGET,
     MSG_ID_SET_POSITION_TARGET_GLOBAL_INT, MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
+};
+pub use mavlink_services::{
+    decode_distance_sensor, decode_landing_target, decode_obstacle_distance,
+    decode_service_inbound, decode_terrain_data, DistanceSensorMsg, LandingTargetMsg,
+    ObstacleDistanceMsg, ServiceInbound, TerrainDataMsg, CRC_EXTRA_DISTANCE_SENSOR,
+    CRC_EXTRA_LANDING_TARGET, CRC_EXTRA_OBSTACLE_DISTANCE, CRC_EXTRA_TERRAIN_DATA,
+    MSG_ID_DISTANCE_SENSOR, MSG_ID_LANDING_TARGET, MSG_ID_OBSTACLE_DISTANCE,
+    MSG_ID_TERRAIN_DATA,
 };
 
 pub use osd::{

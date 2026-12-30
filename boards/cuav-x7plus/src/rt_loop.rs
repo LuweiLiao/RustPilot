@@ -57,6 +57,7 @@ use rp_estimator::{
 use rp_flight_core::{
     Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, MissionItem,
     MotorTestController, MotorTestRejectReason, MotorTestRequest, SafetyOutputStage,
+    LandingTargetObservation,
 };
 use rp_math::{BodyFrd, EulerRpy, Meters, Mps, Mps2, Quat, RadPerSec, Vec3, WorldNed};
 use rp_params::CoreParams;
@@ -888,6 +889,9 @@ pub struct GuidedAttitudeCommand {
 
 static GUIDED_ATTITUDE_SIGNAL: Signal<CriticalSectionRawMutex, GuidedAttitudeCommand> =
     Signal::new();
+static OBSTACLE_SECTOR_SIGNAL: Signal<CriticalSectionRawMutex, (usize, f32)> = Signal::new();
+static LANDING_TARGET_SIGNAL: Signal<CriticalSectionRawMutex, LandingTargetObservation> =
+    Signal::new();
 static CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, CalCommand> = Signal::new();
 static MOTOR_TEST_SIGNAL: Signal<CriticalSectionRawMutex, MotorTestCmd> = Signal::new();
 static CAL_EVENT_CH: Channel<CriticalSectionRawMutex, CalEvent, 8> = Channel::new();
@@ -1038,6 +1042,16 @@ pub fn request_guided_target_ned(target_ned: [f32; 3]) {
 #[inline]
 pub fn request_guided_attitude(command: GuidedAttitudeCommand) {
     GUIDED_ATTITUDE_SIGNAL.signal(command);
+}
+
+#[inline]
+pub fn request_obstacle_sector(sector: usize, distance_m: f32) {
+    OBSTACLE_SECTOR_SIGNAL.signal((sector, distance_m));
+}
+
+#[inline]
+pub fn request_landing_target(observation: LandingTargetObservation) {
+    LANDING_TARGET_SIGNAL.signal(observation);
 }
 
 #[inline]
@@ -2063,6 +2077,12 @@ pub async fn p2_eskf_fusion_task(
                 command.attitude_mode,
             );
             let _ = dtcm.mode_mgr.set_mode(FlightMode::GuidedNoGps, &state);
+        }
+        while let Some((sector, distance_m)) = OBSTACLE_SECTOR_SIGNAL.try_take() {
+            let _ = dtcm.mode_mgr.update_obstacle_sector(sector, distance_m);
+        }
+        if let Some(observation) = LANDING_TARGET_SIGNAL.try_take() {
+            dtcm.mode_mgr.update_landing_target(observation);
         }
         if let Some(req_mode) = MODE_CMD_SIGNAL.try_take() {
             let prev = dtcm.mode_mgr.mode();

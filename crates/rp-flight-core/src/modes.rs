@@ -11,19 +11,23 @@ use rp_math::{clamp_f32, BodyFrd, DualQuat, Quat, WorldNed};
 use rp_params::CoreParams;
 use rp_vehicles::{FlightMode, VehicleClass};
 
+use crate::advanced_modes::{
+    BrakeController, CircleController, FollowController, SmartRtlPath, SystemIdExcitation,
+    ThrowDetector, ThrowState,
+};
+use crate::avoidance::ObstacleAvoidance;
 use crate::mission::{
     FenceBreach, GeoFenceChecker, MissionStore, RallyStore, MAV_CMD_DO_VTOL_TRANSITION,
     MAV_CMD_NAV_LAND, MAV_CMD_NAV_LOITER_TIME, MAV_CMD_NAV_LOITER_TURNS, MAV_CMD_NAV_LOITER_UNLIM,
     MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_CMD_NAV_TAKEOFF, MAV_CMD_NAV_WAYPOINT,
 };
-use crate::advanced_modes::{
-    BrakeController, CircleController, FollowController, SmartRtlPath, SystemIdExcitation,
-    ThrowDetector, ThrowState,
-};
 use crate::nav::{
     L1Controller, LandingDetector, MulticopterNavController, TecsController, VtolPhase,
     VtolTransitionManager,
 };
+use crate::parachute::{ParachuteController, ParachuteInputs};
+use crate::precision_land::{LandingTargetObservation, PrecisionLandingController};
+use crate::terrain::{TerrainFollower, TerrainGrid};
 use crate::FailsafeAction;
 
 /// 返航点（Home）坐标快照
@@ -64,6 +68,11 @@ pub struct FlightModeManager {
     pub follow: FollowController,
     pub throw_detector: ThrowDetector,
     pub system_id: SystemIdExcitation,
+    pub terrain: TerrainGrid,
+    pub terrain_follower: TerrainFollower,
+    pub avoidance: ObstacleAvoidance,
+    pub precision_landing: PrecisionLandingController,
+    pub parachute: ParachuteController,
     pub follow_target_valid: bool,
     pub follow_target_pos_ned: [f32; 3],
     pub follow_target_vel_ned: [f32; 3],
@@ -122,6 +131,11 @@ impl FlightModeManager {
             follow: FollowController::default(),
             throw_detector: ThrowDetector::default(),
             system_id: SystemIdExcitation::default(),
+            terrain: TerrainGrid::default(),
+            terrain_follower: TerrainFollower::default(),
+            avoidance: ObstacleAvoidance::default(),
+            precision_landing: PrecisionLandingController::default(),
+            parachute: ParachuteController::default(),
             follow_target_valid: false,
             follow_target_pos_ned: [0.0; 3],
             follow_target_vel_ned: [0.0; 3],
@@ -233,6 +247,26 @@ impl FlightModeManager {
         self.smart_rtl_path.clear();
     }
 
+    pub fn set_terrain_cell(&mut self, x: usize, y: usize, altitude_m: f32) -> bool {
+        self.terrain.set_cell(x, y, altitude_m)
+    }
+
+    pub fn configure_terrain(&mut self, origin_ne_m: [f32; 2], cell_size_m: f32) {
+        self.terrain.configure(origin_ne_m, cell_size_m);
+    }
+
+    pub fn update_obstacle_sector(&mut self, sector: usize, distance_m: f32) -> bool {
+        self.avoidance.update_sector(sector, distance_m)
+    }
+
+    pub fn update_landing_target(&mut self, observation: LandingTargetObservation) {
+        self.precision_landing.update_observation(observation);
+    }
+
+    pub fn update_parachute(&mut self, dt_s: f32, input: ParachuteInputs) -> u16 {
+        self.parachute.update(dt_s, input)
+    }
+
     /// 获取当前 Guided 6-DOF 对偶四元数目标（若未设定则由 `guided_target_ned` 与期望航向构造）
     pub fn guided_pose_se3(&self) -> DualQuat<BodyFrd, WorldNed> {
         if let Some(pose) = self.guided_pose_se3 {
@@ -335,6 +369,27 @@ impl FlightModeManager {
         failsafe_action: FailsafeAction,
     ) -> AttitudeRateSetpoint {
         let dt = clamp_f32(dt_s, 1e-4, 0.2);
+
+        self.terrain.advance_time(dt);
+        if state.position_healthy {
+            let current_altitude = -state.pos_ned.z();
+            let terrain_query = self
+                .terrain
+                .query([state.pos_ned.x(), state.pos_ned.y()], current_altitude);
+            if let Some(target_altitude) = self
+                .terrain_follower
+                .target_altitude(terrain_query, current_altitude)
+            {
+                self.target_alt_m = target_altitude;
+            }
+        }
+        let avoidance = self.avoidance.choose(
+            heading_angle(state.att_b2n.heading_ne()),
+            params.wpnav_speed_mps,
+        );
+        if avoidance.emergency_stop {
+            return AttitudeRateSetpoint::zero();
+        }
 
         // 1. 电子围栏实时评估并与输入 Failsafe 合并取更高严重级别
         let (breach, fence_action) = self.fence.check(state.pos_ned.raw, self.home.ned_origin);
@@ -516,7 +571,11 @@ impl FlightModeManager {
         let thr = clamp_f32(rc.throttle, 0.0, 1.0);
         let is_fw = vehicle_class == VehicleClass::FixedWing;
         AttitudeRateSetpoint {
-            target_att: quat_from_heading_and_stick_tilt(self.target_heading_ne, roll_cmd, pitch_cmd),
+            target_att: quat_from_heading_and_stick_tilt(
+                self.target_heading_ne,
+                roll_cmd,
+                pitch_cmd,
+            ),
             target_rate_ff: [0.0, 0.0, yaw_rate],
             attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
             yaw_weight: 1.0,
@@ -552,14 +611,18 @@ impl FlightModeManager {
         let cur_alt = -state.pos_ned.z();
         let cur_climb = -state.vel_ned.z();
         let tilt_cos = state.body_z_ned()[2];
-        let collective = self
-            .mc_nav
-            .update_altitude(dt, self.target_alt_m, cur_alt, cur_climb, tilt_cos);
+        let collective =
+            self.mc_nav
+                .update_altitude(dt, self.target_alt_m, cur_alt, cur_climb, tilt_cos);
 
         let roll_cmd = clamp_f32(rc.roll, -1.0, 1.0) * self.max_lean_rad;
         let pitch_cmd = clamp_f32(rc.pitch, -1.0, 1.0) * self.max_lean_rad;
         AttitudeRateSetpoint {
-            target_att: quat_from_heading_and_stick_tilt(self.target_heading_ne, roll_cmd, pitch_cmd),
+            target_att: quat_from_heading_and_stick_tilt(
+                self.target_heading_ne,
+                roll_cmd,
+                pitch_cmd,
+            ),
             target_rate_ff: [0.0, 0.0, yaw_rate],
             attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
             yaw_weight: 1.0,
@@ -726,7 +789,13 @@ impl FlightModeManager {
             self.follow_target_vel_ned,
             state.pos_ned.raw,
         );
-        self.update_position_target(dt, state, target.position_ned, target.heading_ne, self.follow.max_speed_mps)
+        self.update_position_target(
+            dt,
+            state,
+            target.position_ned,
+            target.heading_ne,
+            self.follow.max_speed_mps,
+        )
     }
 
     fn update_smart_rtl(
@@ -1148,7 +1217,7 @@ impl FlightModeManager {
             0.0
         };
 
-        let target_att = if state.position_healthy {
+        let mut target_att = if state.position_healthy {
             self.mc_nav.update_horizontal_pos_quat(
                 dt,
                 self.target_pos_ne,
@@ -1165,13 +1234,32 @@ impl FlightModeManager {
             )
         };
 
+        let landing_cmd = self.precision_landing.update(dt, -state.pos_ned.z());
+        if landing_cmd.target_visible {
+            let body_x = state.att_b2n.body_x_in_to();
+            let body_y = state.att_b2n.body_y_in_to();
+            self.target_pos_ne[0] += (body_x[0] * landing_cmd.lateral_velocity_body_mps[0]
+                + body_y[0] * landing_cmd.lateral_velocity_body_mps[1])
+                * dt;
+            self.target_pos_ne[1] += (body_x[1] * landing_cmd.lateral_velocity_body_mps[0]
+                + body_y[1] * landing_cmd.lateral_velocity_body_mps[1])
+                * dt;
+            if state.position_healthy {
+                target_att = self.mc_nav.update_horizontal_pos_quat(
+                    dt,
+                    self.target_pos_ne,
+                    [state.pos_ned.x(), state.pos_ned.y()],
+                    [state.vel_ned.x(), state.vel_ned.y()],
+                    self.target_heading_ne,
+                    params.wpnav_speed_mps.min(3.0),
+                );
+            }
+        }
+
         let tilt_cos = state.body_z_ned()[2];
-        let collective = self.mc_nav.update_climb_rate(
-            dt,
-            -self.land_descent_mps,
-            -state.vel_ned.z(),
-            tilt_cos,
-        );
+        let collective =
+            self.mc_nav
+                .update_climb_rate(dt, -self.land_descent_mps, -state.vel_ned.z(), tilt_cos);
         let landed = self.landing_detector.update(
             dt,
             state.vel_ned.z(),
@@ -1287,7 +1375,10 @@ impl FlightModeManager {
             } else {
                 0.0
             };
-            (mc_lift, vtol_aux_value(vehicle_class, b.fw_weight, b.tilt_rad))
+            (
+                mc_lift,
+                vtol_aux_value(vehicle_class, b.fw_weight, b.tilt_rad),
+            )
         } else {
             (0.0, 0.0)
         };
@@ -1319,7 +1410,8 @@ impl FlightModeManager {
         let cur_ne = [state.pos_ned.x(), state.pos_ned.y()];
         let dist = horiz_dist(cur_ne, target_ne);
         if dist > params.wpnav_radius_m.max(1.5) {
-            self.target_heading_ne = normalize_ne([target_ne[0] - cur_ne[0], target_ne[1] - cur_ne[1]]);
+            self.target_heading_ne =
+                normalize_ne([target_ne[0] - cur_ne[0], target_ne[1] - cur_ne[1]]);
         }
 
         let target_att = self.mc_nav.update_horizontal_pos_quat(
@@ -1528,7 +1620,10 @@ fn horizontal_heading(v: [f32; 2]) -> [f32; 2] {
 
 #[inline(always)]
 fn is_vtol(class: VehicleClass) -> bool {
-    matches!(class, VehicleClass::VtolQuadPlane | VehicleClass::VtolTiltrotor)
+    matches!(
+        class,
+        VehicleClass::VtolQuadPlane | VehicleClass::VtolTiltrotor
+    )
 }
 
 #[inline(always)]
@@ -1566,10 +1661,8 @@ fn effective_airspeed(state: &VehicleState) -> f32 {
             return ias;
         }
     }
-    libm::sqrtf(
-        state.vel_ned.x() * state.vel_ned.x() + state.vel_ned.y() * state.vel_ned.y(),
-    )
-    .max(1.0)
+    libm::sqrtf(state.vel_ned.x() * state.vel_ned.x() + state.vel_ned.y() * state.vel_ned.y())
+        .max(1.0)
 }
 
 const fn failsafe_rank(action: FailsafeAction) -> u8 {
@@ -1645,7 +1738,14 @@ mod tests {
             throttle: 0.6,
             ..Default::default()
         };
-        let sp_stab = mgr.update(0.02, VehicleClass::QuadCopter, &rc_roll, &st, &params, FailsafeAction::None);
+        let sp_stab = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc_roll,
+            &st,
+            &params,
+            FailsafeAction::None,
+        );
         let e_stab = sp_stab.target_euler_for_telemetry();
         assert!(e_stab.roll > 0.2);
         assert!(e_stab.pitch < -0.1);
@@ -1654,28 +1754,66 @@ mod tests {
         // 2. AltHold：载具掉高到 8m（目标 10m）-> 油门高于悬停 0.5
         assert!(mgr.set_mode(FlightMode::AltHold, &st));
         let st_low = healthy_state([0.0, 0.0, -8.0], [0.0; 3], true);
-        let sp_alt = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &st_low, &params, FailsafeAction::None);
+        let sp_alt = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc_neutral,
+            &st_low,
+            &params,
+            FailsafeAction::None,
+        );
         assert!(sp_alt.collective_thrust > 0.55);
 
         // 3. Loiter：载具漂移至南边 -5m -> 期望推力向量 (-body_z) 应指向北偏上
         assert!(mgr.set_mode(FlightMode::Loiter, &st));
         let st_drift = healthy_state([-5.0, 0.0, -10.0], [0.0; 3], true);
-        let sp_loit = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &st_drift, &params, FailsafeAction::None);
-        assert!(sp_loit.target_att.body_z_in_to()[0] < -0.05, "thrust should tilt North");
+        let sp_loit = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc_neutral,
+            &st_drift,
+            &params,
+            FailsafeAction::None,
+        );
+        assert!(
+            sp_loit.target_att.body_z_in_to()[0] < -0.05,
+            "thrust should tilt North"
+        );
         assert!(sp_loit.target_euler_for_telemetry().pitch < -0.05);
 
         // 4. Auto：依次执行 WP0(20,0,15) -> WP1(20,20,15)
         let ground_home = healthy_state([0.0, 0.0, 0.0], [0.0; 3], true);
         mgr.set_home_from_state(&ground_home, 300_000_000, 1_200_000_000, 0.0);
         assert!(mgr.mission.set_expected_count(2));
-        assert!(mgr.mission.set_item(MissionItem::local_ned_waypoint(0, 20.0, 0.0, 15.0)));
-        assert!(mgr.mission.set_item(MissionItem::local_ned_waypoint(1, 20.0, 20.0, 15.0)));
+        assert!(mgr
+            .mission
+            .set_item(MissionItem::local_ned_waypoint(0, 20.0, 0.0, 15.0)));
+        assert!(mgr
+            .mission
+            .set_item(MissionItem::local_ned_waypoint(1, 20.0, 20.0, 15.0)));
         assert!(mgr.set_mode(FlightMode::Auto, &st));
-        let sp_wp0 = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &st, &params, FailsafeAction::None);
-        assert!(sp_wp0.target_euler_for_telemetry().pitch < -0.05, "should pitch forward toward WP0");
+        let sp_wp0 = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc_neutral,
+            &st,
+            &params,
+            FailsafeAction::None,
+        );
+        assert!(
+            sp_wp0.target_euler_for_telemetry().pitch < -0.05,
+            "should pitch forward toward WP0"
+        );
         // 到达 WP0 后自动推进至 WP1
         let at_wp0 = healthy_state([20.0, 0.0, -15.0], [0.0; 3], true);
-        let _ = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &at_wp0, &params, FailsafeAction::None);
+        let _ = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc_neutral,
+            &at_wp0,
+            &params,
+            FailsafeAction::None,
+        );
         assert_eq!(mgr.mission.current_index(), 1);
 
         // 5. RTL（含备降点）：先爬升至 rtl_altitude -> 巡航返航 -> 到达后降落
@@ -1683,13 +1821,37 @@ mod tests {
         let far_state = healthy_state([95.0, 0.0, -5.0], [0.0; 3], true);
         assert!(mgr.set_mode(FlightMode::Rtl, &far_state));
         assert_eq!(mgr.rtl_phase(), RtlPhase::Climb);
-        let sp_climb = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &far_state, &params, FailsafeAction::None);
-        assert!(sp_climb.collective_thrust > 0.6, "RTL climb should command high thrust");
+        let sp_climb = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc_neutral,
+            &far_state,
+            &params,
+            FailsafeAction::None,
+        );
+        assert!(
+            sp_climb.collective_thrust > 0.6,
+            "RTL climb should command high thrust"
+        );
         // 爬升到位后切入 Cruise，紧接着位于备降点附近切入 DescendLand
         let high_near_rally = healthy_state([99.5, 0.0, -16.0], [0.0; 3], true);
-        let _ = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &high_near_rally, &params, FailsafeAction::None);
+        let _ = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc_neutral,
+            &high_near_rally,
+            &params,
+            FailsafeAction::None,
+        );
         assert_eq!(mgr.rtl_phase(), RtlPhase::Cruise);
-        let _ = mgr.update(0.02, VehicleClass::QuadCopter, &rc_neutral, &high_near_rally, &params, FailsafeAction::None);
+        let _ = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc_neutral,
+            &high_near_rally,
+            &params,
+            FailsafeAction::None,
+        );
         assert_eq!(mgr.rtl_phase(), RtlPhase::DescendLand);
 
         // 6. Land + Failsafe 无 GPS 降级
@@ -1703,7 +1865,10 @@ mod tests {
             FailsafeAction::ReturnToLaunch,
         );
         assert_eq!(mgr.mode(), FlightMode::Land);
-        assert!(sp_land.collective_thrust < 0.5, "Land mode should descend below hover throttle");
+        assert!(
+            sp_land.collective_thrust < 0.5,
+            "Land mode should descend below hover throttle"
+        );
 
         // 7. FixedWing FBWA & Cruise
         let mut fw_mgr = FlightModeManager::new(FlightMode::Fbwa);
@@ -1798,22 +1963,44 @@ mod tests {
         st_inv.att_b2n = Quat::from_axis_angle([1.0, 0.0, 0.0], PI);
 
         let mut mgr = FlightModeManager::new(FlightMode::Acro);
-        let sp_acro = mgr.update(0.02, VehicleClass::QuadCopter, &rc, &st_vert, &params, FailsafeAction::None);
+        let sp_acro = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc,
+            &st_vert,
+            &params,
+            FailsafeAction::None,
+        );
         assert_eq!(sp_acro.attitude_mode, AttitudeControlMode::RateOnly);
         assert!(sp_acro.target_att.is_finite());
 
         assert!(mgr.set_mode(FlightMode::Stabilize, &st_inv));
-        let sp_stab = mgr.update(0.02, VehicleClass::QuadCopter, &rc, &st_inv, &params, FailsafeAction::None);
+        let sp_stab = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc,
+            &st_inv,
+            &params,
+            FailsafeAction::None,
+        );
         assert!(sp_stab.target_att.is_finite());
 
         assert!(mgr.set_mode(FlightMode::Guided, &st_vert));
         let q_tailsitter = Quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
         mgr.set_guided_attitude(q_tailsitter, 0.55, AttitudeControlMode::GeometricSo3);
-        let sp_g = mgr.update(0.02, VehicleClass::QuadCopter, &rc, &st_vert, &params, FailsafeAction::None);
+        let sp_g = mgr.update(
+            0.02,
+            VehicleClass::QuadCopter,
+            &rc,
+            &st_vert,
+            &params,
+            FailsafeAction::None,
+        );
         assert_eq!(sp_g.attitude_mode, AttitudeControlMode::GeometricSo3);
         assert!(sp_g.target_att.angle_to(q_tailsitter) < 1e-5);
 
-        let target_pose = DualQuat::from_rotation_translation(q_tailsitter, Vec3::new(10.0, -4.0, -20.0));
+        let target_pose =
+            DualQuat::from_rotation_translation(q_tailsitter, Vec3::new(10.0, -4.0, -20.0));
         mgr.set_guided_pose_se3(target_pose);
         let recovered = mgr.guided_pose_se3();
         assert!(recovered.real.angle_to(q_tailsitter) < 1e-5);

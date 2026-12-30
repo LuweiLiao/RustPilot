@@ -9,6 +9,10 @@ pub mod motor_test;
 pub mod nav;
 pub mod advanced_modes;
 pub mod failsafe;
+pub mod terrain;
+pub mod avoidance;
+pub mod precision_land;
+pub mod parachute;
 
 pub use advanced_modes::{
     BrakeController, CircleController, FollowController, GuidanceTarget, SmartRtlPath,
@@ -17,6 +21,10 @@ pub use advanced_modes::{
 pub use failsafe::{
     AdvancedFailsafeArbiter, FailsafeDecision, FailsafeInputs, FailsafePolicy, FailsafeSource,
 };
+pub use terrain::{TerrainFollower, TerrainGrid, TerrainQuery, TERRAIN_GRID_CELLS};
+pub use avoidance::{AvoidanceDecision, ObstacleAvoidance, AVOIDANCE_SECTORS};
+pub use precision_land::{LandingCommand, LandingTargetObservation, PrecisionLandingController};
+pub use parachute::{ParachuteConfig, ParachuteController, ParachuteInputs, ParachuteState};
 
 pub use mission::{
     point_in_polygon, FenceBreach, GeoFenceChecker, GeoFenceConfig, MissionItem, MissionStore,
