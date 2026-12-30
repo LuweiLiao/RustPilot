@@ -9,6 +9,57 @@
 
 pub mod journal;
 
+/// ArduPilot `AP_HAL::Device::DeviceId` 24-bit 传感器硬件标识（HWID / DEVID）编解码工具。
+///
+/// 位域与官方 `libraries/AP_HAL/Device.h`、`Tools/scripts/decode_devid.py` 及 Mission Planner 严格一致：
+/// - `bits  0..=2`：`bus_type`（`1=I2C`, `2=SPI`, `3=UAVCAN/DroneCAN`, `4=SITL`, `5=SERIAL`）
+/// - `bits  3..=7`：`bus`（物理总线编号 `0..=31`）
+/// - `bits 8..=15`：`address`（I2C 7-bit 地址或 SPI 片选/实例序号 `0..=255`）
+/// - `bits 16..=23`：`devtype`（ArduPilot 官方驱动芯片类型枚举，如 `0x34=ICM42688`, `0x11=RM3100`, `0x0B=MS5611`）
+pub mod devid {
+    pub const BUS_TYPE_UNKNOWN: u8 = 0;
+    pub const BUS_TYPE_I2C: u8 = 1;
+    pub const BUS_TYPE_SPI: u8 = 2;
+    pub const BUS_TYPE_UAVCAN: u8 = 3;
+    pub const BUS_TYPE_SITL: u8 = 4;
+    pub const BUS_TYPE_SERIAL: u8 = 5;
+
+    /// ArduPilot 官方 `APJ_BOARD_ID`（`Tools/AP_Bootloader/board_types.txt`）
+    pub const AP_HW_CUAV_X7_PRO: u16 = 1010;
+
+    /// ArduPilot 官方 IMU `DEVTYPE_INS_*`（`AP_InertialSensor_Backend.h`）
+    pub const DEVTYPE_INS_ICM20689: u8 = 0x28;
+    pub const DEVTYPE_INS_ICM42688: u8 = 0x34;
+
+    /// ArduPilot 官方罗盘 `DEVTYPE_*`（`AP_Compass_Backend.h`）
+    pub const DEVTYPE_IST8310: u8 = 0x0A;
+    pub const DEVTYPE_QMC5883L: u8 = 0x0D;
+    pub const DEVTYPE_RM3100: u8 = 0x11;
+
+    /// ArduPilot 官方气压计 `DEVTYPE_BARO_*`（`AP_Baro_Backend.h`）
+    pub const DEVTYPE_BARO_MS5611: u8 = 0x0B;
+
+    /// 组装 24-bit ArduPilot `DeviceId`（精确落在 IEEE-754 `f32` 无损整数范围内 `0..=16_777_215`）
+    #[inline]
+    pub const fn make_devid(bus_type: u8, bus: u8, address: u8, devtype: u8) -> u32 {
+        ((bus_type as u32) & 0x07)
+            | (((bus as u32) & 0x1F) << 3)
+            | ((address as u32) << 8)
+            | ((devtype as u32) << 16)
+    }
+
+    /// 拆解 24-bit ArduPilot `DeviceId` 为 `(bus_type, bus, address, devtype)`
+    #[inline]
+    pub const fn decode_devid(id: u32) -> (u8, u8, u8, u8) {
+        (
+            (id & 0x07) as u8,
+            ((id >> 3) & 0x1F) as u8,
+            ((id >> 8) & 0xFF) as u8,
+            ((id >> 16) & 0xFF) as u8,
+        )
+    }
+}
+
 /// 参数描述元数据（同时供运行时表与 `tools/param-meta-gen` 生成 `apm.pdef.xml`）
 #[derive(Copy, Clone, Debug)]
 pub struct ParamMeta {
@@ -165,6 +216,30 @@ pub struct CoreParams {
     pub brd_safety_deflt: bool,
     pub ntf_buzz_types: u8,
     pub mot_pwm_type: u8,
+
+    // --- 86..108: 系统/板级标识、传感器 24-bit HWID/DEVID 与 4 kHz 内环微调 (v0.7) ---
+    pub sysid_thismav: u8,
+    pub sysid_mygcs: u8,
+    pub brd_type: u16,
+    pub brd_serial_num: u32,
+    pub stat_bootcnt: u32,
+    pub ins_acc_id: u32,
+    pub ins_gyr_id: u32,
+    pub ins_acc2_id: u32,
+    pub ins_gyr2_id: u32,
+    pub ins_acc3_id: u32,
+    pub ins_gyr3_id: u32,
+    pub compass_dev_id: u32,
+    pub compass_dev_id2: u32,
+    pub compass_dev_id3: u32,
+    pub compass_prio1_id: u32,
+    pub compass_use: bool,
+    pub baro1_devid: u32,
+    pub baro2_devid: u32,
+    pub mot_spin_arm: f32,
+    pub mot_spin_min: f32,
+    pub atc_rat_rll_fltd: f32,
+    pub log_backend_type: u8,
 }
 
 impl CoreParams {
@@ -267,6 +342,29 @@ impl CoreParams {
             brd_safety_deflt: false,
             ntf_buzz_types: 1,
             mot_pwm_type: 0,
+            // 86..108 System/Board ID, Sensor 24-bit DEVID/HWID & 4kHz Inner-Loop Tuning
+            sysid_thismav: 1,
+            sysid_mygcs: 255,
+            brd_type: devid::AP_HW_CUAV_X7_PRO,
+            brd_serial_num: 0,
+            stat_bootcnt: 0,
+            ins_acc_id: 0,
+            ins_gyr_id: 0,
+            ins_acc2_id: 0,
+            ins_gyr2_id: 0,
+            ins_acc3_id: 0,
+            ins_gyr3_id: 0,
+            compass_dev_id: 0,
+            compass_dev_id2: 0,
+            compass_dev_id3: 0,
+            compass_prio1_id: 0,
+            compass_use: true,
+            baro1_devid: 0,
+            baro2_devid: 0,
+            mot_spin_arm: 0.08,
+            mot_spin_min: 0.12,
+            atc_rat_rll_fltd: 20.0,
+            log_backend_type: 1,
         }
     }
 }
@@ -1149,10 +1247,235 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
         default_ap: 0.0,
         scale_to_si: 1.0,
     },
+    // --- 86..91: System & Board Identity ---
+    ParamMeta {
+        ap_name: "SYSID_THISMAV",
+        group: "SYSID",
+        description: "MAVLink system ID of this vehicle",
+        ap_units: "",
+        min: 1.0,
+        max: 255.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "SYSID_MYGCS",
+        group: "SYSID",
+        description: "My ground station MAVLink system ID",
+        ap_units: "",
+        min: 1.0,
+        max: 255.0,
+        default_ap: 255.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "BRD_TYPE",
+        group: "BRD",
+        description: "Hardware board type ID (1010=CUAV-X7 / X7+)",
+        ap_units: "",
+        min: 0.0,
+        max: 2000.0,
+        default_ap: 1010.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "BRD_SERIAL_NUM",
+        group: "BRD",
+        description: "User-assigned or hardware 24-bit board serial number",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "STAT_BOOTCNT",
+        group: "STAT",
+        description: "Number of times board has been booted",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    // --- 91..97: IMU Hardware Device IDs (ArduPilot 24-bit DEVID) ---
+    ParamMeta {
+        ap_name: "INS_ACC_ID",
+        group: "INS",
+        description: "IMU0 accelerometer 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_GYR_ID",
+        group: "INS",
+        description: "IMU0 gyroscope 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_ACC2_ID",
+        group: "INS",
+        description: "IMU1 accelerometer 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_GYR2_ID",
+        group: "INS",
+        description: "IMU1 gyroscope 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_ACC3_ID",
+        group: "INS",
+        description: "IMU2 accelerometer 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "INS_GYR3_ID",
+        group: "INS",
+        description: "IMU2 gyroscope 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    // --- 97..102: Compass Hardware Device IDs & Selection ---
+    ParamMeta {
+        ap_name: "COMPASS_DEV_ID",
+        group: "COMPASS",
+        description: "Primary compass 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_DEV_ID2",
+        group: "COMPASS",
+        description: "Secondary compass 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_DEV_ID3",
+        group: "COMPASS",
+        description: "Tertiary compass 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_PRIO1_ID",
+        group: "COMPASS",
+        description: "Highest-priority compass hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "COMPASS_USE",
+        group: "COMPASS",
+        description: "Enable primary compass for heading fusion",
+        ap_units: "",
+        min: 0.0,
+        max: 1.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
+    // --- 102..104: Barometer Hardware Device IDs ---
+    ParamMeta {
+        ap_name: "BARO1_DEVID",
+        group: "BARO",
+        description: "Primary barometer 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "BARO2_DEVID",
+        group: "BARO",
+        description: "Secondary barometer 24-bit hardware device ID",
+        ap_units: "",
+        min: 0.0,
+        max: 16_777_215.0,
+        default_ap: 0.0,
+        scale_to_si: 1.0,
+    },
+    // --- 104..108: Motor Idle / 4kHz D-term LPF / Logging Backend ---
+    ParamMeta {
+        ap_name: "MOT_SPIN_ARM",
+        group: "MOT",
+        description: "Motor spin when armed at ground idle throttle",
+        ap_units: "",
+        min: 0.0,
+        max: 0.30,
+        default_ap: 0.08,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "MOT_SPIN_MIN",
+        group: "MOT",
+        description: "Minimum motor spin while airborne",
+        ap_units: "",
+        min: 0.0,
+        max: 0.35,
+        default_ap: 0.12,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "ATC_RAT_RLL_FLTD",
+        group: "ATC",
+        description: "Rate controller D-term low-pass filter cutoff frequency",
+        ap_units: "Hz",
+        min: 5.0,
+        max: 200.0,
+        default_ap: 20.0,
+        scale_to_si: 1.0,
+    },
+    ParamMeta {
+        ap_name: "LOG_BACKEND_TYPE",
+        group: "LOG",
+        description: "DataFlash logging backend (0=None, 1=FAT32 File, 2=MAVLink, 3=Both)",
+        ap_units: "",
+        min: 0.0,
+        max: 3.0,
+        default_ap: 1.0,
+        scale_to_si: 1.0,
+    },
 ];
 
-/// 编译期校验参数表条目数恒为 86
-const _: () = assert!(PARAM_TABLE.len() == 86);
+/// 编译期校验参数表条目数恒为 108
+const _: () = assert!(PARAM_TABLE.len() == 108);
 
 /// 参数访问错误
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1300,6 +1623,29 @@ impl CoreParams {
             83 => if self.brd_safety_deflt { 1.0 } else { 0.0 },
             84 => self.ntf_buzz_types as f32,
             85 => self.mot_pwm_type as f32,
+            // 86..108 System/Board ID, Sensor 24-bit DEVID/HWID & 4kHz Tuning
+            86 => self.sysid_thismav as f32,
+            87 => self.sysid_mygcs as f32,
+            88 => self.brd_type as f32,
+            89 => self.brd_serial_num as f32,
+            90 => self.stat_bootcnt as f32,
+            91 => self.ins_acc_id as f32,
+            92 => self.ins_gyr_id as f32,
+            93 => self.ins_acc2_id as f32,
+            94 => self.ins_gyr2_id as f32,
+            95 => self.ins_acc3_id as f32,
+            96 => self.ins_gyr3_id as f32,
+            97 => self.compass_dev_id as f32,
+            98 => self.compass_dev_id2 as f32,
+            99 => self.compass_dev_id3 as f32,
+            100 => self.compass_prio1_id as f32,
+            101 => if self.compass_use { 1.0 } else { 0.0 },
+            102 => self.baro1_devid as f32,
+            103 => self.baro2_devid as f32,
+            104 => self.mot_spin_arm,
+            105 => self.mot_spin_min,
+            106 => self.atc_rat_rll_fltd,
+            107 => self.log_backend_type as f32,
             _ => return None,
         };
         Some((meta, meta.si_to_ap(si)))
@@ -1412,6 +1758,29 @@ impl CoreParams {
             83 => self.brd_safety_deflt = si >= 0.5,
             84 => self.ntf_buzz_types = si as u8,
             85 => self.mot_pwm_type = si as u8,
+            // 86..108 System/Board ID, Sensor 24-bit DEVID/HWID & 4kHz Tuning
+            86 => self.sysid_thismav = si as u8,
+            87 => self.sysid_mygcs = si as u8,
+            88 => self.brd_type = si as u16,
+            89 => self.brd_serial_num = si as u32,
+            90 => self.stat_bootcnt = si as u32,
+            91 => self.ins_acc_id = si as u32,
+            92 => self.ins_gyr_id = si as u32,
+            93 => self.ins_acc2_id = si as u32,
+            94 => self.ins_gyr2_id = si as u32,
+            95 => self.ins_acc3_id = si as u32,
+            96 => self.ins_gyr3_id = si as u32,
+            97 => self.compass_dev_id = si as u32,
+            98 => self.compass_dev_id2 = si as u32,
+            99 => self.compass_dev_id3 = si as u32,
+            100 => self.compass_prio1_id = si as u32,
+            101 => self.compass_use = si >= 0.5,
+            102 => self.baro1_devid = si as u32,
+            103 => self.baro2_devid = si as u32,
+            104 => self.mot_spin_arm = si,
+            105 => self.mot_spin_min = si,
+            106 => self.atc_rat_rll_fltd = si,
+            107 => self.log_backend_type = si as u8,
             _ => return Err(ParamError::NotFound),
         }
         Ok(idx)
@@ -1440,9 +1809,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn param_table_has_exact_86_unique_entries_and_preserves_first_64() {
-        assert_eq!(CoreParams::param_count(), 86);
-        assert_eq!(PARAM_TABLE.len(), 86);
+    fn param_table_has_exact_108_unique_entries_and_preserves_first_86() {
+        assert_eq!(CoreParams::param_count(), 108);
+        assert_eq!(PARAM_TABLE.len(), 108);
 
         let expected_first_64 = [
             "ATC_RAT_RLL_P",
@@ -1751,5 +2120,26 @@ mod tests {
     #[test]
     fn crc32_matches_standard_test_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn ardupilot_devid_encoding_matches_official_decode_devid_vectors() {
+        // 官方 decode_devid.py 实测样例：
+        // INS_ACC_ID:     SPI(2), bus=1, addr=1, devtype=0x34(ICM42688) => 3408138
+        let icm = devid::make_devid(devid::BUS_TYPE_SPI, 1, 1, devid::DEVTYPE_INS_ICM42688);
+        assert_eq!(icm, 3_408_138);
+        assert_eq!(devid::decode_devid(icm), (2, 1, 1, 0x34));
+
+        // COMPASS_DEV_ID: I2C(1), bus=0, addr=0x0D, devtype=0x0D(QMC5883L) => 855297
+        let qmc = devid::make_devid(devid::BUS_TYPE_I2C, 0, 0x0D, devid::DEVTYPE_QMC5883L);
+        assert_eq!(qmc, 855_297);
+        assert_eq!(devid::decode_devid(qmc), (1, 0, 0x0D, 0x0D));
+
+        // 所有 24-bit DEVID 经 CoreParams f32 参数往返后必须零精度损失
+        let mut p = CoreParams::const_default();
+        let rm = devid::make_devid(devid::BUS_TYPE_SPI, 2, 1, devid::DEVTYPE_RM3100);
+        let idx = p.set_ap_by_name("COMPASS_DEV_ID", rm as f32).unwrap();
+        let (_, back) = p.get_ap_by_index(idx).unwrap();
+        assert_eq!(back as u32, rm);
     }
 }

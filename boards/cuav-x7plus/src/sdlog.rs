@@ -199,6 +199,7 @@ impl AsyncBlockDevice512 for SdmmcFatAdapter<'_, '_> {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SdBackend<'a, 'd> {
     Fat32 {
         adapter: SdmmcFatAdapter<'a, 'd>,

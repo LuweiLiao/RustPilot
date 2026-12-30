@@ -163,6 +163,11 @@ impl CascadedPidController {
         self
     }
 
+    /// 运行期在线热更新 D 项一阶低通截止频率（不复位积分器状态）
+    pub fn set_d_lpf_hz(&mut self, hz: f32) {
+        self.d_lpf_hz = clamp_f32(hz, 5.0, 200.0);
+    }
+
     pub const fn d_lpf_hz(&self) -> f32 {
         self.d_lpf_hz
     }

@@ -50,10 +50,10 @@ pub const FRAM_32K_SLOT_A_OFFSET: usize = 0;
 pub const FRAM_32K_SLOT_B_OFFSET: usize = 16_384;
 pub const FRAM_32K_SLOT_SIZE: usize = 16_384;
 
-/// 当前 86 项参数表完整单帧字节数（12B 头 + 86×20B 记录 + 4B CRC32 = 1736B）
+/// 当前 108 项参数表完整单帧字节数（12B 头 + 108×20B 记录 + 4B CRC32 = 2176B）
 pub const CURRENT_FRAME_LEN: usize = HEADER_LEN + crate::PARAM_TABLE.len() * RECORD_LEN + CRC_LEN;
 
-const _: () = assert!(CURRENT_FRAME_LEN == 1736);
+const _: () = assert!(CURRENT_FRAME_LEN == 2176);
 const _: () = assert!(CURRENT_FRAME_LEN <= DEFAULT_SLOT_SIZE);
 const _: () = assert!(CURRENT_FRAME_LEN <= FRAM_32K_SLOT_SIZE);
 
@@ -673,8 +673,8 @@ mod tests {
         let mut fram = MemStorage::<32_768>::new(0xFF);
         let storage = ParamStorage::for_fram_32k();
 
-        assert_eq!(CoreParams::param_count(), 86);
-        assert_eq!(CURRENT_FRAME_LEN, 1736);
+        assert_eq!(CoreParams::param_count(), 108);
+        assert_eq!(CURRENT_FRAME_LEN, 2176);
         assert_eq!(
             ParamStorage::frame_len(CoreParams::param_count()),
             CURRENT_FRAME_LEN
@@ -682,9 +682,9 @@ mod tests {
         const { assert!(CURRENT_FRAME_LEN < DEFAULT_SLOT_SIZE) };
         const { assert!(CURRENT_FRAME_LEN < FRAM_32K_SLOT_SIZE) };
 
-        // 将全部 86 项参数改写为与默认值不同的合法值
+        // 将全部 108 项参数改写为与默认值不同的合法值
         let mut customized = CoreParams::const_default();
-        let mut expected_ap = [0.0f32; 86];
+        let mut expected_ap = [0.0f32; 108];
         for (idx, meta) in crate::PARAM_TABLE.iter().enumerate() {
             let candidate = if (meta.max - meta.default_ap).abs() > 1e-4 {
                 meta.max
@@ -706,8 +706,8 @@ mod tests {
         let l1 = storage.load(&mut fram, &mut reloaded).unwrap();
         assert_eq!(l1.slot, SlotId::A);
         assert_eq!(l1.seq, 1);
-        assert_eq!(l1.record_count, 86);
-        assert_eq!(l1.applied, 86);
+        assert_eq!(l1.record_count, 108);
+        assert_eq!(l1.applied, 108);
         assert_eq!(l1.ignored, 0);
 
         for (idx, &want) in expected_ap.iter().enumerate() {
@@ -743,7 +743,7 @@ mod tests {
         let l2 = storage.load(&mut fram, &mut after_cut).unwrap();
         assert_eq!(l2.slot, SlotId::A);
         assert_eq!(l2.seq, 1);
-        assert_eq!(l2.applied, 86);
+        assert_eq!(l2.applied, 108);
         assert!((after_cut.fence_radius_m - expected_ap[49]).abs() < 1e-3);
         assert!((after_cut.ins_accoffs_x - expected_ap[64]).abs() < 1e-3);
 
@@ -756,7 +756,7 @@ mod tests {
         let l3 = storage.load(&mut fram, &mut final_params).unwrap();
         assert_eq!(l3.slot, SlotId::B);
         assert_eq!(l3.seq, 2);
-        assert_eq!(l3.applied, 86);
+        assert_eq!(l3.applied, 108);
         assert!((final_params.fence_radius_m - 555.0).abs() < 1e-3);
         assert!((final_params.q_transition_s - 9.0).abs() < 1e-4);
         assert!((final_params.ins_accoffs_x - (-0.42)).abs() < 1e-4);

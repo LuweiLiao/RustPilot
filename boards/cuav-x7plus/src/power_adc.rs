@@ -89,7 +89,7 @@ impl PowerReadings {
     }
 
     /// 转换为飞控总线 `BatteryStatus`（按 `[low_volt, full_volt]` 线性估算剩余百分比）
-    pub fn to_battery_status(&self, low_volt: f32, full_volt: f32) -> BatteryStatus {
+    pub fn to_battery_status(self, low_volt: f32, full_volt: f32) -> BatteryStatus {
         let remaining_pct = if !self.batt_healthy || !low_volt.is_finite() || !full_volt.is_finite() {
             0
         } else if full_volt <= low_volt {
@@ -220,8 +220,10 @@ impl<'d> X7PowerAdc<'d> {
         vdd_3v3_pc1: Peri<'d, PC1>,
         vservo_pb1: Peri<'d, PB1>,
     ) -> Self {
-        let mut cfg = AdcConfig::default();
-        cfg.resolution = Some(Resolution::BITS12);
+        let cfg = AdcConfig {
+            resolution: Some(Resolution::BITS12),
+            ..Default::default()
+        };
         let adc = Adc::new_with_config(adc1, cfg);
 
         Self {

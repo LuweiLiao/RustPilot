@@ -14,10 +14,21 @@
 //!   `PREFLIGHT_CALIBRATION` 241、`DO_START/ACCEPT/CANCEL_MAG_CAL` 42424..42426、
 //!   `ACCELCAL_VEHICLE_POS` 42429）
 
+use crate::mavlink_ardupilot::{
+    decode_rc_channels_override, decode_request_data_stream, unpack_mavlink_v1_or_v2,
+    RcChannelsOverride, RequestDataStream, CRC_EXTRA_RC_CHANNELS_OVERRIDE,
+    CRC_EXTRA_REQUEST_DATA_STREAM, MAVLINK_V1_STX, MSG_ID_RC_CHANNELS_OVERRIDE,
+    MSG_ID_REQUEST_DATA_STREAM,
+};
 use crate::mavlink_ext::{
     decode_mavlink_v2_frame, CommandLong, FileTransferProtocol, InboundMavFrame,
+    CRC_EXTRA_COMMAND_LONG, MSG_ID_COMMAND_LONG,
 };
-use crate::{encode_mavlink_v2, mavlink_crc_bytes, MAVLINK_V2_STX};
+use crate::{
+    encode_mavlink_v2, mavlink_crc_bytes, CRC_EXTRA_HEARTBEAT, CRC_EXTRA_PARAM_REQUEST_LIST,
+    CRC_EXTRA_PARAM_SET, MAVLINK_V2_STX, MSG_ID_HEARTBEAT, MSG_ID_PARAM_REQUEST_LIST,
+    MSG_ID_PARAM_SET,
+};
 
 // ============================================================================
 // 官方 MAVLink 消息 ID 与 CRC_EXTRA 常量
@@ -96,6 +107,7 @@ pub const RUSTPILOT_CAPABILITIES: u64 = MAV_PROTOCOL_CAPABILITY_MISSION_FLOAT
     | MAV_PROTOCOL_CAPABILITY_COMMAND_INT
     | MAV_PROTOCOL_CAPABILITY_SET_ATTITUDE_TARGET
     | MAV_PROTOCOL_CAPABILITY_FTP
+    | MAV_PROTOCOL_CAPABILITY_COMPASS_CALIBRATION
     | MAV_PROTOCOL_CAPABILITY_MAVLINK2;
 
 pub const EKF_ATTITUDE: u16 = 1 << 0;
@@ -215,6 +227,31 @@ impl AutopilotVersion {
             uid,
             uid2: [0u8; 18],
         }
+    }
+
+    /// 填充 ArduPilot 标准板型 `APJ_BOARD_ID`（置于 `board_version` 高 16 位）与 96-bit MCU `uid2`
+    pub const fn with_board_and_uid2(
+        mut self,
+        apj_board_id: u16,
+        uid_words: (u32, u32, u32),
+    ) -> Self {
+        self.board_version = (apj_board_id as u32) << 16;
+        let b0 = uid_words.0.to_le_bytes();
+        let b1 = uid_words.1.to_le_bytes();
+        let b2 = uid_words.2.to_le_bytes();
+        self.uid2[0] = b0[0];
+        self.uid2[1] = b0[1];
+        self.uid2[2] = b0[2];
+        self.uid2[3] = b0[3];
+        self.uid2[4] = b1[0];
+        self.uid2[5] = b1[1];
+        self.uid2[6] = b1[2];
+        self.uid2[7] = b1[3];
+        self.uid2[8] = b2[0];
+        self.uid2[9] = b2[1];
+        self.uid2[10] = b2[2];
+        self.uid2[11] = b2[3];
+        self
     }
 }
 
@@ -1244,6 +1281,12 @@ pub enum GcsInboundFrame {
     MissionRequestInt(MissionRequestInt),
     MissionItemInt(MissionItemInt),
     MissionClearAll(MissionClearAll),
+    Heartbeat {
+        src_sys_id: u8,
+        src_comp_id: u8,
+    },
+    RequestDataStream(RequestDataStream),
+    RcChannelsOverride(RcChannelsOverride),
 }
 
 fn validate_frame(frame: &[u8], expected_msg_id: u32, crc_extra: u8) -> Option<(u8, u8, &[u8])> {
@@ -1305,79 +1348,141 @@ pub fn decode_gcs_mavlink_v2(frame: &[u8]) -> Option<GcsInboundFrame> {
         });
     }
 
-    if frame.len() < 12 || frame[0] != MAVLINK_V2_STX {
+    if frame.is_empty() {
         return None;
     }
-    let len = frame[1] as usize;
-    if frame.len() < 12 + len {
+    let (src_sys_id, src_comp_id, msg_id, payload) = if frame[0] == MAVLINK_V2_STX {
+        if frame.len() < 12 {
+            return None;
+        }
+        let len = frame[1] as usize;
+        if frame.len() < 12 + len {
+            return None;
+        }
+        let msg_id = (frame[7] as u32) | ((frame[8] as u32) << 8) | ((frame[9] as u32) << 16);
+        let crc_extra = match msg_id {
+            MSG_ID_HEARTBEAT => CRC_EXTRA_HEARTBEAT,
+            MSG_ID_SET_MODE => CRC_EXTRA_SET_MODE,
+            MSG_ID_PARAM_REQUEST_READ => CRC_EXTRA_PARAM_REQUEST_READ,
+            MSG_ID_MISSION_REQUEST_LIST => CRC_EXTRA_MISSION_REQUEST_LIST,
+            MSG_ID_MISSION_COUNT => CRC_EXTRA_MISSION_COUNT,
+            MSG_ID_MISSION_REQUEST_INT => CRC_EXTRA_MISSION_REQUEST_INT,
+            MSG_ID_MISSION_ITEM_INT => CRC_EXTRA_MISSION_ITEM_INT,
+            MSG_ID_MISSION_CLEAR_ALL => CRC_EXTRA_MISSION_CLEAR_ALL,
+            MSG_ID_REQUEST_DATA_STREAM => CRC_EXTRA_REQUEST_DATA_STREAM,
+            MSG_ID_RC_CHANNELS_OVERRIDE => CRC_EXTRA_RC_CHANNELS_OVERRIDE,
+            _ => return None,
+        };
+        let rx_crc = u16::from_le_bytes([frame[10 + len], frame[11 + len]]);
+        if mavlink_crc_bytes(&frame[1..10 + len], crc_extra) != rx_crc {
+            return None;
+        }
+        (frame[5], frame[6], msg_id, &frame[10..10 + len])
+    } else if frame[0] == MAVLINK_V1_STX {
+        if frame.len() < 8 {
+            return None;
+        }
+        let msg_id = frame[5] as u32;
+        let crc_extra = match msg_id {
+            MSG_ID_HEARTBEAT => CRC_EXTRA_HEARTBEAT,
+            MSG_ID_SET_MODE => CRC_EXTRA_SET_MODE,
+            MSG_ID_PARAM_REQUEST_READ => CRC_EXTRA_PARAM_REQUEST_READ,
+            MSG_ID_PARAM_REQUEST_LIST => CRC_EXTRA_PARAM_REQUEST_LIST,
+            MSG_ID_PARAM_SET => CRC_EXTRA_PARAM_SET,
+            MSG_ID_MISSION_REQUEST_LIST => CRC_EXTRA_MISSION_REQUEST_LIST,
+            MSG_ID_MISSION_COUNT => CRC_EXTRA_MISSION_COUNT,
+            MSG_ID_MISSION_REQUEST_INT => CRC_EXTRA_MISSION_REQUEST_INT,
+            MSG_ID_MISSION_ITEM_INT => CRC_EXTRA_MISSION_ITEM_INT,
+            MSG_ID_MISSION_CLEAR_ALL => CRC_EXTRA_MISSION_CLEAR_ALL,
+            MSG_ID_REQUEST_DATA_STREAM => CRC_EXTRA_REQUEST_DATA_STREAM,
+            MSG_ID_RC_CHANNELS_OVERRIDE => CRC_EXTRA_RC_CHANNELS_OVERRIDE,
+            MSG_ID_COMMAND_LONG => CRC_EXTRA_COMMAND_LONG,
+            _ => return None,
+        };
+        unpack_mavlink_v1_or_v2(frame, crc_extra)?
+    } else {
         return None;
-    }
-    let src_sys_id = frame[5];
-    let src_comp_id = frame[6];
-    let msg_id = (frame[7] as u32) | ((frame[8] as u32) << 8) | ((frame[9] as u32) << 16);
-    let rx_crc = u16::from_le_bytes([frame[10 + len], frame[11 + len]]);
-    let payload = &frame[10..10 + len];
+    };
 
     match msg_id {
-        MSG_ID_SET_MODE => {
-            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_SET_MODE) != rx_crc {
-                return None;
-            }
-            Some(GcsInboundFrame::SetMode(decode_set_mode_payload(
+        MSG_ID_HEARTBEAT => Some(GcsInboundFrame::Heartbeat {
+            src_sys_id,
+            src_comp_id,
+        }),
+        MSG_ID_PARAM_REQUEST_LIST => Some(GcsInboundFrame::ParamRequestList {
+            src_sys_id,
+            src_comp_id,
+        }),
+        MSG_ID_PARAM_SET => {
+            let mut full = [0u8; 23];
+            let cpy = payload.len().min(23);
+            full[..cpy].copy_from_slice(&payload[..cpy]);
+            let value = f32::from_le_bytes([full[0], full[1], full[2], full[3]]);
+            let mut name_buf = [0u8; 16];
+            name_buf.copy_from_slice(&full[6..22]);
+            let name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(16);
+            Some(GcsInboundFrame::ParamSet {
                 src_sys_id,
                 src_comp_id,
-                payload,
-            )))
+                name_buf,
+                name_len,
+                value,
+            })
         }
-        MSG_ID_PARAM_REQUEST_READ => {
-            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_PARAM_REQUEST_READ) != rx_crc {
-                return None;
+        MSG_ID_COMMAND_LONG => {
+            let mut full = [0u8; 33];
+            let cpy = payload.len().min(33);
+            full[..cpy].copy_from_slice(&payload[..cpy]);
+            let mut params = [0.0f32; 7];
+            for (i, slot) in params.iter_mut().enumerate() {
+                let off = i * 4;
+                *slot = f32::from_le_bytes([
+                    full[off],
+                    full[off + 1],
+                    full[off + 2],
+                    full[off + 3],
+                ]);
             }
-            Some(GcsInboundFrame::ParamRequestRead(
-                decode_param_request_read_payload(src_sys_id, src_comp_id, payload),
-            ))
-        }
-        MSG_ID_MISSION_REQUEST_LIST => {
-            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_MISSION_REQUEST_LIST) != rx_crc {
-                return None;
-            }
-            Some(GcsInboundFrame::MissionRequestList(
-                decode_mission_request_list_payload(src_sys_id, src_comp_id, payload),
-            ))
-        }
-        MSG_ID_MISSION_COUNT => {
-            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_MISSION_COUNT) != rx_crc {
-                return None;
-            }
-            Some(GcsInboundFrame::MissionCount(decode_mission_count_payload(
+            Some(GcsInboundFrame::CommandLong(CommandLong {
                 src_sys_id,
                 src_comp_id,
-                payload,
-            )))
+                target_system: full[30],
+                target_component: full[31],
+                command: u16::from_le_bytes([full[28], full[29]]),
+                confirmation: full[32],
+                params,
+            }))
         }
-        MSG_ID_MISSION_REQUEST_INT => {
-            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_MISSION_REQUEST_INT) != rx_crc {
-                return None;
-            }
-            Some(GcsInboundFrame::MissionRequestInt(
-                decode_mission_request_int_payload(src_sys_id, src_comp_id, payload),
-            ))
+        MSG_ID_SET_MODE => Some(GcsInboundFrame::SetMode(decode_set_mode_payload(
+            src_sys_id,
+            src_comp_id,
+            payload,
+        ))),
+        MSG_ID_PARAM_REQUEST_READ => Some(GcsInboundFrame::ParamRequestRead(
+            decode_param_request_read_payload(src_sys_id, src_comp_id, payload),
+        )),
+        MSG_ID_MISSION_REQUEST_LIST => Some(GcsInboundFrame::MissionRequestList(
+            decode_mission_request_list_payload(src_sys_id, src_comp_id, payload),
+        )),
+        MSG_ID_MISSION_COUNT => Some(GcsInboundFrame::MissionCount(decode_mission_count_payload(
+            src_sys_id,
+            src_comp_id,
+            payload,
+        ))),
+        MSG_ID_MISSION_REQUEST_INT => Some(GcsInboundFrame::MissionRequestInt(
+            decode_mission_request_int_payload(src_sys_id, src_comp_id, payload),
+        )),
+        MSG_ID_MISSION_ITEM_INT => Some(GcsInboundFrame::MissionItemInt(
+            decode_mission_item_int_payload(src_sys_id, src_comp_id, payload),
+        )),
+        MSG_ID_MISSION_CLEAR_ALL => Some(GcsInboundFrame::MissionClearAll(
+            decode_mission_clear_all_payload(src_sys_id, src_comp_id, payload),
+        )),
+        MSG_ID_REQUEST_DATA_STREAM => {
+            decode_request_data_stream(frame).map(GcsInboundFrame::RequestDataStream)
         }
-        MSG_ID_MISSION_ITEM_INT => {
-            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_MISSION_ITEM_INT) != rx_crc {
-                return None;
-            }
-            Some(GcsInboundFrame::MissionItemInt(
-                decode_mission_item_int_payload(src_sys_id, src_comp_id, payload),
-            ))
-        }
-        MSG_ID_MISSION_CLEAR_ALL => {
-            if mavlink_crc_bytes(&frame[1..10 + len], CRC_EXTRA_MISSION_CLEAR_ALL) != rx_crc {
-                return None;
-            }
-            Some(GcsInboundFrame::MissionClearAll(
-                decode_mission_clear_all_payload(src_sys_id, src_comp_id, payload),
-            ))
+        MSG_ID_RC_CHANNELS_OVERRIDE => {
+            decode_rc_channels_override(frame).map(GcsInboundFrame::RcChannelsOverride)
         }
         _ => None,
     }

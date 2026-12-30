@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn ram_view_stops_cleanly_at_record_boundary_when_full() {
-        const CAP: usize = 4096;
+        const CAP: usize = 8192;
         let mut bb: BlackboxStore<CAP> = BlackboxStore::new();
         bb.write_boot_header(&CoreParams::default(), "Boot");
         // 开机头占 13*89 + param_count*31 + 75 字节
