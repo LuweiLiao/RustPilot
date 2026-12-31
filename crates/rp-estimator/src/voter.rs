@@ -250,8 +250,16 @@ impl MultiImuVoter {
                 let k = (i + 2) % MAX_IMUS;
 
                 let pair_jk_ok = dg[j][k] <= g_thr && da[j][k] <= a_thr;
-                let g_res = if dg[i][j] < dg[i][k] { dg[i][j] } else { dg[i][k] };
-                let a_res = if da[i][j] < da[i][k] { da[i][j] } else { da[i][k] };
+                let g_res = if dg[i][j] < dg[i][k] {
+                    dg[i][j]
+                } else {
+                    dg[i][k]
+                };
+                let a_res = if da[i][j] < da[i][k] {
+                    da[i][j]
+                } else {
+                    da[i][k]
+                };
 
                 self.slots[i].health.gyro_residual_rad_s = g_res;
                 self.slots[i].health.accel_residual_mps2 = a_res;
@@ -264,7 +272,8 @@ impl MultiImuVoter {
                 if pair_jk_ok && deviates_both {
                     self.slots[i].recover_streak = 0;
                     self.slots[i].fault_streak = self.slots[i].fault_streak.saturating_add(1);
-                    if (severe_both || self.slots[i].fault_streak >= self.config.fault_confirm_count)
+                    if (severe_both
+                        || self.slots[i].fault_streak >= self.config.fault_confirm_count)
                         && !self.slots[i].health.isolated
                     {
                         self.slots[i].health.isolated = true;
@@ -345,8 +354,8 @@ impl MultiImuVoter {
 
         // 5. 选举活动主通道（当前主通道仍健康则保持不变，避免无谓切换；否则无扰切至最低编号健康通道）
         let prev_active = self.active_imu;
-        let cur_ok = (prev_active as usize) < MAX_IMUS
-            && self.slots[prev_active as usize].health.healthy;
+        let cur_ok =
+            (prev_active as usize) < MAX_IMUS && self.slots[prev_active as usize].health.healthy;
 
         if !cur_ok && mask != 0 {
             for i in 0..MAX_IMUS {
@@ -482,9 +491,27 @@ mod tests {
         // 阶段 1：三路健康运行 20 拍（500 Hz）
         for k in 1..=20u64 {
             let ts = k * 2000;
-            voter.push_sample(make_imu(0, ts, [0.10, -0.05, 0.02], [0.0, 0.0, -9.81], false));
-            voter.push_sample(make_imu(1, ts, [0.105, -0.048, 0.021], [0.02, -0.01, -9.80], false));
-            voter.push_sample(make_imu(2, ts, [0.098, -0.052, 0.019], [-0.02, 0.01, -9.82], false));
+            voter.push_sample(make_imu(
+                0,
+                ts,
+                [0.10, -0.05, 0.02],
+                [0.0, 0.0, -9.81],
+                false,
+            ));
+            voter.push_sample(make_imu(
+                1,
+                ts,
+                [0.105, -0.048, 0.021],
+                [0.02, -0.01, -9.80],
+                false,
+            ));
+            voter.push_sample(make_imu(
+                2,
+                ts,
+                [0.098, -0.052, 0.019],
+                [-0.02, 0.01, -9.82],
+                false,
+            ));
             let out = voter.vote(TimestampUs(ts));
             assert!(out.healthy);
             assert_eq!(out.active_imu, 0);
@@ -494,12 +521,33 @@ mod tests {
         // 阶段 2：向主 IMU0 注入剧烈陀螺偏离故障（+6.0 rad/s）
         for k in 21..=35u64 {
             let ts = k * 2000;
-            voter.push_sample(make_imu(0, ts, [6.10, -0.05, 0.02], [0.0, 0.0, -9.81], false));
-            voter.push_sample(make_imu(1, ts, [0.105, -0.048, 0.021], [0.02, -0.01, -9.80], false));
-            voter.push_sample(make_imu(2, ts, [0.098, -0.052, 0.019], [-0.02, 0.01, -9.82], false));
+            voter.push_sample(make_imu(
+                0,
+                ts,
+                [6.10, -0.05, 0.02],
+                [0.0, 0.0, -9.81],
+                false,
+            ));
+            voter.push_sample(make_imu(
+                1,
+                ts,
+                [0.105, -0.048, 0.021],
+                [0.02, -0.01, -9.80],
+                false,
+            ));
+            voter.push_sample(make_imu(
+                2,
+                ts,
+                [0.098, -0.052, 0.019],
+                [-0.02, 0.01, -9.82],
+                false,
+            ));
             let out = voter.vote(TimestampUs(ts));
             assert!(out.healthy);
-            assert_eq!(out.active_imu, 1, "expected immediate switchover to IMU1 at step {k}");
+            assert_eq!(
+                out.active_imu, 1,
+                "expected immediate switchover to IMU1 at step {k}"
+            );
             assert_eq!(out.healthy_mask, 0b110);
             assert!(out.per_imu[0].isolated);
             // 故障毛刺绝对不能污染输出！
@@ -513,7 +561,13 @@ mod tests {
 
         // 阶段 3：IMU1 发生超时冻结，自动切至 IMU2
         let stale_ts = 35 * 2000 + 80_000; // 距上一拍 80ms > 50ms 门限
-        voter.push_sample(make_imu(2, stale_ts, [0.10, -0.05, 0.02], [0.0, 0.0, -9.81], false));
+        voter.push_sample(make_imu(
+            2,
+            stale_ts,
+            [0.10, -0.05, 0.02],
+            [0.0, 0.0, -9.81],
+            false,
+        ));
         let out = voter.vote(TimestampUs(stale_ts));
         assert!(out.healthy);
         assert_eq!(out.active_imu, 2);
