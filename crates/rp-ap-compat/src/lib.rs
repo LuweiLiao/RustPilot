@@ -20,6 +20,7 @@ pub mod mavlink_services;
 pub mod mavlink_ext;
 pub mod mavlink_gcs;
 pub mod osd;
+pub mod telemetry;
 
 use rp_params::{CoreParams, ParamMeta};
 use rp_vehicles::{to_ardupilot_custom_mode, FlightMode, VehicleClass};
