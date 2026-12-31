@@ -10,6 +10,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use embassy_futures::select::{select, Either};
+use embassy_stm32::gpio::Output;
 use embassy_stm32::can::{Can, Frame as StmCanFrame};
 use embassy_stm32::i2c::I2c;
 use embassy_stm32::mode::Blocking;
@@ -81,6 +82,12 @@ pub fn rc_link_mode_str() -> &'static str {
     }
 }
 
+#[allow(dead_code)]
+pub fn mark_rc_valid_now() {
+    RC_LAST_VALID_MS.store((Instant::now().as_millis() as u32).max(1), Ordering::Release);
+    RC_FAILSAFE_ACTIVE.store(false, Ordering::Release);
+}
+
 /// 统一遥控摇杆解锁/上锁 + CH5 三段模式开关状态机（供 `PB4 RCIN` 与 `UART8` 共用）
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RcSwitchEvents {
@@ -113,6 +120,8 @@ pub struct RcStickHandler {
     pending_ch5_bucket: Option<u8>,
     ch5_stable_cnt: u8,
     switch_events: RcSwitchEvents,
+    last_arm_switch: bool,
+    last_estop: bool,
 }
 
 impl RcStickHandler {
@@ -126,6 +135,8 @@ impl RcStickHandler {
             pending_ch5_bucket: None,
             ch5_stable_cnt: 0,
             switch_events: RcSwitchEvents { arm_switch: false, estop_active: false, interlock_enabled: false },
+            last_arm_switch: false,
+            last_estop: false,
         }
     }
 
@@ -134,7 +145,21 @@ impl RcStickHandler {
 
     pub fn update(&mut self, rc: &rp_bus::RcInput, ch_us: &[u16; 16], now_inst: Instant) {
         let params = rt_loop::read_current_params();
-        self.switch_events = decode_rc_options(&[0u16; 8], ch_us, rc.failsafe);
+        self.switch_events = decode_rc_options(&[
+            params.rc5_option, params.rc6_option, params.rc7_option, params.rc8_option,
+            0, 0, 0, 0,
+        ], ch_us, rc.failsafe);
+        if self.switch_events.estop_active != self.last_estop {
+            rt_loop::set_emergency_stop(self.switch_events.estop_active);
+            self.last_estop = self.switch_events.estop_active;
+        }
+        if self.switch_events.arm_switch && !self.last_arm_switch && rc.throttle < 0.08
+            && !rt_loop::read_snapshot().safety_engaged {
+            rt_loop::set_arm_request(true);
+        } else if !self.switch_events.arm_switch && self.last_arm_switch {
+            rt_loop::set_arm_request(false);
+        }
+        self.last_arm_switch = self.switch_events.arm_switch;
         if rc.failsafe {
             self.arm_hold_start = None;
             self.disarm_hold_start = None;
@@ -220,7 +245,7 @@ pub fn rc_calibration_valid(params: &rp_params::CoreParams) -> bool {
     (0..4).all(|i| params.rc_min[i] < params.rc_trim[i] && params.rc_trim[i] < params.rc_max[i])
 }
 
-fn apply_rc_calibration(
+pub fn apply_rc_calibration(
     ch_us: &[u16; 16],
     mut rc: rp_bus::RcInput,
     params: &rp_params::CoreParams,
@@ -612,6 +637,24 @@ pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, rc_protocols: u16) {
 // 3. USART1 u-blox UBX GPS 任务（NAV-PVT / NAV-DOP -> ESKF & MAVLink）
 // ============================================================================
 
+/// IMU heater hysteresis on CUAV X7+ PA8. Invalid or over-temperature input
+/// always forces the heater off.
+#[embassy_executor::task]
+pub async fn imu_heater_task(mut heater: Output<'static>) -> ! {
+    heater.set_low();
+    loop {
+        let temp = rt_loop::read_snapshot().temp_c;
+        if temp.is_finite() && temp <= 55.0 {
+            if temp < 45.0 { heater.set_high(); }
+            else if temp >= 45.5 { heater.set_low(); }
+        } else {
+            heater.set_low();
+        }
+        Timer::after(Duration::from_millis(100)).await;
+    }
+}
+
+#[allow(dead_code)]
 pub async fn gps_uart1_task(mut rx: BufferedUartRx<'static>) -> ! {
     let mut parser = UbxParser::new();
     let mut origin: Option<GeoOrigin> = None;
@@ -648,7 +691,7 @@ pub async fn gps_uart1_task(mut rx: BufferedUartRx<'static>) -> ! {
 }
 
 /// 带发送端的 u-blox 配置任务。启动时下发 10 Hz NAV-PVT 配置，三秒无有效帧时重试。
-#[allow(dead_code)]
+#[embassy_executor::task]
 pub async fn gps_uart1_task_with_tx(mut tx: BufferedUartTx<'static>, mut rx: BufferedUartRx<'static>) -> ! {
     let rate = encode_cfg_rate_10hz();
     let pvt = encode_cfg_msg_nav_pvt(1);
@@ -658,6 +701,8 @@ pub async fn gps_uart1_task_with_tx(mut tx: BufferedUartTx<'static>, mut rx: Buf
     let mut buf = [0u8; 64];
     let mut last_valid = Instant::now();
     let mut last_config = Instant::now();
+    let mut origin: Option<GeoOrigin> = None;
+    let mut quality_fixes: u8 = 0;
     loop {
         match with_timeout(Duration::from_millis(250), rx.read(&mut buf)).await {
             Ok(Ok(n)) if n > 0 => {
@@ -665,8 +710,16 @@ pub async fn gps_uart1_task_with_tx(mut tx: BufferedUartTx<'static>, mut rx: Buf
                 for &b in &buf[..n] {
                     if let Some(UbxMessage::NavPvt(fix)) = parser.feed_byte(b, now) {
                         GPS_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
-                        last_valid = Instant::now();
-                        rt_loop::publish_gnss_fix(fix, None);
+                        let quality = fix.valid_fix && fix.fix_type >= 3 && fix.num_sv >= 6
+                            && fix.h_acc_m > 0.0 && fix.h_acc_m <= 5.0 && fix.v_acc_m <= 10.0;
+                        quality_fixes = if quality { quality_fixes.saturating_add(1) } else { 0 };
+                        if quality { last_valid = Instant::now(); }
+                        let local_ned = if quality && quality_fixes >= 5 {
+                            let orig = *origin.get_or_insert(GeoOrigin::new(
+                                fix.lat_deg_1e7, fix.lon_deg_1e7, fix.alt_msl_mm));
+                            Some(orig.gnss_to_local_ned(&fix))
+                        } else { None };
+                        rt_loop::publish_gnss_fix(fix, local_ned);
                     }
                 }
             }

@@ -599,9 +599,47 @@ fn heartbeat_sys_state(snap: &rt_loop::RtSnapshot) -> u8 {
 }
 
 #[panic_handler]
+#[allow(unreachable_code)]
 fn panic(_info: &PanicInfo) -> ! {
+    cortex_m::interrupt::disable();
+    #[cfg(not(feature = "renode-sim"))]
+    unsafe { pwm::emergency_kill_all_outputs(); }
+    cortex_m::peripheral::SCB::sys_reset();
     loop {
-        cortex_m::asm::nop();
+        cortex_m::asm::wfi();
+    }
+}
+
+#[cortex_m_rt::exception]
+#[allow(unreachable_code)]
+unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    cortex_m::interrupt::disable();
+    #[cfg(not(feature = "renode-sim"))]
+    pwm::emergency_kill_all_outputs();
+    cortex_m::peripheral::SCB::sys_reset();
+    loop { cortex_m::asm::wfi(); }
+}
+
+/// STM32H743 IWDG1, 32 kHz LSI, PR=5 (/128) and RLR=750 give a roughly 3 s
+/// reset window. Raw register access keeps this helper usable before Embassy
+/// peripheral ownership is transferred to async tasks.
+#[cfg(not(feature = "renode-sim"))]
+pub fn kick_iwdg() {
+    unsafe { core::ptr::write_volatile(0x5800_4800 as *mut u32, 0xAAAA); }
+}
+
+#[cfg(not(feature = "renode-sim"))]
+fn init_iwdg() {
+    unsafe {
+        core::ptr::write_volatile(0x5800_4800 as *mut u32, 0xCCCC);
+        core::ptr::write_volatile(0x5800_4800 as *mut u32, 0x5555);
+        core::ptr::write_volatile(0x5800_4804 as *mut u32, 5);
+        core::ptr::write_volatile(0x5800_4808 as *mut u32, 750);
+        for _ in 0..100_000 {
+            if core::ptr::read_volatile(0x5800_480C as *const u32) == 0 { break; }
+            core::hint::spin_loop();
+        }
+        core::ptr::write_volatile(0x5800_4800 as *mut u32, 0xAAAA);
     }
 }
 
@@ -789,20 +827,22 @@ async fn fram_and_spi2_mag_task(
     loop {
         if spi2_rm3100_cs.is_none() {
             let new_params = FRAM_SAVE_SIGNAL.wait().await;
-            if let Ok(rep) = fram_dev.save_params(&new_params) {
-                FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+            match fram_dev.save_params(&new_params) {
+                Ok(rep) => { FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed); }
+                Err(_) => rt_loop::push_status_event(3, "FRAM save failed"),
             }
             let ext = *SHARED_EXT_PARAMS.lock().await;
-            let _ = fram_dev.save_extended_params(&ext);
+            if fram_dev.save_extended_params(&ext).is_err() { rt_loop::push_status_event(3, "FRAM save failed"); }
         } else {
             match select(FRAM_SAVE_SIGNAL.wait(), Timer::after_millis(20)).await {
                 Either::First(new_params) => {
                     let _ = fram_dev.spi_mut().set_config(&cfg_8m);
-                    if let Ok(rep) = fram_dev.save_params(&new_params) {
-                        FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+                    match fram_dev.save_params(&new_params) {
+                        Ok(rep) => { FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed); }
+                        Err(_) => rt_loop::push_status_event(3, "FRAM save failed"),
                     }
                     let ext = *SHARED_EXT_PARAMS.lock().await;
-                    let _ = fram_dev.save_extended_params(&ext);
+                    if fram_dev.save_extended_params(&ext).is_err() { rt_loop::push_status_event(3, "FRAM save failed"); }
                 }
                 Either::Second(()) => {
                     if let Some(cs_rm) = spi2_rm3100_cs.as_mut() {
@@ -1236,8 +1276,7 @@ async fn telem1_mavlink_task(
             let sys_id = params_now.sysid_thismav.max(1);
             let boot_ms = (Instant::now().as_micros() / 1000) as u32;
 
-            #[cfg(feature = "renode-sim")]
-            {
+                        {
                 while let Some((sev, msg)) = rt_loop::try_recv_status_event() {
                     push_statustext_to(MavLinkSink::Telem1, sys_id, &mut seq, sev, msg);
                 }
@@ -1262,8 +1301,6 @@ async fn telem1_mavlink_task(
                     );
                 }
             }
-            #[cfg(not(feature = "renode-sim"))]
-            let _ = &mut ekf_aligned_sent;
 
             // ATTITUDE（真机 5 Hz；Renode 10 Hz）
             if let Some(n) = encode_attitude(
@@ -1283,8 +1320,7 @@ async fn telem1_mavlink_task(
                 let _ = tx.write_all(&pkt[..n]).await;
             }
 
-            #[cfg(feature = "renode-sim")]
-            if tick_idx.is_multiple_of(2) {
+                        if tick_idx.is_multiple_of(2) {
                 let g_to_mg = 1000.0 / 9.80665;
                 let acc_mg = [
                     (snap.accel_mps2[0] * g_to_mg) as i16,
@@ -1395,8 +1431,7 @@ async fn telem1_mavlink_task(
                     let _ = tx.write_all(&pkt[..n]).await;
                 }
 
-                #[cfg(feature = "renode-sim")]
-                {
+                                {
                     let all_ok = MAV_SYS_STATUS_SENSOR_3D_GYRO
                         | MAV_SYS_STATUS_SENSOR_3D_ACCEL
                         | MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE
@@ -1446,19 +1481,15 @@ async fn telem1_mavlink_task(
                         let _ = tx.write_all(&pkt[..n]).await;
                     }
                     let ekf_rep = EkfStatusReport {
-                        velocity_variance: 0.02,
-                        pos_horiz_variance: if snap.gps_fix_type >= 3 { 0.04 } else { 1.0 },
-                        pos_vert_variance: 0.03,
-                        compass_variance: 0.04,
-                        terrain_alt_variance: 0.0,
-                        flags: EKF_ATTITUDE
-                            | EKF_POS_VERT_ABS
-                            | EKF_VELOCITY_VERT
-                            | if snap.gps_fix_type >= 3 {
-                                EKF_POS_HORIZ_ABS | EKF_VELOCITY_HORIZ
-                            } else {
-                                0
-                            },
+                        velocity_variance: snap.ekf_variances[0],
+                        pos_horiz_variance: snap.ekf_variances[1],
+                        pos_vert_variance: snap.ekf_variances[2],
+                        compass_variance: snap.ekf_variances[3],
+                        terrain_alt_variance: snap.ekf_variances[4],
+                        flags: if snap.imu_healthy { EKF_ATTITUDE } else { 0 }
+                            | if snap.ekf_baro_ok { EKF_POS_VERT_ABS | EKF_VELOCITY_VERT } else { 0 }
+                            | if snap.ekf_gnss_ok { EKF_POS_HORIZ_ABS | EKF_VELOCITY_HORIZ } else { 0 }
+                            | if snap.ekf_mag_ok { EKF_POS_HORIZ_ABS } else { 0 },
                     };
                     if let Some(n) = encode_ekf_status_report(sys_id, 1, seq, &ekf_rep, &mut pkt) {
                         seq = seq.wrapping_add(1);
@@ -1544,15 +1575,16 @@ async fn telem1_mavlink_task(
 
             if TELEM1_PARAM_DUMP.swap(false, Ordering::Relaxed) {
                 let params = *SHARED_PARAMS.lock().await;
-                for idx in 0..CoreParams::param_count() {
+                for (nparam, idx) in (0..CoreParams::param_count()).enumerate() {
                     if let Some(n) = encode_param_value(sys_id, 1, seq, &params, idx, &mut pkt) {
                         seq = seq.wrapping_add(1);
                         let _ = tx.write_all(&pkt[..n]).await;
                     }
+                    if nparam % 4 == 3 { Timer::after_millis(10).await; }
                 }
                 let ext = *SHARED_EXT_PARAMS.lock().await;
                 let total = CoreParams::param_count() + ext.count();
-                for idx in 0..ext.count() {
+                for (nparam, idx) in (0..ext.count()).enumerate() {
                     if let Some((meta, value)) = ext.get_ap_by_index(idx) {
                         if let Some(n) = encode_param_value_raw(
                             sys_id,
@@ -1568,7 +1600,14 @@ async fn telem1_mavlink_task(
                             let _ = tx.write_all(&pkt[..n]).await;
                         }
                     }
+                    if nparam % 4 == 3 { Timer::after_millis(10).await; }
                 }
+            }
+
+            let reboot_mode = PENDING_REBOOT_MODE.swap(0, Ordering::Relaxed);
+            if reboot_mode == 1 || reboot_mode == 3 {
+                Timer::after_millis(120).await;
+                cortex_m::peripheral::SCB::sys_reset();
             }
 
             let single_idx = TELEM1_PARAM_IDX.swap(u16::MAX, Ordering::Relaxed);
@@ -1800,13 +1839,10 @@ async fn usb_mavlink_task(
                         MAV_SEVERITY_INFO,
                         "EKF3 IMU0 tilt alignment complete",
                     );
-                    push_statustext_to(
-                        MavLinkSink::Usb,
-                        sys_id,
-                        &mut seq,
-                        MAV_SEVERITY_INFO,
-                        "EKF3 IMU0 yaw alignment complete",
-                    );
+                    if snap.ekf_mag_ok || snap.ekf_gnss_ok {
+                        push_statustext_to(MavLinkSink::Usb, sys_id, &mut seq, MAV_SEVERITY_INFO,
+                            "EKF3 IMU0 yaw alignment complete");
+                    }
                 }
 
                 // RC 锁定 / 失控状态变化提示
@@ -2044,11 +2080,11 @@ async fn usb_mavlink_task(
                         ekf_flags |= EKF_POS_HORIZ_ABS | EKF_VELOCITY_HORIZ;
                     }
                     let ekf_rep = EkfStatusReport {
-                        velocity_variance: 0.02,
-                        pos_horiz_variance: if snap.gps_fix_type >= 3 { 0.05 } else { 1.0 },
-                        pos_vert_variance: 0.03,
-                        compass_variance: if snap.mag_ok { 0.04 } else { 1.0 },
-                        terrain_alt_variance: 0.0,
+                        velocity_variance: snap.ekf_variances[0],
+                        pos_horiz_variance: snap.ekf_variances[1],
+                        pos_vert_variance: snap.ekf_variances[2],
+                        compass_variance: snap.ekf_variances[3],
+                        terrain_alt_variance: snap.ekf_variances[4],
                         flags: ekf_flags,
                     };
                     if let Some(n) = encode_ekf_status_report(sys_id, 1, seq, &ekf_rep, &mut pkt) {
@@ -2621,7 +2657,7 @@ async fn usb_mavlink_task(
                             #[cfg(not(feature = "renode-sim"))]
                             {
                                 let mut fw = USB_4WAY_SESSION.lock().await;
-                                if fw.is_fourway_active() || acc_len == 0 {
+                                if fw.is_fourway_active() {
                                     let was_muted = fw.is_muting_mavlink();
                                     let consumed = fw
                                         .feed_byte(b, |reply| {
@@ -2885,22 +2921,13 @@ async fn handle_gcs_frame(
         GcsInboundFrame::RcChannelsOverride(ov) => {
             let valid = |v: u16| (800..=2200).contains(&v);
             if ov.chan_raw[..4].iter().any(|&v| valid(v)) {
-                let mut ci = rt_loop::read_control_input();
-                for i in 0..8 {
-                    if valid(ov.chan_raw[i]) {
-                        ci.rc_channels_us[i] = ov.chan_raw[i];
-                    }
-                }
-                let norm_bi = |us: u16| (((us as f32) - 1500.0) / 500.0).clamp(-1.0, 1.0);
-                let norm_thr = |us: u16| (((us as f32) - 1000.0) / 1000.0).clamp(0.0, 1.0);
-                ci.rc.timestamp = TimestampUs(Instant::now().as_micros());
-                ci.rc.roll = norm_bi(ci.rc_channels_us[0]);
-                ci.rc.pitch = norm_bi(ci.rc_channels_us[1]);
-                ci.rc.throttle = norm_thr(ci.rc_channels_us[2]);
-                ci.rc.yaw = norm_bi(ci.rc_channels_us[3]);
-                ci.rc.failsafe = false;
-                ci.rc.link_quality = 100;
-                rt_loop::publish_control_input(ci);
+                let params = rt_loop::read_current_params();
+                rt_loop::modify_control_input(|ci| {
+                    for i in 0..8 { if valid(ov.chan_raw[i]) { ci.rc_channels_us[i] = ov.chan_raw[i]; } }
+                    let rc = periph::apply_rc_calibration(&ci.rc_channels_us, ci.rc, &params);
+                    ci.rc = rp_bus::RcInput { timestamp: TimestampUs(Instant::now().as_micros()), failsafe: false, link_quality: 100, ..rc };
+                });
+                periph::mark_rc_valid_now();
             }
         }
         GcsInboundFrame::ParamRequestList { .. } => match sink {
@@ -3091,12 +3118,12 @@ async fn handle_gcs_frame(
                 }
             } else {
                 match cmd.parse() {
-                    ParsedCommandLong::ArmDisarm { arm, .. } => {
+                    ParsedCommandLong::ArmDisarm { arm, force } => {
                         let snap = rt_loop::read_snapshot();
-                        let mut ci = rt_loop::read_control_input();
-                        ci.arm_request = arm;
-                        rt_loop::publish_control_input(ci);
-                        if arm
+                        let ci = rt_loop::read_control_input();
+                        if !arm && snap.armed && !snap.on_ground && !force {
+                            MAV_RESULT_DENIED
+                        } else if arm
                             && (ci.rc.failsafe
                                 || safety_buzzer::is_safety_engaged()
                                 || snap.prearm_mask != 0)
@@ -3104,6 +3131,7 @@ async fn handle_gcs_frame(
                             safety_buzzer::play_tone(TonePattern::CalFail);
                             MAV_RESULT_DENIED
                         } else {
+                            rt_loop::modify_control_input(|input| input.arm_request = arm);
                             MAV_RESULT_ACCEPTED
                         }
                     }
@@ -4028,7 +4056,7 @@ async fn main(spawner: Spawner) {
         gps_cfg,
     )
     .unwrap();
-    let (_gps_tx, gps_rx) = gps_uart.split();
+    let (gps_tx, gps_rx) = gps_uart.split();
 
     let mut rep_str: String<512> = String::new();
     let _ = writeln!(
@@ -4051,7 +4079,7 @@ async fn main(spawner: Spawner) {
 
     LED_STATE.store(NotifyLedState::DisarmedReadyNoGps as u8, Ordering::Relaxed);
     spawner.spawn(telem1_mavlink_task(telem1_tx, telem1_rx).unwrap());
-    spawner.spawn(periph::gps_ubx_task(gps_rx).unwrap());
+    spawner.spawn(periph::gps_uart1_task_with_tx(gps_tx, gps_rx).unwrap());
     spawner.spawn(rt_loop::diag_uart_task(dbg_uart).unwrap());
 
     // 6. 启动真实 Cortex-M7 NVIC 双级硬抢占执行器：TIM7 (P1) 抢占 TIM6_DAC (P2)
@@ -4149,6 +4177,10 @@ async fn main(spawner: Spawner) {
     config.rcc.mux.adcsel = embassy_stm32::rcc::mux::Adcsel::PLL3_R;
 
     let p = embassy_stm32::init(config);
+    #[cfg(not(feature = "renode-sim"))]
+    init_iwdg();
+    #[cfg(not(feature = "renode-sim"))]
+    spawner.spawn(periph::imu_heater_task(Output::new(p.PA8, Level::Low, Speed::Low)).unwrap());
 
     // 3. 启动 ArduPilot 风格板载 RGB LED 状态机
     let led_r = OutputOpenDrain::new(p.PI5, Level::High, Speed::Low);
@@ -4178,7 +4210,6 @@ async fn main(spawner: Spawner) {
     let _vdd_5v_periph_en = Output::new(p.PG4, Level::High, Speed::Low);
     let _vdd_5v_rc_en = Output::new(p.PG5, Level::High, Speed::Low);
     let _usb_fs_sel = Output::new(p.PH15, Level::High, Speed::Low);
-    let _imu_heater = Output::new(p.PA8, Level::Low, Speed::Low);
     let _can1_silent = Output::new(p.PH2, Level::Low, Speed::Low);
 
     // 5. UART7 诊断口初始化
@@ -4202,13 +4233,13 @@ async fn main(spawner: Spawner) {
     };
     let mut spi1_cfg = SpiConfig::default();
     spi1_cfg.mode = spi_mode3;
-    spi1_cfg.frequency = Hertz(1_000_000);
+    spi1_cfg.frequency = Hertz(8_000_000);
     let mut spi46_cfg = SpiConfig::default();
     spi46_cfg.mode = spi_mode3;
     spi46_cfg.frequency = Hertz(8_000_000);
     let mut spi4_fast_cfg = SpiConfig::default();
     spi4_fast_cfg.mode = spi_mode3;
-    spi4_fast_cfg.frequency = Hertz(15_000_000);
+    spi4_fast_cfg.frequency = Hertz(8_000_000);
     let mut spi2_cfg = SpiConfig::default();
     spi2_cfg.mode = spi_mode3;
     spi2_cfg.frequency = Hertz(8_000_000);
@@ -4456,6 +4487,7 @@ async fn main(spawner: Spawner) {
         let _ = fram_dev.save_extended_params(&ext);
         true
     } else {
+        rt_loop::push_status_event(3, "FRAM save failed");
         false
     };
     let fram_working = fram_ok || fram_load_tag == "LOADED" || fram_saved_ok;
@@ -4529,7 +4561,7 @@ async fn main(spawner: Spawner) {
         gps_cfg,
     )
     .unwrap();
-    let (_gps_tx, gps_rx) = gps_uart.split();
+    let (gps_tx, gps_rx) = gps_uart.split();
 
     let mut can_cfg = CanConfigurator::new(p.FDCAN1, p.PI9, p.PH13, Irqs);
     can_cfg.set_bitrate(1_000_000);
@@ -4662,7 +4694,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(rcin_pb4::rcin_pb4_task(p.PB4, p.TIM3, p.DMA2_CH0).unwrap());
     spawner.spawn(periph::rc_uart8_task(rc_rx, boot_params.rc_protocols).unwrap());
     spawner.spawn(telem1_mavlink_task(telem1_tx, telem1_rx).unwrap());
-    spawner.spawn(periph::gps_ubx_task(gps_rx).unwrap());
+    spawner.spawn(periph::gps_uart1_task_with_tx(gps_tx, gps_rx).unwrap());
     spawner.spawn(periph::dronecan_task(can1).unwrap());
     spawner.spawn(periph::osd_displayport_task(osd_uart).unwrap());
     spawner.spawn(periph::script_sandbox_task().unwrap());
