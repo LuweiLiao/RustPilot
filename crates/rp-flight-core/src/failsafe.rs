@@ -100,6 +100,9 @@ pub struct AdvancedFailsafeArbiter {
     active_source: FailsafeSource,
     active_action: super::FailsafeAction,
     active_time_s: f32,
+    pending_source: FailsafeSource,
+    pending_action: super::FailsafeAction,
+    pending_time_s: f32,
     clear_time_s: f32,
 }
 
@@ -115,6 +118,9 @@ impl Default for AdvancedFailsafeArbiter {
             active_source: FailsafeSource::None,
             active_action: super::FailsafeAction::None,
             active_time_s: 0.0,
+            pending_source: FailsafeSource::None,
+            pending_action: super::FailsafeAction::None,
+            pending_time_s: 0.0,
             clear_time_s: 0.0,
         }
     }
@@ -133,6 +139,9 @@ impl AdvancedFailsafeArbiter {
         self.active_source = FailsafeSource::None;
         self.active_action = super::FailsafeAction::None;
         self.active_time_s = 0.0;
+        self.pending_source = FailsafeSource::None;
+        self.pending_action = super::FailsafeAction::None;
+        self.pending_time_s = 0.0;
         self.clear_time_s = 0.0;
     }
 
@@ -141,21 +150,39 @@ impl AdvancedFailsafeArbiter {
         let (source, action) = self.select(input);
         if source != FailsafeSource::None {
             self.clear_time_s = 0.0;
-            if source != self.active_source || action != self.active_action {
-                self.active_time_s = 0.0;
+            if source == self.active_source && action == self.active_action {
+                self.active_time_s += dt;
+                self.pending_source = FailsafeSource::None;
+                self.pending_action = super::FailsafeAction::None;
+                self.pending_time_s = 0.0;
+            } else {
+                if source != self.pending_source || action != self.pending_action {
+                    self.pending_source = source;
+                    self.pending_action = action;
+                    self.pending_time_s = 0.0;
+                }
+                self.pending_time_s += dt;
+                if source >= FailsafeSource::BatteryCritical
+                    || source >= FailsafeSource::Crash
+                    || self.pending_time_s >= self.trigger_delay_s
+                {
+                    self.active_source = source;
+                    self.active_action = action;
+                    self.active_time_s = self.pending_time_s;
+                    self.pending_source = FailsafeSource::None;
+                    self.pending_action = super::FailsafeAction::None;
+                    self.pending_time_s = 0.0;
+                }
             }
-            self.active_time_s += dt;
-            if source >= FailsafeSource::BatteryCritical
-                || source >= FailsafeSource::Crash
-                || self.active_time_s >= self.trigger_delay_s
-            {
-                self.active_source = source;
-                self.active_action = action;
-            }
-        } else if self.active_source != FailsafeSource::None {
-            self.clear_time_s += dt;
-            if self.clear_time_s >= self.recover_delay_s && !input.armed {
-                self.reset();
+        } else {
+            self.pending_source = FailsafeSource::None;
+            self.pending_action = super::FailsafeAction::None;
+            self.pending_time_s = 0.0;
+            if self.active_source != FailsafeSource::None {
+                self.clear_time_s += dt;
+                if self.clear_time_s >= self.recover_delay_s && !input.armed {
+                    self.reset();
+                }
             }
         }
         FailsafeDecision {
@@ -271,5 +298,33 @@ mod tests {
             },
         );
         assert!(b.active);
+    }
+
+    #[test]
+    fn high_rate_500hz_debounce_accumulates_without_resetting() {
+        let mut arbiter = AdvancedFailsafeArbiter::default();
+        let lost = FailsafeInputs {
+            rc_lost: true,
+            armed: true,
+            ..FailsafeInputs::default()
+        };
+        let ok = FailsafeInputs {
+            rc_lost: false,
+            armed: true,
+            ..FailsafeInputs::default()
+        };
+        // Brief 20 ms glitch (10 ticks @ 500 Hz) must NOT trigger failsafe.
+        for _ in 0..10 {
+            assert!(!arbiter.evaluate(0.002, lost).active);
+        }
+        assert!(!arbiter.evaluate(0.002, ok).active);
+        // Sustained 500 ms loss (250+ ticks @ 500 Hz) MUST trigger RcLink failsafe.
+        let mut decision = FailsafeDecision::default();
+        for _ in 0..260 {
+            decision = arbiter.evaluate(0.002, lost);
+        }
+        assert!(decision.active);
+        assert_eq!(decision.source, FailsafeSource::RcLink);
+        assert_eq!(decision.action, super::super::FailsafeAction::ReturnToLaunch);
     }
 }

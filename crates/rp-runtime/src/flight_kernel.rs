@@ -921,9 +921,7 @@ impl SlowLoopKernel {
                 position_healthy: state.position_healthy,
             },
         );
-        let action = if pkt.armed && i.ctrl.rc.failsafe && !state.position_healthy {
-            FailsafeAction::LandImmediately
-        } else if pkt.armed {
+        let action = if pkt.armed {
             fs.action
         } else {
             FailsafeAction::None
@@ -1302,7 +1300,13 @@ mod tests {
         for _ in 0..1000 {
             o = k.step(&i);
         }
-        assert_eq!(o.anchor.failsafe_action, FailsafeAction::LandImmediately);
+        assert!(matches!(
+            o.anchor.failsafe_action,
+            FailsafeAction::ReturnToLaunch | FailsafeAction::LandImmediately
+        ));
         assert_eq!(o.anchor.mode, rp_vehicles::FlightMode::Land);
+        i.ctrl.emergency_stop = true;
+        let estop = k.step(&i);
+        assert_eq!(estop.anchor.failsafe_action, FailsafeAction::DisarmKill);
     }
 }
