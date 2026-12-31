@@ -109,6 +109,8 @@ pub struct FlightModeManager {
     last_fence_breach: FenceBreach,
     armed: bool,
     auto_disarm_request: bool,
+    last_applied_failsafe: FailsafeAction,
+    throw_target_latched: bool,
 }
 
 impl Default for FlightModeManager {
@@ -167,6 +169,8 @@ impl FlightModeManager {
             // constructed manager as active until set_armed(false) is called.
             armed: true,
             auto_disarm_request: false,
+            last_applied_failsafe: FailsafeAction::None,
+            throw_target_latched: false,
         }
     }
 
@@ -186,7 +190,9 @@ impl FlightModeManager {
     }
 
     pub fn set_armed(&mut self, armed: bool) {
-        if armed && !self.armed { self.reset_for_arm_state(); }
+        if armed && !self.armed {
+            self.reset_for_arm_state();
+        }
         self.armed = armed;
     }
 
@@ -195,9 +201,13 @@ impl FlightModeManager {
         self.target_pos_ne = [state.pos_ned.x(), state.pos_ned.y()];
         self.target_heading_ne = state.att_b2n.heading_ne();
         self.mc_nav.reset();
+        self.last_applied_failsafe = FailsafeAction::None;
+        self.throw_target_latched = false;
     }
 
-    fn reset_for_arm_state(&mut self) { self.mc_nav.reset(); }
+    fn reset_for_arm_state(&mut self) {
+        self.mc_nav.reset();
+    }
 
     pub fn take_auto_disarm_request(&mut self) -> bool {
         let request = self.auto_disarm_request;
@@ -225,12 +235,37 @@ impl FlightModeManager {
 
     /// Apply an arbiter decision at the mode layer. Positionless RTL requests
     /// always degrade to a local landing command.
-    pub fn apply_failsafe_action(&mut self, action: FailsafeAction, state: &VehicleState, vehicle_class: VehicleClass) {
+    pub fn apply_failsafe_action(
+        &mut self,
+        action: FailsafeAction,
+        state: &VehicleState,
+        vehicle_class: VehicleClass,
+    ) {
+        if action == FailsafeAction::None {
+            self.last_applied_failsafe = FailsafeAction::None;
+            return;
+        }
+        let should_apply = action != self.last_applied_failsafe;
+        self.last_applied_failsafe = action;
+        if !should_apply {
+            return;
+        }
         match action {
             FailsafeAction::ReturnToLaunch if state.position_healthy => {
-                self.enter_mode_unchecked(if is_vtol(vehicle_class) { FlightMode::QRtl } else { FlightMode::Rtl }, state);
+                let target = if is_vtol(vehicle_class) {
+                    FlightMode::QRtl
+                } else {
+                    FlightMode::Rtl
+                };
+                if self.mode != target {
+                    self.enter_mode_unchecked(target, state);
+                }
             }
-            FailsafeAction::ReturnToLaunch | FailsafeAction::LandImmediately => self.enter_mode_unchecked(FlightMode::Land, state),
+            FailsafeAction::ReturnToLaunch | FailsafeAction::LandImmediately => {
+                if self.mode != FlightMode::Land {
+                    self.enter_mode_unchecked(FlightMode::Land, state);
+                }
+            }
             FailsafeAction::DisarmKill | FailsafeAction::None | FailsafeAction::WarnOnly => {}
         }
     }
@@ -403,7 +438,10 @@ impl FlightModeManager {
         self.mission_prev_ne = [state.pos_ned.x(), state.pos_ned.y()];
         self.loiter_timer_s = 0.0;
         self.landing_detector.reset();
-        if matches!(new_mode, FlightMode::Land | FlightMode::Rtl | FlightMode::QRtl) {
+        if matches!(
+            new_mode,
+            FlightMode::Land | FlightMode::Rtl | FlightMode::QRtl
+        ) {
             self.fixed_wing_landing.reset();
         }
 
@@ -425,7 +463,10 @@ impl FlightModeManager {
                     heading_angle(state.att_b2n.heading_ne()),
                 );
             }
-            FlightMode::Throw => self.throw_detector.reset(),
+            FlightMode::Throw => {
+                self.throw_detector.reset();
+                self.throw_target_latched = false;
+            }
             FlightMode::SystemId => self.system_id.reset(),
             FlightMode::QStabilize | FlightMode::QHover | FlightMode::QLoiter => {
                 self.vtol.request_multicopter();
@@ -493,6 +534,11 @@ impl FlightModeManager {
         let (breach, fence_action) = self.fence.check(state.pos_ned.raw, self.home.ned_origin);
         self.last_fence_breach = breach;
         let eff_failsafe = higher_priority_failsafe(failsafe_action, fence_action);
+        if eff_failsafe == FailsafeAction::None {
+            self.last_applied_failsafe = FailsafeAction::None;
+        } else {
+            self.last_applied_failsafe = eff_failsafe;
+        }
 
         // SmartRTL 记录有效位置，反向轨迹只在低频模式层使用，不进入 4 kHz 热路径。
         if state.position_healthy && self.mode != FlightMode::SmartRtl {
@@ -576,7 +622,9 @@ impl FlightModeManager {
                 // Dedicated Sport/Drift controllers are pending. Keep self-leveling safety.
                 self.update_stabilize(dt, vehicle_class, rc, state)
             }
-            FlightMode::Autorotate | FlightMode::Turtle => self.update_acro(dt, vehicle_class, rc, state),
+            FlightMode::Autorotate | FlightMode::Turtle => {
+                self.update_acro(dt, vehicle_class, rc, state)
+            }
             FlightMode::AutoTune => self.update_stabilize(dt, vehicle_class, rc, state),
         }
     }
@@ -938,8 +986,11 @@ impl FlightModeManager {
             [state.vel_ned.x(), state.vel_ned.y(), state.vel_ned.z()],
             [0.0, 0.0, 9.80665],
         );
-        if throw_state == ThrowState::Detected {
-            self.target_alt_m = (-state.pos_ned.z()).max(self.target_alt_m + 5.0);
+        if throw_state == ThrowState::Detected && !self.throw_target_latched {
+            self.target_alt_m = -state.pos_ned.z() + 5.0;
+            self.throw_target_latched = true;
+        }
+        if self.throw_target_latched {
             self.update_position_target(
                 dt,
                 state,
@@ -1240,7 +1291,9 @@ impl FlightModeManager {
                     self.mc_nav.hover_throttle(),
                 ) {
                     self.rtl_phase = RtlPhase::Complete;
-                    if self.armed { self.auto_disarm_request = true; }
+                    if self.armed {
+                        self.auto_disarm_request = true;
+                    }
                 }
                 AttitudeRateSetpoint {
                     target_att,
@@ -1283,10 +1336,8 @@ impl FlightModeManager {
         if vehicle_class == VehicleClass::FixedWing {
             // 固定翼进近滑降
             let cur_alt = -state.pos_ned.z();
-            let runway_distance = horiz_dist(
-                [state.pos_ned.x(), state.pos_ned.y()],
-                self.target_pos_ne,
-            );
+            let runway_distance =
+                horiz_dist([state.pos_ned.x(), state.pos_ned.y()], self.target_pos_ne);
             let landing = self.fixed_wing_landing.update(
                 dt,
                 cur_alt,
@@ -1315,7 +1366,11 @@ impl FlightModeManager {
                 target_att: quat_from_heading_and_bank_pitch(
                     self.target_heading_ne,
                     roll,
-                    if flare { landing.pitch_rad } else { tecs.pitch_rad },
+                    if flare {
+                        landing.pitch_rad
+                    } else {
+                        tecs.pitch_rad
+                    },
                 ),
                 target_rate_ff: [0.0; 3],
                 attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
@@ -1390,7 +1445,9 @@ impl FlightModeManager {
             collective,
             self.mc_nav.hover_throttle(),
         );
-        if landed && self.armed { self.auto_disarm_request = true; }
+        if landed && self.armed {
+            self.auto_disarm_request = true;
+        }
 
         AttitudeRateSetpoint {
             target_att,
@@ -1844,6 +1901,99 @@ mod tests {
         assert!(mgr.set_mode(FlightMode::Loiter, &with_gps));
         assert!(mgr.set_mode(FlightMode::Auto, &with_gps));
         assert!(mgr.set_mode(FlightMode::Rtl, &with_gps));
+    }
+
+    #[test]
+    fn rtl_failsafe_progresses_past_climb_without_resetting() {
+        let params = CoreParams::default();
+        let rc = RcInput::default();
+        let mut mgr = FlightModeManager::new(FlightMode::Stabilize);
+        let home = healthy_state([0.0, 0.0, 0.0], [0.0; 3], true);
+        mgr.set_home_from_state(&home, 0, 0, 0.0);
+        let far = healthy_state([40.0, 0.0, -15.0], [0.0; 3], true);
+        mgr.apply_failsafe_action(
+            FailsafeAction::ReturnToLaunch,
+            &far,
+            VehicleClass::QuadCopter,
+        );
+        assert_eq!(mgr.mode(), FlightMode::Rtl);
+        mgr.apply_failsafe_action(
+            FailsafeAction::ReturnToLaunch,
+            &far,
+            VehicleClass::QuadCopter,
+        );
+        let _ = mgr.update(
+            0.002,
+            VehicleClass::QuadCopter,
+            &rc,
+            &far,
+            &params,
+            FailsafeAction::ReturnToLaunch,
+        );
+        assert_eq!(mgr.rtl_phase(), RtlPhase::Cruise);
+        let near = healthy_state([0.0, 0.0, -15.0], [0.0; 3], true);
+        for _ in 0..2 {
+            mgr.apply_failsafe_action(
+                FailsafeAction::ReturnToLaunch,
+                &near,
+                VehicleClass::QuadCopter,
+            );
+            let _ = mgr.update(
+                0.002,
+                VehicleClass::QuadCopter,
+                &rc,
+                &near,
+                &params,
+                FailsafeAction::ReturnToLaunch,
+            );
+        }
+        assert_eq!(mgr.rtl_phase(), RtlPhase::DescendLand);
+        let landed = healthy_state([0.0, 0.0, 0.0], [0.0; 3], true);
+        for _ in 0..600 {
+            mgr.apply_failsafe_action(
+                FailsafeAction::ReturnToLaunch,
+                &landed,
+                VehicleClass::QuadCopter,
+            );
+            let _ = mgr.update(
+                0.002,
+                VehicleClass::QuadCopter,
+                &rc,
+                &landed,
+                &params,
+                FailsafeAction::ReturnToLaunch,
+            );
+        }
+        assert!(mgr.take_auto_disarm_request());
+    }
+
+    #[test]
+    fn throw_mode_latches_target_altitude_without_runaway() {
+        let params = CoreParams::default();
+        let rc = RcInput::default();
+        let state = healthy_state([0.0, 0.0, -10.0], [4.0, 0.0, 0.0], true);
+        let mut mgr = FlightModeManager::new(FlightMode::Throw);
+        let _ = mgr.update(
+            0.2,
+            VehicleClass::QuadCopter,
+            &rc,
+            &state,
+            &params,
+            FailsafeAction::None,
+        );
+        let target = mgr.target_alt_m;
+        assert!((target - 15.0).abs() < 1e-5);
+        for _ in 0..10 {
+            let _ = mgr.update(
+                0.002,
+                VehicleClass::QuadCopter,
+                &rc,
+                &state,
+                &params,
+                FailsafeAction::None,
+            );
+        }
+        assert!((mgr.target_alt_m - target).abs() < 1e-5);
     }
 
     #[test]

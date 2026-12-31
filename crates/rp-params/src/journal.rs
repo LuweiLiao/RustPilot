@@ -50,6 +50,9 @@ pub const EXTENDED_MAGIC: [u8; 4] = *b"RPE1";
 pub const EXTENDED_SCHEMA_VERSION: u16 = 1;
 pub const EXTENDED_FRAME_LEN: usize =
     EXTENDED_HEADER_LEN + EXTENDED_PARAM_COUNT * EXTENDED_RECORD_LEN + CRC_LEN;
+pub const FRAM_32K_EXT_SLOT_A_OFFSET: usize = EXTENDED_SLOT_A_OFFSET;
+pub const FRAM_32K_EXT_SLOT_B_OFFSET: usize = EXTENDED_SLOT_B_OFFSET;
+pub const CURRENT_EXT_FRAME_LEN: usize = EXTENDED_FRAME_LEN;
 
 /// 通用默认 A/B 槽位布局（每槽 8 KiB，共 16 KiB，可容纳 408 条参数）
 pub const DEFAULT_SLOT_A_OFFSET: usize = 0;
@@ -67,6 +70,10 @@ pub const CURRENT_FRAME_LEN: usize = HEADER_LEN + crate::PARAM_TABLE.len() * REC
 const _: () = assert!(CURRENT_FRAME_LEN == 5056);
 const _: () = assert!(CURRENT_FRAME_LEN <= DEFAULT_SLOT_SIZE);
 const _: () = assert!(CURRENT_FRAME_LEN <= FRAM_32K_SLOT_SIZE);
+const _: () = assert!(FRAM_32K_SLOT_A_OFFSET + CURRENT_FRAME_LEN <= FRAM_32K_EXT_SLOT_A_OFFSET);
+const _: () = assert!(FRAM_32K_EXT_SLOT_A_OFFSET + CURRENT_EXT_FRAME_LEN <= FRAM_32K_SLOT_B_OFFSET);
+const _: () = assert!(FRAM_32K_SLOT_B_OFFSET + CURRENT_FRAME_LEN <= FRAM_32K_EXT_SLOT_B_OFFSET);
+const _: () = assert!(FRAM_32K_EXT_SLOT_B_OFFSET + CURRENT_EXT_FRAME_LEN <= 32 * 1024);
 
 /// 面向任意非易失字节存储设备的零依赖抽象（FRAM / EEPROM / Flash 映射 / 内存测试桩）
 pub trait ByteStorage {
