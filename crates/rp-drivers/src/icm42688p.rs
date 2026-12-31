@@ -122,7 +122,10 @@ const fn is_raw_clipped(raw: i16) -> bool {
 /// - `gyro_frd`：机体 FRD 坐标系三轴角速率（rad/s）
 /// - `accel_frd`：机体 FRD 坐标系三轴比力加速度（m/s²）
 /// - `clipped`：任意加速度轴触及饱和或无效哨兵（`-32768`）时为 `true`
-pub fn parse_burst_14(raw14: &[u8; 14], rotation: SensorRotation) -> (f32, [f32; 3], [f32; 3], bool) {
+pub fn parse_burst_14(
+    raw14: &[u8; 14],
+    rotation: SensorRotation,
+) -> (f32, [f32; 3], [f32; 3], bool) {
     let t_raw = i16::from_be_bytes([raw14[0], raw14[1]]);
     let ax_raw = i16::from_be_bytes([raw14[2], raw14[3]]);
     let ay_raw = i16::from_be_bytes([raw14[4], raw14[5]]);
@@ -234,8 +237,7 @@ mod tests {
         // 传感器静置：accel = (0, 0, +1g = +2048)，经 Pitch180Yaw270 变为 (0, 0, -g)
         // gyro_x = +164 (10 deg/s), gyro_y = -328 (-20 deg/s), gyro_z = +1640 (100 deg/s)
         let raw = pack_i16_be([1325, 0, 0, 2048, 164, -328, 1640]);
-        let (temp_c, gyro, accel, clipped) =
-            parse_burst_14(&raw, SensorRotation::Pitch180Yaw270);
+        let (temp_c, gyro, accel, clipped) = parse_burst_14(&raw, SensorRotation::Pitch180Yaw270);
 
         assert!(!clipped);
         assert!((temp_c - 35.0015).abs() < 0.02, "temp_c={temp_c}");

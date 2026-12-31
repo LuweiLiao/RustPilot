@@ -100,7 +100,11 @@ pub const fn smplrt_div_for_hz(sample_rate_hz: u16) -> u8 {
         0
     } else {
         let div = (1000 / sample_rate_hz).saturating_sub(1);
-        if div > 255 { 255 } else { div as u8 }
+        if div > 255 {
+            255
+        } else {
+            div as u8
+        }
     }
 }
 
@@ -114,7 +118,10 @@ const fn is_raw_clipped(raw: i16) -> bool {
 /// 字节布局（大端）：`ACCEL_X[0..2], ACCEL_Y[2..4], ACCEL_Z[4..6], TEMP[6..8], GYRO_X[8..10], GYRO_Y[10..12], GYRO_Z[12..14]`。
 ///
 /// 返回 `(temp_c, gyro_frd, accel_frd, clipped)`。
-pub fn parse_burst_14(raw14: &[u8; 14], rotation: SensorRotation) -> (f32, [f32; 3], [f32; 3], bool) {
+pub fn parse_burst_14(
+    raw14: &[u8; 14],
+    rotation: SensorRotation,
+) -> (f32, [f32; 3], [f32; 3], bool) {
     let ax_raw = i16::from_be_bytes([raw14[0], raw14[1]]);
     let ay_raw = i16::from_be_bytes([raw14[2], raw14[3]]);
     let az_raw = i16::from_be_bytes([raw14[4], raw14[5]]);
