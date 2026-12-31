@@ -36,6 +36,8 @@ rp-params = { path = "../../crates/rp-params" }
 rp-protocols = { path = "../../crates/rp-protocols" }
 rp-scripting = { path = "../../crates/rp-scripting" }
 rp-vehicles = { path = "../../crates/rp-vehicles" }
+rp-runtime = { path = "../../crates/rp-runtime" }
+rp-hal-stm32 = { path = "../../hal/rp-hal-stm32", features = ["stm32h743"] }
 
 [profile.release]
 opt-level = 3
@@ -43,3 +45,4 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = true
+
