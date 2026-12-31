@@ -173,6 +173,7 @@ pub(super) async fn item_int<H: GcsHost>(
             i.mission_type,
             MAV_MISSION_INVALID_SEQUENCE,
         );
+        return;
     }
     let accepted = h
         .with_mission_state(|s| {

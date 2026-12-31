@@ -18,41 +18,7 @@ const KNOWN_RATCHET_DEBT: &[(&str, &str)] = &[
 
 // Existing files above 600 lines are recorded here. A future edit may only reduce
 // their size. New Rust files must stay at or below 600 lines.
-const LEGACY_LOC_RATCHET: &[(&str, usize)] = &[
-    ("crates/rp-ap-compat/src/mavftp.rs", 1325),
-    ("crates/rp-ap-compat/src/mavlink_ardupilot.rs", 1500),
-    ("crates/rp-ap-compat/src/mavlink_ext.rs", 1056),
-    ("crates/rp-ap-compat/src/mavlink_gcs.rs", 2775),
-    ("crates/rp-ap-compat/src/osd.rs", 714),
-    ("crates/rp-ap-compat/src/telemetry.rs", 1144),
-    ("crates/rp-control/src/allocators.rs", 982),
-    ("crates/rp-control/src/filters.rs", 697),
-    ("crates/rp-control/src/lib.rs", 743),
-    ("crates/rp-drivers/src/ext_sensors.rs", 624),
-    ("crates/rp-estimator/src/calibration.rs", 1864),
-    ("crates/rp-estimator/src/eskf.rs", 1744),
-    ("crates/rp-flight-core/src/mission.rs", 646),
-    ("crates/rp-flight-core/src/motor_test.rs", 633),
-    ("crates/rp-flight-core/src/nav.rs", 1422),
-    ("crates/rp-logger/src/blackbox.rs", 1031),
-    ("crates/rp-logger/src/fat32.rs", 2275),
-    ("crates/rp-math/src/lib.rs", 948),
-    ("crates/rp-params/src/extended_params.rs", 744),
-    ("crates/rp-params/src/journal.rs", 978),
-    ("crates/rp-params/src/lib.rs", 2751),
-    ("crates/rp-protocols/src/dronecan.rs", 1628),
-    ("crates/rp-protocols/src/rc.rs", 1337),
-    ("crates/rp-protocols/src/ubx.rs", 762),
-    ("crates/rp-runtime/src/esc_4way.rs", 852),
-    ("crates/rp-runtime/src/flight_kernel.rs", 1328),
-    ("crates/rp-runtime/src/gcs.rs", 1432),
-    ("crates/rp-runtime/src/state.rs", 770),
-    ("crates/rp-scripting/src/vm.rs", 2679),
-    ("crates/rp-sim/src/ardu_sitl.rs", 2530),
-    ("crates/rp-sim/src/lib.rs", 641),
-    ("hal/rp-hal-stm32/src/am32_onewire.rs", 1008),
-    ("tools/replay-bench/src/main.rs", 1427),
-];
+const LEGACY_LOC_RATCHET: &[(&str, usize)] = &[("crates/rp-params/src/extended_params.rs", 744)];
 
 fn normalized(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
@@ -112,6 +78,9 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
             for e in es.flatten() {
                 let q = e.path();
                 if q.is_dir() {
+                    if q.file_name().is_some_and(|n| n == "target") {
+                        continue;
+                    }
                     walk(&q, o)
                 } else if q.extension().is_some_and(|x| x == "rs") {
                     o.push(q)
@@ -119,7 +88,7 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    for d in ["crates", "hal", "tools"] {
+    for d in ["crates", "hal", "tools", "boards"] {
         walk(&root.join(d), &mut out);
     }
     out
@@ -255,7 +224,7 @@ mod tests {
     }
     #[test]
     fn loc_ratchet_enforcement() {
-        let p = "crates/rp-math/src/lib.rs";
+        let p = "crates/rp-params/src/extended_params.rs";
         let lim = LEGACY_LOC_RATCHET.iter().find(|(x, _)| *x == p).unwrap().1;
         assert!(lim > 600);
         assert!(!LEGACY_LOC_RATCHET.iter().any(|(x, _)| *x == "new.rs"));

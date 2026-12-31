@@ -235,3 +235,72 @@ fn request_message_and_service_frames_emit_valid_v2_and_canonical_targets() {
     );
     assert_eq!(h.adsb.map(|x| x.icao), Some(9));
 }
+#[test]
+fn do_change_speed_converts_mps_to_wpnav_cm_s() {
+    let mut h = MockGcsHost::new();
+    let frame = GcsInboundFrame::CommandLong(CommandLong {
+        src_sys_id: 42,
+        src_comp_id: 7,
+        target_system: 1,
+        target_component: 1,
+        command: MAV_CMD_DO_CHANGE_SPEED,
+        confirmation: 0,
+        params: [1.0, 8.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+    });
+    run(&mut h, frame);
+    assert!((h.core.wpnav_speed_mps - 8.5).abs() < 1e-4);
+}
+#[test]
+fn command_int_ignores_wrong_target_system() {
+    let mut h = MockGcsHost::new();
+    let mut cmd = rp_ap_compat::mavlink_common::CommandInt {
+        src_sys_id: 42,
+        src_comp_id: 7,
+        target_system: 2,
+        target_component: 1,
+        frame: 0,
+        command: 20,
+        current: 0,
+        autocontinue: 0,
+        params: [0.0; 4],
+        x: 0,
+        y: 0,
+        z: 0.0,
+    };
+    handle_common_offboard_frame(&mut h, CommonInbound::CommandInt(cmd));
+    assert_eq!(h.mode, None);
+    cmd.target_system = 1;
+    handle_common_offboard_frame(&mut h, CommonInbound::CommandInt(cmd));
+    assert_eq!(h.mode, Some(FlightMode::Rtl));
+}
+#[test]
+fn mission_out_of_sequence_emits_only_invalid_sequence_ack() {
+    let mut h = MockGcsHost::new();
+    run(
+        &mut h,
+        GcsInboundFrame::MissionCount(MissionCount {
+            src_sys_id: 42,
+            src_comp_id: 7,
+            count: 2,
+            target_system: 1,
+            target_component: 1,
+            mission_type: 0,
+        }),
+    );
+    h.replies.clear();
+    run(
+        &mut h,
+        GcsInboundFrame::MissionItemInt(MissionItemInt {
+            src_sys_id: 42,
+            src_comp_id: 7,
+            seq: 1,
+            mission_type: 0,
+            ..MissionItemInt::default()
+        }),
+    );
+    assert_eq!(h.replies.len(), 1);
+    let msg_id = (h.replies[0][7] as u32)
+        | ((h.replies[0][8] as u32) << 8)
+        | ((h.replies[0][9] as u32) << 16);
+    assert_eq!(msg_id, 47); // MISSION_ACK only, no duplicate MISSION_REQUEST_INT
+}

@@ -60,8 +60,16 @@ pub fn handle_common_offboard_frame<H: GcsHost>(h: &mut H, common: CommonInbound
             };
             h.request_guided_target_ned([north_m, east_m, -(altitude_m - alt0)])
         }
-        CommonInbound::CommandInt(c) if c.command == 21 => h.request_mode_switch(FlightMode::Land),
-        CommonInbound::CommandInt(c) if c.command == 20 => h.request_mode_switch(FlightMode::Rtl),
+        CommonInbound::CommandInt(c)
+            if c.command == 21 && (c.target_system == 0 || c.target_system == h.sys_id()) =>
+        {
+            h.request_mode_switch(FlightMode::Land);
+        }
+        CommonInbound::CommandInt(c)
+            if c.command == 20 && (c.target_system == 0 || c.target_system == h.sys_id()) =>
+        {
+            h.request_mode_switch(FlightMode::Rtl);
+        }
         _ => {}
     }
 }

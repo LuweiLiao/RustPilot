@@ -29,6 +29,7 @@ pub(super) struct MockGcsHost {
     pub(super) adsb: Option<TrafficTarget>,
     pub(super) mission: GcsMissionState,
     pub(super) syncs: Vec<MissionSyncCmd>,
+    pub(super) core: CoreParams,
 }
 impl MockGcsHost {
     pub(super) fn new() -> Self {
@@ -48,6 +49,7 @@ impl MockGcsHost {
             adsb: None,
             mission: GcsMissionState::new(),
             syncs: Vec::new(),
+            core: CoreParams::default(),
         }
     }
 }
@@ -138,8 +140,9 @@ impl GcsHost for MockGcsHost {
     async fn get_ext_params(&mut self) -> ExtendedParams {
         ExtendedParams::default()
     }
-    async fn set_core_param(&mut self, _: &str, _: f32) -> Option<(usize, CoreParams)> {
-        None
+    async fn set_core_param(&mut self, name: &str, value: f32) -> Option<(usize, CoreParams)> {
+        let idx = self.core.set_ap_by_name(name, value).ok()?;
+        Some((idx, self.core))
     }
     async fn set_ext_param(&mut self, _: &str, _: f32) -> Option<usize> {
         None

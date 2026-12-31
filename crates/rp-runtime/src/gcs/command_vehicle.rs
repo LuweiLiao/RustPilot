@@ -53,7 +53,8 @@ pub(super) async fn vehicle_command<H: GcsHost>(
         }
         MAV_CMD_DO_CHANGE_SPEED => {
             if params[1].is_finite() && (0.5..=25.0).contains(&params[1]) {
-                let _ = h.set_core_param("WPNAV_SPEED", params[1]).await;
+                // `MAV_CMD_DO_CHANGE_SPEED` param2 is in m/s; `WPNAV_SPEED` is in ArduPilot cm/s.
+                let _ = h.set_core_param("WPNAV_SPEED", params[1] * 100.0).await;
                 MAV_RESULT_ACCEPTED
             } else {
                 MAV_RESULT_DENIED
