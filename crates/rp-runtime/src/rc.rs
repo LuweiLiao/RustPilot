@@ -16,7 +16,7 @@ pub fn decode_rc_options(
     for (i, &o) in aux_options.iter().enumerate() {
         let p = ch_us[4 + i];
         e.arm_switch |= !failsafe && (o == 41 || o == 153) && p >= 1700;
-        e.estop_active |= o == 31 && p <= 1300;
+        e.estop_active |= o == 31 && !failsafe && p >= 1700;
         e.interlock_enabled |= !failsafe && o == 32 && p >= 1700;
     }
     e
@@ -269,9 +269,9 @@ mod tests {
         assert!(e.arm_switch);
     }
     #[test]
-    fn options_estop_low() {
+    fn options_estop_high() {
         let mut c = [1500u16; 16];
-        c[4] = 1200;
+        c[4] = 1700;
         let e = decode_rc_options(&[31, 0, 0, 0, 0, 0, 0, 0], &c, false);
         assert!(e.estop_active);
     }

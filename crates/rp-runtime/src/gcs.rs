@@ -240,7 +240,25 @@ pub fn handle_common_offboard_frame<H: GcsHost>(h: &mut H, common: CommonInbound
             h.request_guided_target_ned(p);
         }
         CommonInbound::SetPositionTargetGlobalInt(t) => {
-            h.request_set_home(t.latitude_e7, t.longitude_e7, t.altitude_m)
+            if t.target_system != 0 && t.target_system != h.sys_id() {
+                return;
+            }
+            let s = h.read_snapshot();
+            let relative_alt = matches!(t.coordinate_frame, 3 | 6 | 11);
+            let (lat0, lon0, alt0) = if s.home_valid {
+                (s.home_lat_e7, s.home_lon_e7, s.home_alt_mm as f32 * 0.001)
+            } else {
+                (s.gps_lat_e7, s.gps_lon_e7, s.gps_alt_mm as f32 * 0.001)
+            };
+            let lat_rad = (lat0 as f32) * 1.0e-7 * core::f32::consts::PI / 180.0;
+            let north_m = (t.latitude_e7 - lat0) as f32 * 1.0e-7 * 111_319.5;
+            let east_m = (t.longitude_e7 - lon0) as f32 * 1.0e-7 * 111_319.5 * libm::cosf(lat_rad);
+            let altitude_m = if relative_alt {
+                alt0 + t.altitude_m
+            } else {
+                t.altitude_m
+            };
+            h.request_guided_target_ned([north_m, east_m, -(altitude_m - alt0)])
         }
         CommonInbound::CommandInt(c) if c.command == 21 => h.request_mode_switch(FlightMode::Land),
         CommonInbound::CommandInt(c) if c.command == 20 => h.request_mode_switch(FlightMode::Rtl),
@@ -374,7 +392,17 @@ pub async fn handle_gcs_frame<H: GcsHost>(
             }
         }
         GcsInboundFrame::MissionCount(m) => {
-            if m.count > 64 {
+            if m.mission_type != MAV_MISSION_TYPE_MISSION {
+                mission_ack(
+                    h,
+                    sink,
+                    seq,
+                    m.src_sys_id,
+                    m.src_comp_id,
+                    m.mission_type,
+                    MAV_MISSION_UNSUPPORTED,
+                );
+            } else if m.count > 64 {
                 mission_ack(
                     h,
                     sink,
@@ -590,6 +618,9 @@ async fn command_long<H: GcsHost>(
     seq: &mut u8,
     sink: MavLinkSink,
 ) {
+    if c.target_system != 0 && c.target_system != h.sys_id() {
+        return;
+    }
     let result = if let Some(v) = parse_v04_command(&c) {
         match v {
             V04Command::MotorTest {
@@ -680,17 +711,24 @@ async fn command_long<H: GcsHost>(
                     MAV_RESULT_ACCEPTED
                 }
             }
-            ParsedCommandLong::PreflightRebootShutdown { autopilot, .. } => match autopilot {
-                RebootAction::RebootAutopilot => {
-                    h.request_reboot(1);
-                    MAV_RESULT_ACCEPTED
+            ParsedCommandLong::PreflightRebootShutdown { autopilot, .. } => {
+                if h.read_snapshot().armed {
+                    h.broadcast_statustext(3, "Reboot denied: vehicle armed");
+                    MAV_RESULT_DENIED
+                } else {
+                    match autopilot {
+                        RebootAction::RebootAutopilot => {
+                            h.request_reboot(1);
+                            MAV_RESULT_ACCEPTED
+                        }
+                        RebootAction::RebootToBootloader => {
+                            h.request_reboot(3);
+                            MAV_RESULT_ACCEPTED
+                        }
+                        _ => MAV_RESULT_UNSUPPORTED,
+                    }
                 }
-                RebootAction::RebootToBootloader => {
-                    h.request_reboot(3);
-                    MAV_RESULT_ACCEPTED
-                }
-                _ => MAV_RESULT_UNSUPPORTED,
-            },
+            }
             ParsedCommandLong::RequestMessage { message_id, .. } => {
                 match message_id {
                     MSG_ID_AUTOPILOT_VERSION_U32 => {
