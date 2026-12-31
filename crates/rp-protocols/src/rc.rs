@@ -110,13 +110,20 @@ pub fn pack_11bit_channels(channels: &[u16; 16]) -> [u8; 22] {
     out
 }
 
-/// 将 11-bit 原始通道值 `[172..1811]` 线性映射为标准 PWM 微秒值（`800..=2200 μs`，中心 `992 -> 1500 μs`）
+/// 按 SBUS/CRSF 的完整 11-bit 原始范围映射为 PWM 微秒值。
 #[inline]
 pub fn raw_to_us(raw: u16) -> u16 {
-    let clamped = raw.clamp(RC_RAW_MIN, RC_RAW_MAX);
-    let num = (clamped - RC_RAW_MIN) as u32 * 1400 + ((RC_RAW_MAX - RC_RAW_MIN) as u32 / 2);
-    let span = (RC_RAW_MAX - RC_RAW_MIN) as u32;
-    (800 + num / span) as u16
+    let delta = (raw.min(2047) as i32) - (RC_RAW_CENTER as i32);
+    // Round to the nearest microsecond, with exact negative multiples kept
+    // exact because Rust integer division truncates toward zero.
+    let scaled = delta * 5;
+    let rounded = if scaled < 0 && scaled % 8 == 0 {
+        scaled / 8
+    } else {
+        (scaled + 4) / 8
+    };
+    let us = 1500 + rounded;
+    us.clamp(800, 2200) as u16
 }
 
 /// 将 11-bit 原始通道值 `[172..1811]` 映射为对称摇杆归一化值 `[-1.0, 1.0]`（`172 -> -1.0, 992 -> 0.0, 1811 -> 1.0`）
@@ -1001,10 +1008,12 @@ mod tests {
     }
 
     #[test]
-    fn raw_to_us_keeps_975us_failsafe_throttle_reachable() {
-        let raw = RC_RAW_MIN + (((975u32 - 800) * (RC_RAW_MAX - RC_RAW_MIN) as u32) / 1400) as u16;
-        let us = raw_to_us(raw);
-        assert!((970..=980).contains(&us), "raw={raw}, us={us}");
+    fn raw_to_us_matches_sbus_crsf_scaling_and_failsafe_threshold() {
+        assert_eq!(raw_to_us(172), 988);
+        assert_eq!(raw_to_us(992), 1500);
+        assert_eq!(raw_to_us(1811), 2012);
+        assert_eq!(raw_to_us(0), 880);
+        assert_eq!(raw_to_us(100), 943);
     }
 
     #[test]
@@ -1060,9 +1069,9 @@ mod tests {
         assert!((rc.aux[11] - 1.0).abs() < 1e-4);
         assert!(!rc.failsafe);
         assert_eq!(rc.link_quality, 93);
-        assert_eq!(parser.channels_us()[0], 800);
+        assert_eq!(parser.channels_us()[0], 988);
         assert_eq!(parser.channels_us()[1], 1500);
-        assert_eq!(parser.channels_us()[2], 2200);
+        assert_eq!(parser.channels_us()[2], 2012);
     }
 
     #[test]
@@ -1320,9 +1329,9 @@ mod tests {
             assert!(!rc.failsafe);
             assert!((rc.roll - (-1.0)).abs() < 1e-4);
             assert!((rc.throttle - 1.0).abs() < 1e-4);
-            assert_eq!(dec.channels_us()[0], 800);
-            assert_eq!(dec.channels_us()[2], 2200);
-            assert_eq!(dec.channels_us()[4], 2200);
+            assert_eq!(dec.channels_us()[0], 988);
+            assert_eq!(dec.channels_us()[2], 2012);
+            assert_eq!(dec.channels_us()[4], 2012);
         }
     }
 }
