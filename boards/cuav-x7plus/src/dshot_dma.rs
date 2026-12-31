@@ -288,7 +288,8 @@ impl<'d> X7DShotOutputs<'d> {
         command: u16,
     ) {
         let stop = encode_frame(DSHOT_CMD_MOTOR_STOP, false, false);
-        let cmd = encode_frame(command, false, false);
+        // DShot 特殊命令 1..=47 按规范必须置 telemetry = true
+        let cmd = encode_frame(command, command > 0, false);
         let mut frames = [stop; DSHOT_MOTOR_CHANNELS];
         for (idx, frame) in frames.iter_mut().enumerate() {
             if (motor_mask & (1u8 << idx)) != 0 {

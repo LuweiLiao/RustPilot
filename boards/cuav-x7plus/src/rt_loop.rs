@@ -952,6 +952,8 @@ static CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, CalCommand> = Signal::new
 static MOTOR_TEST_SIGNAL: Signal<CriticalSectionRawMutex, MotorTestCmd> = Signal::new();
 static AM32_DIRECTION_SIGNAL: Signal<CriticalSectionRawMutex, Am32DirectionRequest> =
     Signal::new();
+static ESC_PASSTHROUGH_REQ: AtomicBool = AtomicBool::new(false);
+static ESC_PASSTHROUGH_ACK: AtomicBool = AtomicBool::new(false);
 static CAL_EVENT_CH: Channel<CriticalSectionRawMutex, CalEvent, 8> = Channel::new();
 static STATUS_EVENT_CH: Channel<CriticalSectionRawMutex, (u8, &'static str), 12> = Channel::new();
 static MISSION_CMD_CH: Channel<CriticalSectionRawMutex, MissionSyncCmd, 16> = Channel::new();
@@ -1190,6 +1192,21 @@ pub fn request_am32_direction(motor_mask: u8, reversed: bool) -> bool {
         reversed,
     });
     true
+}
+
+#[cfg(not(feature = "renode-sim"))]
+#[inline]
+pub fn set_esc_passthrough_request(active: bool) {
+    ESC_PASSTHROUGH_REQ.store(active, Ordering::Release);
+    if !active {
+        ESC_PASSTHROUGH_ACK.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(not(feature = "renode-sim"))]
+#[inline]
+pub fn is_esc_passthrough_active() -> bool {
+    ESC_PASSTHROUGH_ACK.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -1911,50 +1928,59 @@ pub async fn p1_fast_control_task(
         }
 
         // 8. 硬件输出：DShot600/300/150 DMA（异步不阻塞 CPU）或 400 Hz PWM
-        let aux_ov = if !act_cmd.armed && !safety_engaged {
-            AUX_SERVO_OVERRIDE.lock(|c| c.get())
+        // 若后台正在执行 AM32 单线 Bootloader 参数直读/直写，且当前处于未解锁安全态，
+        // 暂停对 TIM5/PH10..PI0 的任何访问并确认交出引脚控制权。
+        let passthrough_active = ESC_PASSTHROUGH_REQ.load(Ordering::Acquire)
+            && !act_cmd.armed
+            && !mtest_active
+            && !safety_engaged;
+        if passthrough_active {
+            am32_job = None;
+            ESC_PASSTHROUGH_ACK.store(true, Ordering::Release);
         } else {
-            [0u16; 4]
-        };
-        let mut am32_config_active = false;
-        if let Some(mut job) = am32_job {
-            if job.wait_ticks > 0 {
-                // AM32 需要命令帧之间留出约 1 ms，期间继续发送 DShot 停止帧。
-                let _ = output
-                    .apply_am32_command(job.motor_mask, DSHOT_CMD_MOTOR_STOP)
-                    .await;
-                job.wait_ticks -= 1;
-                am32_config_active = true;
-                am32_job = Some(job);
-            } else if output
-                .apply_am32_command(job.motor_mask, job.command)
-                .await
-            {
-                am32_config_active = true;
-                if job.frames_left > 1 {
-                    job.frames_left -= 1;
-                    job.wait_ticks = 3;
-                    am32_job = Some(job);
-                } else if job.command == AM32_CMD_SAVE_SETTINGS {
-                    am32_job = None;
-                    push_status_event(6, "AM32 direction saved");
-                } else {
-                    job.command = AM32_CMD_SAVE_SETTINGS;
-                    job.frames_left = 6;
-                    job.wait_ticks = 3;
-                    am32_job = Some(job);
-                }
+            ESC_PASSTHROUGH_ACK.store(false, Ordering::Release);
+            let aux_ov = if !act_cmd.armed && !safety_engaged {
+                AUX_SERVO_OVERRIDE.lock(|c| c.get())
             } else {
-                am32_job = None;
-                push_status_event(4, "AM32 direction rejected: PWM output");
+                [0u16; 4]
+            };
+            let mut am32_config_active = false;
+            if let Some(mut job) = am32_job {
+                if job.wait_ticks > 0 {
+                    // 等待间隔期间绝不能发 DShot 0 帧，否则 AM32 会把 command_count 清零。
+                    job.wait_ticks -= 1;
+                    am32_config_active = true;
+                    am32_job = Some(job);
+                } else if output
+                    .apply_am32_command(job.motor_mask, job.command)
+                    .await
+                {
+                    am32_config_active = true;
+                    if job.frames_left > 1 {
+                        job.frames_left -= 1;
+                        job.wait_ticks = 3;
+                        am32_job = Some(job);
+                    } else if job.command == AM32_CMD_SAVE_SETTINGS {
+                        am32_job = None;
+                        push_status_event(6, "AM32 direction saved");
+                    } else {
+                        job.command = AM32_CMD_SAVE_SETTINGS;
+                        job.frames_left = 6;
+                        job.wait_ticks = 20;
+                        am32_job = Some(job);
+                    }
+                } else {
+                    am32_job = None;
+                    push_status_event(4, "AM32 direction rejected: PWM output");
+                }
             }
-        }
-        if am32_config_active {
-            // 配置帧已经由上面的 DShot 输出发出，本拍不再叠加普通 PWM/DShot 帧。
-        } else if mtest_active {
-            output.apply_motor_test(&test_pwm16).await;
-        } else {
-            output.apply_normal(&act_cmd, aux_ov).await;
+            if am32_config_active {
+                // 配置帧已经由上面的 DShot 输出发出，本拍不再叠加普通 PWM/DShot 帧。
+            } else if mtest_active {
+                output.apply_motor_test(&test_pwm16).await;
+            } else {
+                output.apply_normal(&act_cmd, aux_ov).await;
+            }
         }
         let applied_pwm = output.last_applied_us();
 

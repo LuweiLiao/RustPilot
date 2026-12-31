@@ -13,6 +13,8 @@
 //!   * `ADC1` 五路电源监测、安全开关/蜂鸣器、六面加计/陀螺/3D 罗盘标定、`DO_MOTOR_TEST`、DShot600 DMA
 //!   * `SDMMC1` 纯 Rust FAT32 黑匣子 + 可写 MAVFTP `/APM/SCRIPTS/MAIN.WASM` 热重载 + `PB4` DMA SBUS + `USART2` TELEM1
 
+#[cfg(not(feature = "renode-sim"))]
+mod am32_esc;
 mod dshot_dma;
 #[allow(dead_code)]
 mod fram;
@@ -184,6 +186,10 @@ const MAV_CMD_DO_DIGICAM_CONTROL: u16 = 203;
 const MAV_CMD_DO_MOUNT_CONTROL: u16 = 205;
 /// RustPilot AM32 方向命令，p1 为电机位掩码，p2 为 1=反转 / 0=正转。
 const MAV_CMD_AM32_SET_DIRECTION: u16 = 42430;
+/// RustPilot AM32 Bootloader 直读 EEPROM 参数，p1 为电机位掩码 (1..=15)。
+const MAV_CMD_AM32_READ_PARAMS: u16 = 42431;
+/// RustPilot AM32 Bootloader 直写 EEPROM 参数，p1=电机掩码，p2=EEPROM 偏移 (5..=191)，p3=新值 (0..=255 或 <0 翻转)。
+const MAV_CMD_AM32_WRITE_PARAM: u16 = 42432;
 
 static LED_STATE: AtomicU8 = AtomicU8::new(NotifyLedState::Initializing as u8);
 static FRAM_SAVE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -236,6 +242,11 @@ enum MagCalCmd {
 }
 
 static MAG_CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, MagCalCmd> = Signal::new();
+
+#[cfg(not(feature = "renode-sim"))]
+static AM32_PARAM_SIGNAL: Signal<CriticalSectionRawMutex, am32_esc::Am32ParamJob> = Signal::new();
+#[cfg(not(feature = "renode-sim"))]
+static AM32_PARAM_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// GCS 侧航点镜像与上传事务状态（支持完整 MISSION_COUNT / REQUEST_INT / ITEM_INT 握手）
 struct GcsMissionState {
@@ -1067,6 +1078,20 @@ async fn finish_mag_cal(mag_cal: &mut MagCalibrator, save: bool) {
             safety_buzzer::play_tone(TonePattern::CalFail);
             push_statustext(MAV_SEVERITY_ERROR, "Mag 3D cal failed: insufficient coverage");
         }
+    }
+}
+
+#[cfg(not(feature = "renode-sim"))]
+#[embassy_executor::task]
+async fn am32_esc_param_task() -> ! {
+    loop {
+        let job = AM32_PARAM_SIGNAL.wait().await;
+        AM32_PARAM_BUSY.store(true, Ordering::Release);
+        am32_esc::run_am32_eeprom_job(job, |sev, text| {
+            push_statustext(sev, text);
+        })
+        .await;
+        AM32_PARAM_BUSY.store(false, Ordering::Release);
     }
 }
 
@@ -3120,6 +3145,84 @@ async fn handle_gcs_frame(
                             } else {
                                 MAV_RESULT_DENIED
                             }
+                        } else if command == MAV_CMD_AM32_READ_PARAMS {
+                            #[cfg(not(feature = "renode-sim"))]
+                            {
+                                let snap = rt_loop::read_snapshot();
+                                let mask = if params[0].is_finite() && params[0] >= 0.0 {
+                                    libm::roundf(params[0]) as u8
+                                } else {
+                                    0
+                                };
+                                if snap.armed
+                                    || snap.motor_test_active
+                                    || safety_buzzer::is_safety_engaged()
+                                    || AM32_PARAM_BUSY.load(Ordering::Acquire)
+                                    || mask == 0
+                                    || (mask & !0x0F) != 0
+                                {
+                                    MAV_RESULT_DENIED
+                                } else {
+                                    AM32_PARAM_SIGNAL.signal(am32_esc::Am32ParamJob::Read {
+                                        motor_mask: mask,
+                                    });
+                                    push_statustext(MAV_SEVERITY_INFO, "AM32 EEPROM read queued");
+                                    MAV_RESULT_ACCEPTED
+                                }
+                            }
+                            #[cfg(feature = "renode-sim")]
+                            {
+                                MAV_RESULT_DENIED
+                            }
+                        } else if command == MAV_CMD_AM32_WRITE_PARAM {
+                            #[cfg(not(feature = "renode-sim"))]
+                            {
+                                let snap = rt_loop::read_snapshot();
+                                let mask = if params[0].is_finite() && params[0] >= 0.0 {
+                                    libm::roundf(params[0]) as u8
+                                } else {
+                                    0
+                                };
+                                let off_ok = params[1].is_finite()
+                                    && params[1] >= 5.0
+                                    && params[1] < (am32_esc::AM32_EEPROM_LEN as f32);
+                                let offset = if off_ok {
+                                    libm::roundf(params[1]) as u8
+                                } else {
+                                    0
+                                };
+                                let value = if !params[2].is_finite() || params[2] < 0.0 {
+                                    None
+                                } else if params[2] <= 255.0 {
+                                    Some(libm::roundf(params[2]) as u8)
+                                } else {
+                                    None
+                                };
+                                let val_valid = params[2].is_finite() && params[2] <= 255.0;
+                                if snap.armed
+                                    || snap.motor_test_active
+                                    || safety_buzzer::is_safety_engaged()
+                                    || AM32_PARAM_BUSY.load(Ordering::Acquire)
+                                    || mask == 0
+                                    || (mask & !0x0F) != 0
+                                    || !off_ok
+                                    || !val_valid
+                                {
+                                    MAV_RESULT_DENIED
+                                } else {
+                                    AM32_PARAM_SIGNAL.signal(am32_esc::Am32ParamJob::Write {
+                                        motor_mask: mask,
+                                        offset,
+                                        value,
+                                    });
+                                    push_statustext(MAV_SEVERITY_INFO, "AM32 EEPROM write queued");
+                                    MAV_RESULT_ACCEPTED
+                                }
+                            }
+                            #[cfg(feature = "renode-sim")]
+                            {
+                                MAV_RESULT_DENIED
+                            }
                         } else if command == MAV_CMD_DO_SET_HOME {
                             let snap = rt_loop::read_snapshot();
                             let (lat_e7, lon_e7, alt_m) = if params[0] >= 0.5 {
@@ -4474,6 +4577,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(rt_loop::diag_uart_task(dbg_uart).unwrap());
     spawner.spawn(fram_and_spi2_mag_task(fram_dev, spi2_cs_rm3100).unwrap());
     spawner.spawn(cal_commit_task().unwrap());
+    spawner.spawn(am32_esc_param_task().unwrap());
     spawner.spawn(power_adc::power_adc_task(power_adc_dev).unwrap());
     spawner.spawn(safety_buzzer::safety_switch_task(p.PE10, p.PE12).unwrap());
     spawner.spawn(safety_buzzer::buzzer_tone_task(p.TIM15, p.PE5).unwrap());
