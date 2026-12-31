@@ -182,6 +182,8 @@ const MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES: u16 = 520;
 const MSG_ID_AUTOPILOT_VERSION_U32: u32 = 148;
 const MAV_CMD_DO_DIGICAM_CONTROL: u16 = 203;
 const MAV_CMD_DO_MOUNT_CONTROL: u16 = 205;
+/// RustPilot AM32 方向命令，p1 为电机位掩码，p2 为 1=反转 / 0=正转。
+const MAV_CMD_AM32_SET_DIRECTION: u16 = 42430;
 
 static LED_STATE: AtomicU8 = AtomicU8::new(NotifyLedState::Initializing as u8);
 static FRAM_SAVE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -3095,6 +3097,29 @@ async fn handle_gcs_frame(
                             MAV_RESULT_ACCEPTED
                         } else if command == MAV_CMD_DO_MOUNT_CONTROL {
                             MAV_RESULT_ACCEPTED
+                        } else if command == MAV_CMD_AM32_SET_DIRECTION {
+                            let snap = rt_loop::read_snapshot();
+                            let mask_value = params[0];
+                            let mask = if mask_value.is_finite() && mask_value >= 0.0 {
+                                libm::roundf(mask_value) as u8
+                            } else {
+                                0
+                            };
+                            let reverse = params[1].is_finite() && params[1] >= 0.5;
+                            if snap.armed
+                                || snap.motor_test_active
+                                || snap.dshot_rate_khz == 0
+                                || safety_buzzer::is_safety_engaged()
+                                || mask == 0
+                                || (mask & !0x0F) != 0
+                            {
+                                MAV_RESULT_DENIED
+                            } else if rt_loop::request_am32_direction(mask, reverse) {
+                                push_statustext(MAV_SEVERITY_INFO, "AM32 direction command queued");
+                                MAV_RESULT_ACCEPTED
+                            } else {
+                                MAV_RESULT_DENIED
+                            }
                         } else if command == MAV_CMD_DO_SET_HOME {
                             let snap = rt_loop::read_snapshot();
                             let (lat_e7, lon_e7, alt_m) = if params[0] >= 0.5 {

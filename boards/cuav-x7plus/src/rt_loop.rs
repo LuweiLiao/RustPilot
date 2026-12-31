@@ -69,7 +69,10 @@ use rp_params::CoreParams;
 use rp_protocols::ubx::GnssFix;
 use rp_vehicles::{FlightMode, VehicleClass};
 
-use crate::dshot_dma::{X7DShotOutputs, DSHOT_CMD_MOTOR_STOP};
+use crate::dshot_dma::{
+    X7DShotOutputs, AM32_CMD_SAVE_SETTINGS, AM32_CMD_SET_NORMAL_DIRECTION,
+    AM32_CMD_SET_REVERSED_DIRECTION, DSHOT_CMD_MOTOR_STOP,
+};
 use crate::power_adc;
 use crate::pwm::{X7AuxPwm, X7PwmOutputs};
 use crate::safety_buzzer::{self, TonePattern};
@@ -389,6 +392,20 @@ impl<'d> X7OutputStage<'d> {
                 aux.apply_us([pwm8[4], pwm8[5], pwm8[6], pwm8[7]]);
                 *last_us = pwm8;
             }
+        }
+    }
+
+    pub async fn apply_am32_command(
+        &mut self,
+        motor_mask: u8,
+        command: u16,
+    ) -> bool {
+        match self {
+            Self::DShot { dshot, .. } => {
+                dshot.send_am32_command(crate::Irqs, motor_mask, command).await;
+                true
+            }
+            Self::Pwm(_) => false,
         }
     }
 }
@@ -725,6 +742,19 @@ pub enum MotorTestCmd {
 }
 
 #[derive(Copy, Clone, Debug)]
+pub struct Am32DirectionRequest {
+    pub motor_mask: u8,
+    pub reversed: bool,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Am32DirectionJob {
+    motor_mask: u8,
+    command: u16,
+    frames_left: u8,
+}
+
+#[derive(Copy, Clone, Debug)]
 pub struct BlackboxSample {
     pub time_us: u64,
     pub roll_deg: f32,
@@ -919,6 +949,8 @@ static LANDING_TARGET_SIGNAL: Signal<CriticalSectionRawMutex, LandingTargetObser
 static ADSB_SIGNAL: Signal<CriticalSectionRawMutex, TrafficTarget> = Signal::new();
 static CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, CalCommand> = Signal::new();
 static MOTOR_TEST_SIGNAL: Signal<CriticalSectionRawMutex, MotorTestCmd> = Signal::new();
+static AM32_DIRECTION_SIGNAL: Signal<CriticalSectionRawMutex, Am32DirectionRequest> =
+    Signal::new();
 static CAL_EVENT_CH: Channel<CriticalSectionRawMutex, CalEvent, 8> = Channel::new();
 static STATUS_EVENT_CH: Channel<CriticalSectionRawMutex, (u8, &'static str), 12> = Channel::new();
 static MISSION_CMD_CH: Channel<CriticalSectionRawMutex, MissionSyncCmd, 16> = Channel::new();
@@ -1147,6 +1179,18 @@ pub fn stop_motor_test() {
     MOTOR_TEST_SIGNAL.signal(MotorTestCmd::Stop);
 }
 
+pub fn request_am32_direction(motor_mask: u8, reversed: bool) -> bool {
+    let mask = motor_mask & 0x0F;
+    if mask == 0 {
+        return false;
+    }
+    AM32_DIRECTION_SIGNAL.signal(Am32DirectionRequest {
+        motor_mask: mask,
+        reversed,
+    });
+    true
+}
+
 #[inline]
 pub fn push_mission_sync(cmd: MissionSyncCmd) {
     let _ = MISSION_CMD_CH.try_send(cmd);
@@ -1272,6 +1316,7 @@ pub async fn p1_fast_control_task(
     let mut win_max_jitter_us: u32 = 0;
     let mut win_max_cpu_us: u32 = 0;
     let mut win_max_wall_us: u32 = 0;
+    let mut am32_job: Option<Am32DirectionJob> = None;
 
     loop {
         ticker.next().await;
@@ -1831,6 +1876,25 @@ pub async fn p1_fast_control_task(
                 MotorTestCmd::Stop => dtcm.motor_test.stop(),
             }
         }
+
+        if am32_job.is_none() {
+            if let Some(req) = AM32_DIRECTION_SIGNAL.try_take() {
+                if !act_cmd.armed && !safety_engaged && dshot_rate_khz > 0 {
+                    dtcm.motor_test.stop();
+                    am32_job = Some(Am32DirectionJob {
+                        motor_mask: req.motor_mask,
+                        command: if req.reversed {
+                            AM32_CMD_SET_REVERSED_DIRECTION
+                        } else {
+                            AM32_CMD_SET_NORMAL_DIRECTION
+                        },
+                        frames_left: 6,
+                    });
+                } else {
+                    push_status_event(4, "AM32 direction rejected: DShot/safety gate");
+                }
+            }
+        }
         let mtest_active = !act_cmd.armed
             && dtcm.motor_test.update(
                 tick_start_us,
@@ -1850,7 +1914,32 @@ pub async fn p1_fast_control_task(
         } else {
             [0u16; 4]
         };
-        if mtest_active {
+        let mut am32_config_active = false;
+        if let Some(mut job) = am32_job {
+            if output
+                .apply_am32_command(job.motor_mask, job.command)
+                .await
+            {
+                am32_config_active = true;
+                if job.frames_left > 1 {
+                    job.frames_left -= 1;
+                    am32_job = Some(job);
+                } else if job.command == AM32_CMD_SAVE_SETTINGS {
+                    am32_job = None;
+                    push_status_event(6, "AM32 direction saved");
+                } else {
+                    job.command = AM32_CMD_SAVE_SETTINGS;
+                    job.frames_left = 6;
+                    am32_job = Some(job);
+                }
+            } else {
+                am32_job = None;
+                push_status_event(4, "AM32 direction rejected: PWM output");
+            }
+        }
+        if am32_config_active {
+            // 配置帧已经由上面的 DShot 输出发出，本拍不再叠加普通 PWM/DShot 帧。
+        } else if mtest_active {
             output.apply_motor_test(&test_pwm16).await;
         } else {
             output.apply_normal(&act_cmd, aux_ov).await;

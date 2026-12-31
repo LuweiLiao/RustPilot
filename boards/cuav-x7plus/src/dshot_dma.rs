@@ -62,6 +62,9 @@ pub const DSHOT_CMD_BEACON2: u16 = 2;
 pub const DSHOT_CMD_BEACON3: u16 = 3;
 pub const DSHOT_CMD_BEACON4: u16 = 4;
 pub const DSHOT_CMD_BEACON5: u16 = 5;
+pub const AM32_CMD_SET_NORMAL_DIRECTION: u16 = 7;
+pub const AM32_CMD_SET_REVERSED_DIRECTION: u16 = 8;
+pub const AM32_CMD_SAVE_SETTINGS: u16 = 12;
 
 /// DShot 输出模式（与 ArduPilot `MOT_PWM_TYPE` 参数编号严格对齐）
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -274,6 +277,25 @@ impl<'d> X7DShotOutputs<'d> {
                 &self.dma_buf,
             )
             .await;
+    }
+
+    /// 向选定电调发送 AM32 DShot 配置命令。命令由上层按多个 P1 周期重复发送，
+    /// 这里保持其它电机为停止帧，避免配置过程中出现推进力。
+    pub async fn send_am32_command<'a>(
+        &'a mut self,
+        irq: impl Binding<<DMA1_CH0 as ChannelInstance>::Interrupt, dma::InterruptHandler<DMA1_CH0>> + 'a,
+        motor_mask: u8,
+        command: u16,
+    ) {
+        let stop = encode_frame(DSHOT_CMD_MOTOR_STOP, false, false);
+        let cmd = encode_frame(command, false, false);
+        let mut frames = [stop; DSHOT_MOTOR_CHANNELS];
+        for (idx, frame) in frames.iter_mut().enumerate() {
+            if (motor_mask & (1u8 << idx)) != 0 {
+                *frame = cmd;
+            }
+        }
+        self.send_raw_frames(irq, frames).await;
     }
 
     /// 便捷安全接口：向全部 4 路发送未解锁停转命令（DShot cmd `0`）
