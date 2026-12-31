@@ -13,6 +13,7 @@ pub mod voter;
 pub mod lane_manager;
 pub mod rangefinder;
 pub mod wheel_encoder;
+pub mod eskf3;
 
 pub use calibration::{
     AccelCalResult, AccelCalibrator, AccelFace, CalError, GyroCalStatus, GyroCalibrator,
@@ -27,6 +28,7 @@ pub use voter::{ImuSlotHealth, MultiImuVoter, VoterConfig, VoterMode, VoterOutpu
 pub use lane_manager::MultiLaneEskf;
 pub use rangefinder::{RangefinderFilter, RangefinderMeasurement, RangefinderOutput};
 pub use wheel_encoder::{WheelEncoderFilter, WheelEncoderMeasurement, WheelEncoderOutput};
+pub use eskf3::{Ekf3ExtendedState, Eskf3Core, MultiLaneEskf3, EKF3_COV_LEN, EKF3_STATE_DIM};
 
 use rp_bus::{ImuFiltered, ImuSample, VehicleState};
 use rp_math::{clamp_f32, BiquadFilter, BodyFrd, EulerRpy, Mps, Mps2, Meters, Quat, RadPerSec, Vec3, WorldNed};
