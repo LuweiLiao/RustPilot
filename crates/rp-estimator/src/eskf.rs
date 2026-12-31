@@ -123,7 +123,10 @@ impl<const N: usize> DelayBuffer<N> {
         let start = if self.len == N { self.write_idx } else { 0 };
         for offset in 0..self.len {
             let idx = (start + offset) % N;
-            let diff = self.slots[idx].timestamp.as_u64().abs_diff(target_time.as_u64());
+            let diff = self.slots[idx]
+                .timestamp
+                .as_u64()
+                .abs_diff(target_time.as_u64());
             if diff < best_diff {
                 best_diff = diff;
                 best_idx = idx;
@@ -227,7 +230,7 @@ impl Default for EskfConfig {
             pos_process_noise: 0.01,
             enable_gravity_aiding: true,
             gravity_r_per_sec: 0.08,
-            gravity_accel_tol_mps2: 2.5,
+            gravity_accel_tol_mps2: 1.2,
             gravity_gate_sigma: 6.0,
             baro_gate_sigma: 5.0,
             mag_gate_sigma: 4.0,
@@ -424,6 +427,36 @@ impl EskfCore {
         &self.p
     }
 
+    /// 返回真实的气压、GNSS、磁力计状态，供飞行状态报告使用。
+    pub const fn baro_initialized(&self) -> bool {
+        self.baro_initialized
+    }
+
+    pub const fn gnss_active(&self) -> bool {
+        self.gnss_active
+    }
+
+    pub const fn mag_initialized(&self) -> bool {
+        self.mag_initialized
+    }
+
+    /// 返回由协方差对角线归一化得到的速度、水平位置、垂直位置、航向和地形比值。
+    pub fn ekf_variances(&self) -> [f32; 5] {
+        let d = self.covariance_diag();
+        let vel = (d[IDX_VEL] + d[IDX_VEL + 1] + d[IDX_VEL + 2]) / 3.0;
+        let pos_h = (d[IDX_POS] + d[IDX_POS + 1]) / 2.0;
+        let pos_v = d[IDX_POS + 2];
+        let compass = d[IDX_THETA + 2];
+        let pos_norm = self.config.init_pos_std_m * self.config.init_pos_std_m;
+        [
+            vel / (self.config.init_vel_std_mps * self.config.init_vel_std_mps),
+            pos_h / pos_norm,
+            pos_v / pos_norm,
+            compass / (self.config.init_att_std_rad * self.config.init_att_std_rad),
+            pos_v / pos_norm,
+        ]
+    }
+
     pub fn covariance_diag(&self) -> [f32; STATE_DIM] {
         let mut d = [0.0f32; STATE_DIM];
         for (i, slot) in d.iter_mut().enumerate() {
@@ -456,7 +489,7 @@ impl EskfCore {
             airspeed_mps: None,
             active_ekf_lane: self.lane.lane_id,
             attitude_healthy: self.lane.healthy,
-            position_healthy: self.baro_initialized || self.gnss_active,
+            position_healthy: self.gnss_active && self.lane.healthy,
         }
     }
 
@@ -593,7 +626,13 @@ impl EskfCore {
     /// 稀疏对称块结构计算 `P <- F P F^T + Q_d`：
     /// - Step A 仅计算非恒等的前 9 行（`theta`/`vel`/`pos`），`bg`/`ba` 6 行零拷贝直读；
     /// - Step B 仅计算 15×15 上三角（120 项而非 225 项）并对称镜像，右下 6×6 零乘法直传。
-    fn propagate_covariance(&mut self, r: &[[f32; 3]; 3], omega: [f32; 3], accel: [f32; 3], dt: f32) {
+    fn propagate_covariance(
+        &mut self,
+        r: &[[f32; 3]; 3],
+        omega: [f32; 3],
+        accel: [f32; 3],
+        dt: f32,
+    ) {
         // F_{00} = Exp(-[omega * dt]_x) 罗德里格斯旋转块
         let f00 = exp_so3([-omega[0] * dt, -omega[1] * dt, -omega[2] * dt]);
         // F_{10} = -R * [accel]_x * dt
@@ -626,10 +665,9 @@ impl EskfCore {
 
             for i in 0..3 {
                 // 块行 0 (theta): F00 * P[0..3, col] - dt * P[9..12, col]
-                tmp9[IDX_THETA + i][col] = f00[i][0] * p_th0
-                    + f00[i][1] * p_th1
-                    + f00[i][2] * p_th2
-                    - dt * self.p[(IDX_BG + i) * STATE_DIM + col];
+                tmp9[IDX_THETA + i][col] =
+                    f00[i][0] * p_th0 + f00[i][1] * p_th1 + f00[i][2] * p_th2
+                        - dt * self.p[(IDX_BG + i) * STATE_DIM + col];
 
                 // 块行 1 (vel): F10 * P[0..3, col] + P[3..6, col] + F14 * P[12..15, col]
                 let p_vi = self.p[(IDX_VEL + i) * STATE_DIM + col];
@@ -669,9 +707,7 @@ impl EskfCore {
             // 块列 0 (theta, col = 0..3)
             if row < 3 {
                 for j in row..3 {
-                    let v = t_th0 * f00[j][0]
-                        + t_th1 * f00[j][1]
-                        + t_th2 * f00[j][2]
+                    let v = t_th0 * f00[j][0] + t_th1 * f00[j][1] + t_th2 * f00[j][2]
                         - dt * t_row[IDX_BG + j];
                     p_next[r_off + j] = v;
                     p_next[j * STATE_DIM + row] = v;
@@ -754,9 +790,17 @@ impl EskfCore {
             return;
         }
 
-        // 采样率无关有效方差 + 随比力偏离度自适应放大
+        // 高角速率下的水平比力通常来自转弯或持续加速，不能当作重力方向。
+        let gyro_norm = self.last_gyro_corr.norm();
+        let gyro_norm_sq = gyro_norm * gyro_norm;
+        let horizontal_specific_force_sq = a_corr.x() * a_corr.x() + a_corr.y() * a_corr.y();
+        if gyro_norm_sq > 0.25 && horizontal_specific_force_sq > 1.0 {
+            return;
+        }
+
+        // 采样率无关有效方差，并同时按比力偏差和角速率显著增大观测噪声。
         let r_base = self.config.gravity_r_per_sec / dt_s.max(1e-4);
-        let r_var = r_base + 4.0 * dev * dev;
+        let r_var = r_base + 25.0 * dev * dev + 15.0 * gyro_norm_sq;
         let gate_sq = self.config.gravity_gate_sigma * self.config.gravity_gate_sigma;
 
         // 预测机体比力 g_b = R^T * [0, 0, -g]^T
@@ -804,11 +848,7 @@ impl EskfCore {
         let gate_sq = self.config.baro_gate_sigma * self.config.baro_gate_sigma;
 
         // 首帧直接宽门限对齐，防止初始高度大偏置被门限锁死
-        let eff_gate_sq = if !self.baro_initialized {
-            1e6
-        } else {
-            gate_sq
-        };
+        let eff_gate_sq = if !self.baro_initialized { 1e6 } else { gate_sq };
 
         let status = self.scalar_joseph_update_sparse(&h_nz, y, r_var, eff_gate_sq, true);
         match status {
@@ -842,7 +882,8 @@ impl EskfCore {
                     self.p[pz_idx] = self.p[pz_idx].max(inflate);
                     self.p[vz_idx] = self.p[vz_idx].max(9.0);
                     self.baro_reject_streak = 0;
-                    let retry = self.scalar_joseph_update_sparse(&h_nz, y, r_var, gate_sq * 4.0, true);
+                    let retry =
+                        self.scalar_joseph_update_sparse(&h_nz, y, r_var, gate_sq * 4.0, true);
                     if retry.is_accepted() {
                         self.baro_initialized = true;
                         self.last_baro_alt_m = alt_m;
@@ -1356,11 +1397,7 @@ fn quat_to_dcm<From, To>(q: &Quat<From, To>) -> [[f32; 3]; 3] {
 
 #[inline(always)]
 fn skew3(v: [f32; 3]) -> [[f32; 3]; 3] {
-    [
-        [0.0, -v[2], v[1]],
-        [v[2], 0.0, -v[0]],
-        [-v[1], v[0], 0.0],
-    ]
+    [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
 }
 
 #[inline(always)]
@@ -1456,7 +1493,10 @@ mod tests {
             eskf.predict_imu(dt, gyro, accel);
             if step % 4 == 0 {
                 let st = eskf.fuse_baro(0.0, 0.25);
-                assert!(st.is_accepted(), "baseline baro rejected at step {step}: {st:?}");
+                assert!(
+                    st.is_accepted(),
+                    "baseline baro rejected at step {step}: {st:?}"
+                );
             }
         }
         assert!(libm::fabsf(eskf.altitude_m()) < 0.1);
@@ -1516,8 +1556,7 @@ mod tests {
 
         // 真实地磁场（水平 28 uT 偏东 5°，垂直向下 38 uT）
         let (sd, cd) = libm::sincosf(declination);
-        let mag_ned: Vec3<WorldNed, rp_math::Dimensionless> =
-            Vec3::new(28.0 * cd, 28.0 * sd, 38.0);
+        let mag_ned: Vec3<WorldNed, rp_math::Dimensionless> = Vec3::new(28.0 * cd, 28.0 * sd, 38.0);
         let mag_body = true_att.inverse().transform(mag_ned).raw;
 
         let dt = 0.005;
@@ -1528,7 +1567,10 @@ mod tests {
             eskf.predict_imu(dt, gyro, accel);
             if step % 4 == 0 {
                 let st = eskf.fuse_mag(mag_body, declination, 0.04);
-                assert!(st.is_accepted(), "valid mag rejected at step {step}: {st:?}");
+                assert!(
+                    st.is_accepted(),
+                    "valid mag rejected at step {step}: {st:?}"
+                );
             }
         }
 
@@ -1582,7 +1624,10 @@ mod tests {
         let p_err = (eskf.position_ned() - Vec3::new(true_pos[0], true_pos[1], true_pos[2])).norm();
         let v_err = (eskf.velocity_ned() - Vec3::new(true_vel[0], true_vel[1], true_vel[2])).norm();
         assert!(p_err < 0.5, "GNSS position error too large: {p_err:.3} m");
-        assert!(v_err < 0.15, "GNSS velocity error too large: {v_err:.3} m/s");
+        assert!(
+            v_err < 0.15,
+            "GNSS velocity error too large: {v_err:.3} m/s"
+        );
 
         // 注入单帧 +300m GNSS 多路径跳变 -> 必须被新息门限拒绝
         let glitch = eskf.fuse_gnss_pos_vel(

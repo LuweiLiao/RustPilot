@@ -7,9 +7,7 @@
 
 use libm::sqrtf;
 use rp_bus::{ImuFiltered, VehicleState};
-use rp_math::{
-    clamp_f32, BodyFrd, EulerRpy, Meters, Mps, Mps2, RadPerSec, Vec3, WorldNed,
-};
+use rp_math::{clamp_f32, BodyFrd, EulerRpy, Meters, Mps, Mps2, RadPerSec, Vec3, WorldNed};
 
 use crate::{EskfConfig, EskfCore, FusionStatus, LaneHealth, StateEstimator};
 
@@ -212,6 +210,22 @@ impl Eskf3Core {
 
     pub fn extended_state(&self) -> Ekf3ExtendedState {
         self.extended
+    }
+
+    pub fn baro_initialized(&self) -> bool {
+        self.base.baro_initialized()
+    }
+    pub fn gnss_active(&self) -> bool {
+        self.base.gnss_active()
+    }
+    pub fn mag_initialized(&self) -> bool {
+        self.base.mag_initialized()
+    }
+    pub fn ekf_variances(&self) -> [f32; 5] {
+        let mut v = self.base.ekf_variances();
+        let terrain = self.covariance[EKF3_IDX_TERRAIN * EKF3_STATE_DIM + EKF3_IDX_TERRAIN];
+        v[4] = terrain / 4.0;
+        v
     }
 
     pub fn gyro_bias(&self) -> Vec3<BodyFrd, RadPerSec> {

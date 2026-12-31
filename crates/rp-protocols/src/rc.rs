@@ -1,4 +1,5 @@
-//! RC 接收机二进制流式解码器与 CRSF 遥测编码器（纯 `no_std`、零堆分配）。
+//! RC 接收机二进制流式解码器与 CRSF 遥测编码器（纯
+//! o_std`、零堆分配）。
 //!
 //! 覆盖飞控主流串行遥控协议：
 //! - **CRSF / ExpressLRS**（[`CrsfParser`]）：支持 `0xC8 / 0xEE / 0xEA` 同步字、CRC8-DVB-S2 (`0xD5`)、
@@ -109,13 +110,13 @@ pub fn pack_11bit_channels(channels: &[u16; 16]) -> [u8; 22] {
     out
 }
 
-/// 将 11-bit 原始通道值 `[172..1811]` 线性映射为标准 PWM 微秒值（`1000..=2000 μs`，中心 `992 -> 1500 μs`）
+/// 将 11-bit 原始通道值 `[172..1811]` 线性映射为标准 PWM 微秒值（`800..=2200 μs`，中心 `992 -> 1500 μs`）
 #[inline]
 pub fn raw_to_us(raw: u16) -> u16 {
     let clamped = raw.clamp(RC_RAW_MIN, RC_RAW_MAX);
-    let num = (clamped - RC_RAW_MIN) as u32 * 1000 + ((RC_RAW_MAX - RC_RAW_MIN) as u32 / 2);
+    let num = (clamped - RC_RAW_MIN) as u32 * 1400 + ((RC_RAW_MAX - RC_RAW_MIN) as u32 / 2);
     let span = (RC_RAW_MAX - RC_RAW_MIN) as u32;
-    (1000 + num / span) as u16
+    (800 + num / span) as u16
 }
 
 /// 将 11-bit 原始通道值 `[172..1811]` 映射为对称摇杆归一化值 `[-1.0, 1.0]`（`172 -> -1.0, 992 -> 0.0, 1811 -> 1.0`）
@@ -237,7 +238,7 @@ impl CrsfParser {
         }
     }
 
-    /// 返回最近一次解码的 16 路 PWM 微秒值（`[1000..=2000]`）
+    /// 返回最近一次解码的 16 路 PWM 微秒值（`[800..=2200]`）
     #[inline]
     pub const fn channels_us(&self) -> [u16; 16] {
         self.channels_us
@@ -340,7 +341,8 @@ impl CrsfParser {
                 } else {
                     100
                 };
-                let (rc, us) = channels_to_rc_input(&raw, now, false, lq);
+                let failsafe = self.has_link_stats && self.link_quality == 0;
+                let (rc, us) = channels_to_rc_input(&raw, now, failsafe, lq);
                 self.raw_channels = raw;
                 self.channels_us = us;
                 self.valid_frames = self.valid_frames.saturating_add(1);
@@ -676,7 +678,7 @@ impl RcReceiverParser for SbusParser {
     }
 }
 
-/// 基于边沿脉冲宽度（μs）的纯 `no_std` 100 kbps 8E2 SoftSerial SBUS 解码器。
+/// 基于边沿脉冲宽度（μs）的纯 no_std 100 kbps 8E2 SoftSerial SBUS 解码器。
 ///
 /// 专为无独立 UART RX 的定时器捕获引脚（如 CUAV X7+ `PB4 / TIM3_CH1 / RCININT`）设计：
 /// - 依靠帧间空闲间隙（`>= 300 μs`）自同步，且正相/反相 SBUS 的相对跳变脉宽序列完全一致，
@@ -916,7 +918,7 @@ impl RcFailsafeWatchdog {
         }
     }
 
-    /// 判定在 `now` 时刻 RC 链路是否处于失控状态
+    /// 判定在 now 时刻 RC 链路是否处于失控状态
     pub fn is_failsafe(&self, now: TimestampUs) -> bool {
         if self.rx_reported_failsafe {
             return true;
@@ -999,6 +1001,13 @@ mod tests {
     }
 
     #[test]
+    fn raw_to_us_keeps_975us_failsafe_throttle_reachable() {
+        let raw = RC_RAW_MIN + (((975u32 - 800) * (RC_RAW_MAX - RC_RAW_MIN) as u32) / 1400) as u16;
+        let us = raw_to_us(raw);
+        assert!((970..=980).contains(&us), "raw={raw}, us={us}");
+    }
+
+    #[test]
     fn crsf_parses_link_stats_and_rc_channels_with_noise_prefix() {
         let mut parser = CrsfParser::new();
 
@@ -1051,9 +1060,28 @@ mod tests {
         assert!((rc.aux[11] - 1.0).abs() < 1e-4);
         assert!(!rc.failsafe);
         assert_eq!(rc.link_quality, 93);
-        assert_eq!(parser.channels_us()[0], 1000);
+        assert_eq!(parser.channels_us()[0], 800);
         assert_eq!(parser.channels_us()[1], 1500);
-        assert_eq!(parser.channels_us()[2], 2000);
+        assert_eq!(parser.channels_us()[2], 2200);
+    }
+
+    #[test]
+    fn crsf_link_quality_zero_marks_channels_failsafe() {
+        let mut parser = CrsfParser::new();
+        let ls_payload = [68, 74, 0, 0, 0, 2, 3, 70, 99, 8];
+        let (ls, ls_len) =
+            build_crsf_frame(CRSF_SYNC_TX, CRSF_FRAMETYPE_LINK_STATISTICS, &ls_payload);
+        for &b in &ls[..ls_len] {
+            assert!(parser.feed_byte(b, TimestampUs(1)).is_none());
+        }
+        let packed = pack_11bit_channels(&[RC_RAW_CENTER; 16]);
+        let (frame, frame_len) =
+            build_crsf_frame(CRSF_SYNC_FC, CRSF_FRAMETYPE_RC_CHANNELS_PACKED, &packed);
+        let mut decoded = None;
+        for &b in &frame[..frame_len] {
+            decoded = parser.feed_byte(b, TimestampUs(2));
+        }
+        assert!(decoded.expect("channels frame").failsafe);
     }
 
     #[test]
@@ -1292,9 +1320,9 @@ mod tests {
             assert!(!rc.failsafe);
             assert!((rc.roll - (-1.0)).abs() < 1e-4);
             assert!((rc.throttle - 1.0).abs() < 1e-4);
-            assert_eq!(dec.channels_us()[0], 1000);
-            assert_eq!(dec.channels_us()[2], 2000);
-            assert_eq!(dec.channels_us()[4], 2000);
+            assert_eq!(dec.channels_us()[0], 800);
+            assert_eq!(dec.channels_us()[2], 2200);
+            assert_eq!(dec.channels_us()[4], 2200);
         }
     }
 }

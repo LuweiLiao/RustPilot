@@ -134,6 +134,184 @@ impl Default for SensorCalibrationData {
     }
 }
 
+/// 单个 IMU 的陀螺和加速度计标定参数。
+pub type ImuCalibration = SensorCalibrationData;
+
+/// 三个冗余 IMU 的独立标定参数，在投票前分别补偿原始采样。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PerImuCalibration {
+    pub imus: [ImuCalibration; 3],
+}
+
+impl PerImuCalibration {
+    pub const fn new(shared: ImuCalibration) -> Self {
+        Self { imus: [shared; 3] }
+    }
+    pub const fn identity() -> Self {
+        Self::new(ImuCalibration::identity())
+    }
+    pub const fn get(&self, index: usize) -> Option<&ImuCalibration> {
+        if index < 3 {
+            Some(&self.imus[index])
+        } else {
+            None
+        }
+    }
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut ImuCalibration> {
+        if index < 3 {
+            Some(&mut self.imus[index])
+        } else {
+            None
+        }
+    }
+    pub fn set(&mut self, index: usize, calibration: ImuCalibration) -> bool {
+        if index < 3 {
+            self.imus[index] = calibration;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn apply_gyro(&self, index: usize, raw: [f32; 3]) -> [f32; 3] {
+        self.get(index).map_or(raw, |c| c.apply_gyro(raw))
+    }
+    pub fn apply_accel(&self, index: usize, raw: [f32; 3]) -> [f32; 3] {
+        self.get(index).map_or(raw, |c| c.apply_accel(raw))
+    }
+}
+
+impl Default for PerImuCalibration {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum BootGyroCalState {
+    InProgress,
+    MotionDetected,
+    Done([[f32; 3]; 3]),
+}
+
+/// 同时采集三个 IMU 的开机静止陀螺标定器。
+#[derive(Copy, Clone, Debug)]
+pub struct BootGyroCalibrator {
+    active: bool,
+    target_samples: u32,
+    count: u32,
+    max_gyro_step: f32,
+    max_accel_delta: f32,
+    gyro_sum: [[f64; 3]; 3],
+    gyro_prev: [[f32; 3]; 3],
+    accel_mean: [[f64; 3]; 3],
+    state: BootGyroCalState,
+}
+
+impl BootGyroCalibrator {
+    pub const fn new() -> Self {
+        Self {
+            active: false,
+            target_samples: 750,
+            count: 0,
+            max_gyro_step: 0.05,
+            max_accel_delta: 0.8,
+            gyro_sum: [[0.0; 3]; 3],
+            gyro_prev: [[0.0; 3]; 3],
+            accel_mean: [[0.0; 3]; 3],
+            state: BootGyroCalState::InProgress,
+        }
+    }
+    pub fn start_boot_cal(&mut self, sample_rate_hz: u32) {
+        self.target_samples = sample_rate_hz.saturating_mul(3).saturating_div(2).max(1);
+        self.active = true;
+        self.state = BootGyroCalState::InProgress;
+        self.reset_accumulators();
+    }
+    pub fn start(&mut self, target_samples: u32) {
+        self.target_samples = target_samples.max(1);
+        self.active = true;
+        self.state = BootGyroCalState::InProgress;
+        self.reset_accumulators();
+    }
+    pub const fn state(&self) -> BootGyroCalState {
+        self.state
+    }
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+    pub const fn sample_count(&self) -> u32 {
+        self.count
+    }
+    pub fn push_samples(
+        &mut self,
+        gyros: [[f32; 3]; 3],
+        accels: [[f32; 3]; 3],
+    ) -> BootGyroCalState {
+        if !self.active {
+            return self.state;
+        }
+        for imu in 0..3 {
+            if !vec3_is_finite(gyros[imu]) || !vec3_is_finite(accels[imu]) {
+                self.motion();
+                return self.state;
+            }
+            if self.count > 0 {
+                for axis in 0..3 {
+                    if libm::fabsf(gyros[imu][axis] - self.gyro_prev[imu][axis])
+                        > self.max_gyro_step
+                        || libm::fabs((accels[imu][axis] as f64) - self.accel_mean[imu][axis])
+                            > self.max_accel_delta as f64
+                    {
+                        self.motion();
+                        return self.state;
+                    }
+                }
+            }
+        }
+        self.count += 1;
+        for imu in 0..3 {
+            for axis in 0..3 {
+                self.gyro_sum[imu][axis] += gyros[imu][axis] as f64;
+                let a = accels[imu][axis] as f64;
+                let d = a - self.accel_mean[imu][axis];
+                self.accel_mean[imu][axis] += d / self.count as f64;
+                self.gyro_prev[imu][axis] = gyros[imu][axis];
+            }
+        }
+        if self.count >= self.target_samples {
+            let mut out = [[0.0; 3]; 3];
+            for (imu, out_imu) in out.iter_mut().enumerate() {
+                for (axis, value) in out_imu.iter_mut().enumerate() {
+                    *value = (self.gyro_sum[imu][axis] / self.count as f64) as f32;
+                }
+            }
+            self.active = false;
+            self.state = BootGyroCalState::Done(out);
+        }
+        self.state
+    }
+    pub fn push(&mut self, gyros: [[f32; 3]; 3], accels: [[f32; 3]; 3]) -> BootGyroCalState {
+        self.push_samples(gyros, accels)
+    }
+    fn motion(&mut self) {
+        self.active = false;
+        self.state = BootGyroCalState::MotionDetected;
+        self.reset_accumulators();
+    }
+    fn reset_accumulators(&mut self) {
+        self.count = 0;
+        self.gyro_sum = [[0.0; 3]; 3];
+        self.gyro_prev = [[0.0; 3]; 3];
+        self.accel_mean = [[0.0; 3]; 3];
+    }
+}
+
+impl Default for BootGyroCalibrator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ============================================================================
 // 1. 陀螺仪静止验证零偏标定器（GyroCalibrator）
 // ============================================================================
@@ -500,9 +678,8 @@ impl AccelCalibrator {
             self.reset_face_accum();
             return false;
         }
-        let norm_sq = raw_accel[0] * raw_accel[0]
-            + raw_accel[1] * raw_accel[1]
-            + raw_accel[2] * raw_accel[2];
+        let norm_sq =
+            raw_accel[0] * raw_accel[0] + raw_accel[1] * raw_accel[1] + raw_accel[2] * raw_accel[2];
         // 静止加速度模长物理合理窗口（约 0.2g..2.5g），拒绝传感器饱和/零帧
         if !(4.0..=625.0).contains(&norm_sq) {
             self.reset_face_accum();
@@ -895,7 +1072,10 @@ impl MagCalibrator {
 
     /// 与 [`Self::solve`] 相同，但在已知当地参考地磁场总强 `ref_field_mgauss`（例如来自 WMM 模型）时，
     /// 将对角软铁缩放因子与磁场强度按参考值精确归一化。
-    pub fn solve_with_reference_field(&self, ref_field_mgauss: f32) -> Result<MagCalResult, CalError> {
+    pub fn solve_with_reference_field(
+        &self,
+        ref_field_mgauss: f32,
+    ) -> Result<MagCalResult, CalError> {
         if !ref_field_mgauss.is_finite()
             || !(Self::MIN_FIELD_STRENGTH_MGAUSS..=Self::MAX_FIELD_STRENGTH_MGAUSS)
                 .contains(&ref_field_mgauss)
@@ -913,7 +1093,10 @@ impl MagCalibrator {
         }
 
         let mut pts = [[0.0f64; 3]; MAG_CAL_MAX_SAMPLES];
-        for (dst, src) in pts[..self.count].iter_mut().zip(self.samples[..self.count].iter()) {
+        for (dst, src) in pts[..self.count]
+            .iter_mut()
+            .zip(self.samples[..self.count].iter())
+        {
             if !vec3_is_finite(*src) {
                 return Err(CalError::NonFiniteInput);
             }
@@ -1201,7 +1384,8 @@ fn fit_diagonal_ellipsoid_lm(
 
     let mut ofs = init_ofs;
     let mut diag = init_diag;
-    let mut sse = eval_ellipsoid_sse(pts, ofs, diag, target_radius).ok_or(CalError::NonFiniteInput)?;
+    let mut sse =
+        eval_ellipsoid_sse(pts, ofs, diag, target_radius).ok_or(CalError::NonFiniteInput)?;
     let mut lambda = 1e-4f64;
     let mut converged = false;
 
@@ -1310,7 +1494,10 @@ mod tests {
         }
 
         fn next_f32(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let bits = ((self.0 >> 40) as u32) as f32;
             (bits / 16_777_216.0) * 2.0 - 1.0
         }
@@ -1397,7 +1584,8 @@ mod tests {
         assert_eq!(cal.sample_count(), 50);
 
         // 模拟触碰机体：陀螺突跳 0.25 rad/s，必须触发 MovedRetry 并清零累加器
-        let status_bump = cal.push_sample([true_bias[0] + 0.25, true_bias[1], true_bias[2]], gravity);
+        let status_bump =
+            cal.push_sample([true_bias[0] + 0.25, true_bias[1], true_bias[2]], gravity);
         assert_eq!(status_bump, GyroCalStatus::MovedRetry);
         assert_eq!(cal.sample_count(), 0);
         assert_eq!(cal.retry_count(), 1);
@@ -1483,10 +1671,7 @@ mod tests {
             for _ in 0..10 {
                 assert!(!cal.capture_face_sample(face, raw_base));
             }
-            assert!(!cal.capture_face_sample(
-                face,
-                [raw_base[0] + 2.0, raw_base[1], raw_base[2]]
-            ));
+            assert!(!cal.capture_face_sample(face, [raw_base[0] + 2.0, raw_base[1], raw_base[2]]));
 
             let mut done = false;
             for s in 0..64 {
