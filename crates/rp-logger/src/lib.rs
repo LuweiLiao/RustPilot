@@ -91,7 +91,14 @@ impl<const N: usize> DataFlashRing<N> {
             &mut fmt,
         );
         self.push_record(&fmt);
-        df_encode_fmt(DF_MSG_PARM, 31, "PARM", "QNf", "TimeUS,Name,Value", &mut fmt);
+        df_encode_fmt(
+            DF_MSG_PARM,
+            31,
+            "PARM",
+            "QNf",
+            "TimeUS,Name,Value",
+            &mut fmt,
+        );
         self.push_record(&fmt);
         df_encode_fmt(
             DF_MSG_ATT,
@@ -102,7 +109,14 @@ impl<const N: usize> DataFlashRing<N> {
             &mut fmt,
         );
         self.push_record(&fmt);
-        df_encode_fmt(DF_MSG_RCOU, 19, "RCOU", "QHHHH", "TimeUS,C1,C2,C3,C4", &mut fmt);
+        df_encode_fmt(
+            DF_MSG_RCOU,
+            19,
+            "RCOU",
+            "QHHHH",
+            "TimeUS,C1,C2,C3,C4",
+            &mut fmt,
+        );
         self.push_record(&fmt);
 
         let mut parm = [0u8; 31];
