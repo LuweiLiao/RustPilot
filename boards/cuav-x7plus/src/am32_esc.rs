@@ -23,6 +23,7 @@ use heapless::String;
 pub const AM32_EEPROM_LEN: usize = 192;
 
 /// AM32 `EEprom_t` 关键字段字节偏移（严格对齐 `AM32/Inc/eeprom.h`）。
+#[allow(dead_code)]
 pub const EEPROM_OFF_MAGIC: usize = 0;
 pub const EEPROM_OFF_VERSION: usize = 1;
 pub const EEPROM_OFF_FW_MAJOR: usize = 3;
@@ -417,9 +418,9 @@ fn bl_read_flash(
     addr: u16,
     out: &mut [u8; AM32_EEPROM_LEN],
     bit_cycles: u32,
-) -> bool {
+) -> Result<(), (&'static str, usize, u8)> {
     if !bl_set_address(mp, addr, bit_cycles) {
-        return false;
+        return Err(("set_addr", 0, 0));
     }
     let cmd = [CMD_READ_FLASH_SIL, AM32_EEPROM_LEN as u8];
     let mut raw = [0u8; AM32_EEPROM_LEN + 3];
@@ -428,18 +429,18 @@ fn bl_read_flash(
         sw_rx_bytes_noirq(mp, &mut raw, 80, bit_cycles)
     });
     if n != raw.len() {
-        return false;
+        return Err(("rx_len", n, raw[0]));
     }
     if raw[AM32_EEPROM_LEN + 2] != BR_SUCCESS {
-        return false;
+        return Err(("rx_ack", n, raw[AM32_EEPROM_LEN + 2]));
     }
     let expected_crc = blheli_crc16(&raw[..AM32_EEPROM_LEN]);
     let actual_crc = u16::from_le_bytes([raw[AM32_EEPROM_LEN], raw[AM32_EEPROM_LEN + 1]]);
     if expected_crc != actual_crc {
-        return false;
+        return Err(("rx_crc", n, raw[0]));
     }
     out.copy_from_slice(&raw[..AM32_EEPROM_LEN]);
-    true
+    Ok(())
 }
 
 fn bl_write_flash(
@@ -504,31 +505,55 @@ fn bl_exit_bootloader(mp: MotorPin, bit_cycles: u32) {
 
 #[inline]
 fn is_valid_am32_eeprom(buf: &[u8; AM32_EEPROM_LEN]) -> bool {
-    buf[EEPROM_OFF_MAGIC] == 0x01
-        && (1..=5).contains(&buf[EEPROM_OFF_VERSION])
+    (1..=5).contains(&buf[EEPROM_OFF_VERSION])
+        && (1..=3).contains(&buf[EEPROM_OFF_FW_MAJOR])
         && buf[EEPROM_OFF_DIR_REVERSED] <= 1
         && buf[EEPROM_OFF_BI_DIRECTION] <= 1
 }
+
+type EepromReadDiag = (&'static str, u16, usize, [u8; 6]);
 
 /// 根据 `BootInfo[4]`（Flash 容量码）定位并校验 AM32 EEPROM 地址。
 fn read_verified_eeprom(
     mp: MotorPin,
     boot_info: &[u8; 8],
     bit_cycles: u32,
-) -> Option<(u16, [u8; AM32_EEPROM_LEN])> {
+) -> Result<(u16, [u8; AM32_EEPROM_LEN]), EepromReadDiag> {
     let candidates: &[u16] = match boot_info[4] {
         0x1F => &[0x7C00],
         0x35 => &[0xF800, 0x7C00],
         0x2B => &[0x7E00, 0xFC00, 0xF800],
-        _ => &[0xF800, 0x7C00, 0x7E00],
+        0x47 => &[0xF800, 0x7C00, 0x7E00, 0xFC00],
+        _ => &[0xF800, 0x7C00, 0x7E00, 0xFC00],
     };
     let mut eeprom = [0u8; AM32_EEPROM_LEN];
+    let mut last_diag: (&'static str, u16, usize, [u8; 6]) = ("none", 0, 0, [0; 6]);
     for &addr in candidates {
-        if bl_read_flash(mp, addr, &mut eeprom, bit_cycles) && is_valid_am32_eeprom(&eeprom) {
-            return Some((addr, eeprom));
+        match bl_read_flash(mp, addr, &mut eeprom, bit_cycles) {
+            Ok(()) => {
+                if is_valid_am32_eeprom(&eeprom) {
+                    return Ok((addr, eeprom));
+                }
+                last_diag = (
+                    "hdr",
+                    addr,
+                    AM32_EEPROM_LEN,
+                    [
+                        eeprom[0],
+                        eeprom[1],
+                        eeprom[3],
+                        eeprom[4],
+                        eeprom[17],
+                        eeprom[18],
+                    ],
+                );
+            }
+            Err((tag, n, b0)) => {
+                last_diag = (tag, addr, n, [b0, 0, 0, 0, 0, 0]);
+            }
         }
     }
-    None
+    Err(last_diag)
 }
 
 /// 执行一次完整的 AM32 单线 Bootloader EEPROM 读取或参数写入（带逐字节读回校验）。
@@ -666,18 +691,21 @@ where
             continue;
         };
 
-        let Some((eeprom_addr, mut eeprom)) = read_verified_eeprom(mp, &info, bit_cycles) else {
-            let mut line: String<64> = String::new();
-            let _ = write!(
-                line,
-                "AM32 M{}: 471 {:02x}{:02x}{:02x}{:02x} bad eeprom",
-                m_num, info[3], info[4], info[5], info[6]
-            );
-            report(4, line.as_str());
-            bl_exit_bootloader(mp, bit_cycles);
-            Timer::after_millis(10).await;
-            pin_mode_output(mp, false);
-            continue;
+        let (eeprom_addr, mut eeprom) = match read_verified_eeprom(mp, &info, bit_cycles) {
+            Ok(v) => v,
+            Err((tag, addr, n, h)) => {
+                let mut line: String<64> = String::new();
+                let _ = write!(
+                    line,
+                    "AM32 M{}: {}@{:04x} n={} {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    m_num, tag, addr, n, h[0], h[1], h[2], h[3], h[4], h[5]
+                );
+                report(4, line.as_str());
+                bl_exit_bootloader(mp, bit_cycles);
+                Timer::after_millis(10).await;
+                pin_mode_output(mp, false);
+                continue;
+            }
         };
 
         match job {
@@ -741,12 +769,12 @@ where
                     eeprom[off] = new_val;
                     let mut readback = [0u8; AM32_EEPROM_LEN];
                     let first_ok = bl_write_flash(mp, eeprom_addr, &eeprom, bit_cycles)
-                        && bl_read_flash(mp, eeprom_addr, &mut readback, bit_cycles)
+                        && bl_read_flash(mp, eeprom_addr, &mut readback, bit_cycles).is_ok()
                         && readback == eeprom;
                     let verified = first_ok
                         || (bl_erase_page(mp, eeprom_addr, bit_cycles)
                             && bl_write_flash(mp, eeprom_addr, &eeprom, bit_cycles)
-                            && bl_read_flash(mp, eeprom_addr, &mut readback, bit_cycles)
+                            && bl_read_flash(mp, eeprom_addr, &mut readback, bit_cycles).is_ok()
                             && readback == eeprom);
 
                     let mut line: String<64> = String::new();
