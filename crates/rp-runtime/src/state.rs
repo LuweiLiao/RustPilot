@@ -384,10 +384,15 @@ impl PowerReadings {
         }
     }
     pub fn to_battery_status(self, low: f32, full: f32) -> BatteryStatus {
-        let pct = if !self.batt_healthy || full <= low {
+        let pct = if !self.batt_healthy || !low.is_finite() || !full.is_finite() || full <= low {
             0
         } else {
-            (((self.batt_voltage_v - low) / (full - low)).clamp(0.0, 1.0) * 100.0 + 0.5) as u8
+            let voltage = if self.batt_voltage_v.is_finite() {
+                self.batt_voltage_v
+            } else {
+                low
+            };
+            (((voltage - low) / (full - low)).clamp(0.0, 1.0) * 100.0 + 0.5) as u8
         };
         BatteryStatus {
             timestamp: TimestampUs(self.timestamp_us),

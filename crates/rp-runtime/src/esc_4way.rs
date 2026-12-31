@@ -1,7 +1,7 @@
 //! Sans-I/O MSP v1 and BLHeli 4-Way protocol state machine.
 #![allow(async_fn_in_trait)]
 
-pub const MAX_BL_CHUNK: usize = 128;
+pub const MAX_BL_CHUNK: usize = 256;
 pub const BR_SUCCESS: u8 = 0x30;
 pub const BR_ERROR_VERIFY: u8 = 0xC0;
 
@@ -363,7 +363,7 @@ impl<const N: usize> BlHeli4WaySession<N> {
         f[1] = self.fw_cmd;
         f[2] = (self.fw_addr >> 8) as u8;
         f[3] = self.fw_addr as u8;
-        f[4] = n as u8;
+        f[4] = if n == 256 { 0 } else { n as u8 };
         f[5..5 + n].copy_from_slice(&param[..n]);
         f[5 + n] = ack;
         let c = crc16_xmodem(&f[..6 + n]);
@@ -400,7 +400,7 @@ impl<const N: usize> BlHeli4WaySession<N> {
                 self.fw_state = FourWayState::ParamLen
             }
             FourWayState::ParamLen => {
-                self.fw_len = b as usize;
+                self.fw_len = if b == 0 { 256 } else { b as usize };
                 self.fw_index = 0;
                 self.fw_crc_buf[4] = b;
                 self.fw_state = if self.fw_len == 0 {
@@ -697,14 +697,23 @@ mod tests {
         f
     }
     fn four(cmd: u8, addr: u16, payload: &[u8]) -> Vec<u8> {
+        let wire_payload = if payload.is_empty() {
+            &[0u8][..]
+        } else {
+            payload
+        };
         let mut f = vec![
             CMD_LOCAL_ESCAPE,
             cmd,
             (addr >> 8) as u8,
             addr as u8,
-            payload.len() as u8,
+            if wire_payload.len() == 256 {
+                0
+            } else {
+                wire_payload.len() as u8
+            },
         ];
-        f.extend_from_slice(payload);
+        f.extend_from_slice(wire_payload);
         let c = crc16_xmodem(&f);
         f.extend_from_slice(&c.to_be_bytes());
         f
@@ -783,6 +792,20 @@ mod tests {
         assert_eq!(&r[5..9], &data);
         let r = feed(&mut s, &mut b, &four(CMD_DEVICE_VERIFY, 0x20, &data));
         assert_eq!(r[6], ACK_OK);
+    }
+    #[test]
+    fn device_write_256_byte_zero_length_roundtrip_stays_synchronized() {
+        let mut s = BlHeli4WaySession::<4>::new();
+        let mut b = Mock::new();
+        feed(&mut s, &mut b, &msp(245, &[]));
+        feed(&mut s, &mut b, &four(CMD_DEVICE_INIT_FLASH, 0, &[0]));
+        let data: Vec<u8> = (0..=255).collect();
+        let reply = feed(&mut s, &mut b, &four(CMD_DEVICE_WRITE, 0, &data));
+        assert_eq!(reply[6], ACK_OK);
+        let reply = feed(&mut s, &mut b, &four(CMD_DEVICE_READ, 0, &[0]));
+        assert_eq!(reply.len(), 264);
+        assert_eq!(&reply[5..261], &data[..]);
+        assert_eq!(reply[261], ACK_OK);
     }
     #[test]
     fn interface_exit_calls_backend() {

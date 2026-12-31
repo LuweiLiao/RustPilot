@@ -39,6 +39,7 @@ pub struct FastLoopInput {
     pub temp_c: f32,
     pub dt_s: f32,
     pub armed: bool,
+    pub esc_passthrough_active: bool,
 }
 impl Default for FastLoopInput {
     fn default() -> Self {
@@ -60,6 +61,7 @@ impl Default for FastLoopInput {
             temp_c: 25.0,
             dt_s: 0.00025,
             armed: false,
+            esc_passthrough_active: false,
         }
     }
 }
@@ -151,10 +153,12 @@ impl core::fmt::Debug for FastLoopKernel {
 }
 impl FastLoopKernel {
     pub fn new(p: &CoreParams, f: f32, d: u8, r: bool) -> Self {
+        let mut boot_gyro_cal = BootGyroCalibrator::new();
+        boot_gyro_cal.start_boot_cal(f as u32);
         Self {
             voter: MultiImuVoter::new(VoterConfig::default()),
             per_imu_cal: PerImuCalibration::new(cal_data_from_params(p)),
-            boot_gyro_cal: BootGyroCalibrator::new(),
+            boot_gyro_cal,
             gyro_cal: GyroCalibrator::new(),
             accel_cal: AccelCalibrator::new().with_samples_per_face(256),
             notch: HarmonicNotchBank::new(
@@ -210,13 +214,20 @@ impl FastLoopKernel {
         if p.frame_class != self.params.frame_class {
             self.allocator = DynamicAllocator::from_frame_class(p.frame_class);
         }
-        self.imu_front = ImuFrontend::new(self.p1_freq_hz, p.gyro_lpf_hz, 20.0);
-        self.notch = HarmonicNotchBank::new(
-            self.p1_freq_hz,
-            p.ins_hntch_freq_hz,
-            p.ins_hntch_bw_hz,
-            p.ins_hntch_att_db,
-        );
+        if (p.gyro_lpf_hz - self.params.gyro_lpf_hz).abs() > 1e-3 {
+            self.imu_front = ImuFrontend::new(self.p1_freq_hz, p.gyro_lpf_hz, 20.0);
+        }
+        if (p.ins_hntch_freq_hz - self.params.ins_hntch_freq_hz).abs() > 1e-3
+            || (p.ins_hntch_bw_hz - self.params.ins_hntch_bw_hz).abs() > 1e-3
+            || (p.ins_hntch_att_db - self.params.ins_hntch_att_db).abs() > 1e-3
+        {
+            self.notch = HarmonicNotchBank::new(
+                self.p1_freq_hz,
+                p.ins_hntch_freq_hz,
+                p.ins_hntch_bw_hz,
+                p.ins_hntch_att_db,
+            );
+        }
         self.per_imu_cal = PerImuCalibration::new(cal_data_from_params(p));
         self.pid
             .set_d_lpf_hz_axes([p.atc_rat_rll_fltd, p.atc_rat_pit_fltd, p.atc_rat_yaw_flte]);
@@ -448,18 +459,21 @@ impl FastLoopKernel {
         );
         let (next, cmd) = match stage {
             ArmStage::Disarmed(s) if i.ctrl.arm_request => {
-                if i.safety_engaged || i.ctrl.emergency_stop {
+                if i.esc_passthrough_active || i.safety_engaged || i.ctrl.emergency_stop {
                     out.arm_request_clear = true;
                     out.tone = Some(TonePattern::CalFail);
                     out.status_events[0] = Some((
                         3,
-                        if i.safety_engaged {
+                        if i.esc_passthrough_active {
+                            "PreArm: ESC passthrough active"
+                        } else if i.safety_engaged {
                             "PreArm: Hardware safety switch"
                         } else {
                             "PreArm: Emergency stop active"
                         },
                     ));
-                    (ArmStage::Disarmed(s), s.safe_disarmed_frame(now))
+                    let frame = s.safe_disarmed_frame(now);
+                    (ArmStage::Disarmed(s), frame)
                 } else {
                     let checks = PreArmChecks {
                         safety_switch_disengaged: !i.safety_engaged,
@@ -508,29 +522,32 @@ impl FastLoopKernel {
                             out.tone = Some(TonePattern::Arming);
                             out.system_armed_change = Some(true);
                             out.status_events[0] = Some((6, "Arming motors"));
-                            (
-                                ArmStage::Armed(a),
-                                a.build_armed_frame(
-                                    now,
-                                    &[0.0; 16],
-                                    &self.allocator.bipolar_servo_mask(),
-                                ),
-                            )
+                            let frame = a.build_armed_frame(
+                                now,
+                                &[0.0; 16],
+                                &self.allocator.bipolar_servo_mask(),
+                            );
+                            (ArmStage::Armed(a), frame)
                         }
                         Err((s, e)) => {
                             out.arm_request_clear = true;
                             out.tone = Some(TonePattern::CalFail);
                             out.status_events[0] = Some((3, e.reason()));
-                            (ArmStage::Disarmed(s), s.safe_disarmed_frame(now))
+                            let frame = s.safe_disarmed_frame(now);
+                            (ArmStage::Disarmed(s), frame)
                         }
                     }
                 }
             }
-            ArmStage::Disarmed(s) => (ArmStage::Disarmed(s), s.safe_disarmed_frame(now)),
+            ArmStage::Disarmed(s) => {
+                let frame = s.safe_disarmed_frame(now);
+                (ArmStage::Disarmed(s), frame)
+            }
             ArmStage::Armed(s)
                 if !i.ctrl.arm_request
                     || i.ctrl.emergency_stop
                     || i.safety_engaged
+                    || i.esc_passthrough_active
                     || matches!(self.last_anchor.failsafe_action, FailsafeAction::DisarmKill) =>
             {
                 out.arm_request_clear = true;
@@ -541,7 +558,8 @@ impl FastLoopKernel {
                 self.prev_sat = AllocationStatus::default();
                 self.on_ground = true;
                 let d = s.disarm();
-                (ArmStage::Disarmed(d), d.safe_disarmed_frame(now))
+                let frame = d.safe_disarmed_frame(now);
+                (ArmStage::Disarmed(d), frame)
             }
             ArmStage::Armed(s) => {
                 let w = self.pid.update_with_ground_state(
@@ -568,10 +586,8 @@ impl FastLoopKernel {
                         self.on_ground,
                     );
                 }
-                (
-                    ArmStage::Armed(s),
-                    s.build_armed_frame(now, &n, &self.allocator.bipolar_servo_mask()),
-                )
+                let frame = s.build_armed_frame(now, &n, &self.allocator.bipolar_servo_mask());
+                (ArmStage::Armed(s), frame)
             }
         };
         self.arm_stage = next;
