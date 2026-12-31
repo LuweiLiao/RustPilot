@@ -1,0 +1,99 @@
+//! 扩展消息 ID、CRC_EXTRA 与 MAVLink 枚举常量。
+
+// 扩展消息 ID 与官方 CRC_EXTRA 常量
+pub const MSG_ID_SYS_STATUS: u32 = 1;
+
+pub const MSG_ID_SCALED_IMU: u32 = 26;
+
+pub const MSG_ID_SCALED_PRESSURE: u32 = 29;
+
+pub const MSG_ID_SERVO_OUTPUT_RAW: u32 = 36;
+
+pub const MSG_ID_COMMAND_LONG: u32 = 76;
+
+pub const MSG_ID_COMMAND_ACK: u32 = 77;
+
+pub const MSG_ID_FILE_TRANSFER_PROTOCOL: u32 = 110;
+
+pub const MSG_ID_STATUSTEXT: u32 = 253;
+
+pub const CRC_EXTRA_SYS_STATUS: u8 = 124;
+
+pub const CRC_EXTRA_SCALED_IMU: u8 = 170;
+
+pub const CRC_EXTRA_SCALED_PRESSURE: u8 = 115;
+
+pub const CRC_EXTRA_SERVO_OUTPUT_RAW: u8 = 222;
+
+pub const CRC_EXTRA_COMMAND_LONG: u8 = 152;
+
+pub const CRC_EXTRA_COMMAND_ACK: u8 = 143;
+
+pub const CRC_EXTRA_FILE_TRANSFER_PROTOCOL: u8 = 84;
+
+pub const CRC_EXTRA_STATUSTEXT: u8 = 83;
+
+// MAVLink 常用枚举常量（SYS_STATUS 传感器位掩码 / STATUSTEXT / COMMAND）
+pub const MAV_SYS_STATUS_SENSOR_3D_GYRO: u32 = 1 << 0;
+
+pub const MAV_SYS_STATUS_SENSOR_3D_ACCEL: u32 = 1 << 1;
+
+pub const MAV_SYS_STATUS_SENSOR_3D_MAG: u32 = 1 << 2;
+
+pub const MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE: u32 = 1 << 3;
+
+pub const MAV_SYS_STATUS_SENSOR_GPS: u32 = 1 << 5;
+
+pub const MAV_SYS_STATUS_SENSOR_ANGULAR_RATE_CONTROL: u32 = 1 << 10;
+
+pub const MAV_SYS_STATUS_SENSOR_ATTITUDE_STABILIZATION: u32 = 1 << 11;
+
+pub const MAV_SYS_STATUS_SENSOR_YAW_POSITION: u32 = 1 << 12;
+
+pub const MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS: u32 = 1 << 15;
+
+pub const MAV_SYS_STATUS_SENSOR_RC_RECEIVER: u32 = 1 << 16;
+
+pub const MAV_SYS_STATUS_SENSOR_AHRS: u32 = 1 << 21;
+
+pub const MAV_SYS_STATUS_SENSOR_LOGGING: u32 = 1 << 24;
+
+pub const MAV_SYS_STATUS_SENSOR_BATTERY: u32 = 1 << 25;
+
+pub const MAV_SYS_STATUS_PREARM_CHECK: u32 = 1 << 28;
+
+pub const MAV_SEVERITY_EMERGENCY: u8 = 0;
+
+pub const MAV_SEVERITY_ALERT: u8 = 1;
+
+pub const MAV_SEVERITY_CRITICAL: u8 = 2;
+
+pub const MAV_SEVERITY_ERROR: u8 = 3;
+
+pub const MAV_SEVERITY_WARNING: u8 = 4;
+
+pub const MAV_SEVERITY_NOTICE: u8 = 5;
+
+pub const MAV_SEVERITY_INFO: u8 = 6;
+
+pub const MAV_SEVERITY_DEBUG: u8 = 7;
+
+pub const MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN: u16 = 246;
+
+pub const MAV_CMD_COMPONENT_ARM_DISARM: u16 = 400;
+
+pub const MAV_CMD_REQUEST_MESSAGE: u16 = 512;
+
+pub const MAV_RESULT_ACCEPTED: u8 = 0;
+
+pub const MAV_RESULT_TEMPORARILY_REJECTED: u8 = 1;
+
+pub const MAV_RESULT_DENIED: u8 = 2;
+
+pub const MAV_RESULT_UNSUPPORTED: u8 = 3;
+
+pub const MAV_RESULT_FAILED: u8 = 4;
+
+pub const MAV_RESULT_IN_PROGRESS: u8 = 5;
+
+pub const MAV_RESULT_CANCELLED: u8 = 6;
