@@ -29,6 +29,7 @@ const MSP_BOARD_INFO: u8 = 4;
 const MSP_BUILD_INFO: u8 = 5;
 const MSP_FEATURE_CONFIG: u8 = 36;
 const MSP_ADVANCED_CONFIG: u8 = 90;
+const MSP_IDENT: u8 = 100;
 const MSP_STATUS: u8 = 101;
 const MSP_MOTOR: u8 = 104;
 const MSP_MOTOR_CONFIG: u8 = 131;
@@ -404,6 +405,10 @@ impl BlHeli4WaySession {
             MSP_ADVANCED_CONFIG => {
                 // gyro_sync_denom=1, pid_process_denom=1, unsynced=0, motorPwmProtocol=7 (DSHOT600)
                 Self::send_msp_reply(MSP_ADVANCED_CONFIG, &[1, 1, 0, 7, 0, 0, 0, 0], send_reply);
+            }
+            MSP_IDENT => {
+                // MultiWii v2.31, QuadX (3), MSP v42, capability 0
+                Self::send_msp_reply(MSP_IDENT, &[231, 3, 42, 0, 0, 0, 0], send_reply);
             }
             MSP_STATUS | MSP_STATUS_EX => {
                 let status = [0u8; 11];
