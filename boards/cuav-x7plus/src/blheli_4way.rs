@@ -27,14 +27,23 @@ const MSP_FC_VARIANT: u8 = 2;
 const MSP_FC_VERSION: u8 = 3;
 const MSP_BOARD_INFO: u8 = 4;
 const MSP_BUILD_INFO: u8 = 5;
+const MSP_NAME: u8 = 10;
 const MSP_FEATURE_CONFIG: u8 = 36;
+const MSP_MIXER_CONFIG: u8 = 42;
 const MSP_ADVANCED_CONFIG: u8 = 90;
 const MSP_IDENT: u8 = 100;
 const MSP_STATUS: u8 = 101;
 const MSP_MOTOR: u8 = 104;
+const MSP_RC: u8 = 105;
+const MSP_ANALOG: u8 = 110;
+const MSP_MISC: u8 = 114;
+const MSP_BOXNAMES: u8 = 116;
+const MSP_BOXIDS: u8 = 119;
+const MSP_BATTERY_STATE: u8 = 130;
 const MSP_MOTOR_CONFIG: u8 = 131;
 const MSP_STATUS_EX: u8 = 150;
 const MSP_UID: u8 = 160;
+const MSP_SET_MOTOR: u8 = 214;
 const MSP_SET_4WAY_IF: u8 = 245;
 
 // --- BLHeli 4-Way 协议常量（严格对齐 Betaflight `serial_4way.c` & ArduPilot `blheli_4way_protocol.h`）---
@@ -397,10 +406,18 @@ impl BlHeli4WaySession {
                 Self::send_msp_reply(MSP_BOARD_INFO, &info, send_reply);
             }
             MSP_BUILD_INFO => {
-                Self::send_msp_reply(MSP_BUILD_INFO, b"Dec 31 202618:00:00", send_reply);
+                // 标准 Betaflight 26 字节格式: 11B date + 8B time + 7B git rev
+                Self::send_msp_reply(MSP_BUILD_INFO, b"Dec 31 202618:00:005a9bafc", send_reply);
+            }
+            MSP_NAME => {
+                Self::send_msp_reply(MSP_NAME, b"RustPilot", send_reply);
             }
             MSP_FEATURE_CONFIG => {
                 Self::send_msp_reply(MSP_FEATURE_CONFIG, &[0, 0, 0, 0], send_reply);
+            }
+            MSP_MIXER_CONFIG => {
+                // mixer=3 (QUADX), yaw_motors_reversed=0
+                Self::send_msp_reply(MSP_MIXER_CONFIG, &[3, 0], send_reply);
             }
             MSP_ADVANCED_CONFIG => {
                 // gyro_sync_denom=1, pid_process_denom=1, unsynced=0, motorPwmProtocol=7 (DSHOT600)
@@ -410,9 +427,14 @@ impl BlHeli4WaySession {
                 // MultiWii v2.31, QuadX (3), MSP v42, capability 0
                 Self::send_msp_reply(MSP_IDENT, &[231, 3, 42, 0, 0, 0, 0], send_reply);
             }
-            MSP_STATUS | MSP_STATUS_EX => {
-                let status = [0u8; 11];
-                Self::send_msp_reply(self.msp_cmd, &status, send_reply);
+            MSP_STATUS => {
+                // cycleTime=250us, i2cErr=0, sensors=0, flightModeFlags=0 (disarmed), profile=0
+                let status: [u8; 11] = [0xFA, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                Self::send_msp_reply(MSP_STATUS, &status, send_reply);
+            }
+            MSP_STATUS_EX => {
+                let status_ex: [u8; 16] = [0xFA, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                Self::send_msp_reply(MSP_STATUS_EX, &status_ex, send_reply);
             }
             MSP_MOTOR => {
                 // 4 路电机未解锁 1000us (0x03E8)，其余 4 路为 0
@@ -421,10 +443,36 @@ impl BlHeli4WaySession {
                 ];
                 Self::send_msp_reply(MSP_MOTOR, &motors, send_reply);
             }
+            MSP_RC => {
+                let rc: [u8; 16] = [
+                    0xDC, 0x05, 0xDC, 0x05, 0xE8, 0x03, 0xDC, 0x05, 0xE8, 0x03, 0xE8, 0x03, 0xE8,
+                    0x03, 0xE8, 0x03,
+                ];
+                Self::send_msp_reply(MSP_RC, &rc, send_reply);
+            }
+            MSP_ANALOG => {
+                Self::send_msp_reply(MSP_ANALOG, &[0u8; 7], send_reply);
+            }
+            MSP_MISC => {
+                Self::send_msp_reply(MSP_MISC, &[0u8; 22], send_reply);
+            }
+            MSP_BOXNAMES => {
+                Self::send_msp_reply(MSP_BOXNAMES, b"ARM;", send_reply);
+            }
+            MSP_BOXIDS => {
+                // permanent box ID 0 = BOXARM，供 BLHeliSuite32 核对未解锁状态
+                Self::send_msp_reply(MSP_BOXIDS, &[0u8], send_reply);
+            }
+            MSP_BATTERY_STATE => {
+                Self::send_msp_reply(MSP_BATTERY_STATE, &[0u8; 10], send_reply);
+            }
             MSP_MOTOR_CONFIG => {
                 // minthrottle=1070, maxthrottle=2000, mincommand=1000, motorCount=4, poles=14, dshotTelem=0
                 let cfg: [u8; 9] = [0x2E, 0x04, 0xD0, 0x07, 0xE8, 0x03, NUM_MOTORS, 14, 0];
                 Self::send_msp_reply(MSP_MOTOR_CONFIG, &cfg, send_reply);
+            }
+            MSP_SET_MOTOR => {
+                Self::send_msp_reply(MSP_SET_MOTOR, &[], send_reply);
             }
             MSP_UID => {
                 let mut uid = [0u8; 12];
