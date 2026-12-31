@@ -43,6 +43,7 @@
 - `llw-pc` 上使用 RustPilot v1.1.0 ARM ELF 和 Renode v1.16.0 复跑 Track B，真实 STM32H743 ELF 通过虚拟 SPI4、TIM5、USART1、USART2 与 UDP 9002 物理服务闭环。
 - Mission Planner 等价 MAVLink 测试读取到 **983 项参数**，其中 248 项核心参数和 735 项扩展目录参数均返回。随后发送 `COMMAND_LONG` 解锁和 `NAV_TAKEOFF(10 m)`，Renode 日志显示 PWM 从 `1000` 进入 `1080`，高度上升到 `10.10 m`，最终稳定在约 `10.08 m`。
 - 最新提交 `2f2e473` 已重新完成同一套 ARM Release + Renode + UDP 9002 闭环，稳定高度为 `10.08..10.14 m`，姿态保持 `0.0°`，PWM 稳定在 `1490..1496 us`。
+- 最新主线 `fc85275` 在同一套 ARM Release + Renode + UDP 9002 流程中再次通过，新增 EKF3/Lua/固定翼着陆代码没有改变 10 米悬停结果。
 - 物理服务与 Renode 在整个测试窗口保持锁步，日志显示 `0` 姿态偏差、PWM 约 `1490..1496 us`，未出现 CRC 或通信断链。
 - 当前 Windows 主机没有检测到 CUAV X7+ 的 USB/SWD 调试器，真机刷写和真实桨上飞行因此保持未执行状态。默认固件和 Renode 固件已经完成交叉编译、Clippy 和 Release 构建验证。
 - MAVLink v2 尾零截断已经在这些新消息的解码器中补齐，缺省尾字段会恢复为零。
