@@ -130,10 +130,14 @@ impl AdvancedFailsafeArbiter {
     pub fn apply_params(&mut self, params: &CoreParams) {
         self.low_voltage_v = params.batt_low_volt;
         self.critical_voltage_v = params.batt_crt_volt;
-        self.policy.gcs_action = action_from_param(params.fs_gcs_enable, self.policy.gcs_action);
-        self.policy.ekf_action = action_from_param(params.fs_ekf_action, self.policy.ekf_action);
-        self.policy.battery_low_action = action_from_param(params.batt_fs_low_act, self.policy.battery_low_action);
-        self.policy.battery_critical_action = action_from_param(params.batt_fs_crt_act, self.policy.battery_critical_action);
+        self.policy.gcs_action =
+            gcs_fs_action_from_param(params.fs_gcs_enable, self.policy.gcs_action);
+        self.policy.ekf_action =
+            ekf_fs_action_from_param(params.fs_ekf_action, self.policy.ekf_action);
+        self.policy.battery_low_action =
+            batt_fs_action_from_param(params.batt_fs_low_act, self.policy.battery_low_action);
+        self.policy.battery_critical_action =
+            batt_fs_action_from_param(params.batt_fs_crt_act, self.policy.battery_critical_action);
     }
     pub fn reset(&mut self) {
         self.active_source = FailsafeSource::None;
@@ -162,9 +166,12 @@ impl AdvancedFailsafeArbiter {
                     self.pending_time_s = 0.0;
                 }
                 self.pending_time_s += dt;
-                if source >= FailsafeSource::BatteryCritical
-                    || source >= FailsafeSource::Crash
-                    || self.pending_time_s >= self.trigger_delay_s
+                if matches!(
+                    source,
+                    FailsafeSource::EmergencyStop
+                        | FailsafeSource::Crash
+                        | FailsafeSource::BatteryCritical
+                ) || self.pending_time_s >= self.trigger_delay_s
                 {
                     self.active_source = source;
                     self.active_action = action;
@@ -205,48 +212,130 @@ impl AdvancedFailsafeArbiter {
         }
         if input.battery_healthy
             && (input.battery_voltage_v <= self.critical_voltage_v
-                || input.battery_remaining_pct <= 3.0)
+                || (input.battery_voltage_v <= self.low_voltage_v
+                    && input.battery_remaining_pct <= 3.0))
+            && self.policy.battery_critical_action != super::FailsafeAction::None
         {
             return (
                 FailsafeSource::BatteryCritical,
                 self.policy.battery_critical_action,
             );
         }
-        if input.ekf_unhealthy {
+        if input.ekf_unhealthy && self.policy.ekf_action != super::FailsafeAction::None {
             return (FailsafeSource::Ekf, self.policy.ekf_action);
         }
-        if input.terrain_unhealthy {
+        if input.terrain_unhealthy && self.policy.terrain_action != super::FailsafeAction::None {
             return (FailsafeSource::Terrain, self.policy.terrain_action);
         }
-        if input.geofence_breached {
+        if input.geofence_breached && self.policy.geofence_action != super::FailsafeAction::None {
             return (FailsafeSource::Geofence, self.policy.geofence_action);
         }
         if input.battery_healthy
             && (input.battery_voltage_v <= self.low_voltage_v
                 || input.battery_remaining_pct <= self.low_remaining_pct)
+            && self.policy.battery_low_action != super::FailsafeAction::None
         {
             return (FailsafeSource::BatteryLow, self.policy.battery_low_action);
         }
-        if input.rc_lost {
+        if input.rc_lost && self.policy.rc_action != super::FailsafeAction::None {
             return (FailsafeSource::RcLink, self.policy.rc_action);
         }
-        if input.gcs_lost {
+        if input.gcs_lost && self.policy.gcs_action != super::FailsafeAction::None {
             return (FailsafeSource::GcsLink, self.policy.gcs_action);
         }
         if input.gps_unhealthy && !input.landed {
-            return (FailsafeSource::Gps, if input.position_healthy { self.policy.gps_action } else { super::FailsafeAction::LandImmediately });
+            let action = if input.position_healthy {
+                self.policy.gps_action
+            } else {
+                super::FailsafeAction::LandImmediately
+            };
+            if action != super::FailsafeAction::None {
+                return (FailsafeSource::Gps, action);
+            }
         }
         (FailsafeSource::None, super::FailsafeAction::None)
     }
 }
 
-fn action_from_param(value: u8, fallback: super::FailsafeAction) -> super::FailsafeAction {
-    match value { 0 => super::FailsafeAction::None, 1 => super::FailsafeAction::LandImmediately, 2 => super::FailsafeAction::ReturnToLaunch, 3 => super::FailsafeAction::DisarmKill, _ => fallback }
+fn batt_fs_action_from_param(value: u8, fallback: super::FailsafeAction) -> super::FailsafeAction {
+    match value {
+        0 => super::FailsafeAction::None,
+        1 | 4 => super::FailsafeAction::LandImmediately,
+        2 | 3 => super::FailsafeAction::ReturnToLaunch,
+        _ => fallback,
+    }
+}
+
+fn ekf_fs_action_from_param(value: u8, fallback: super::FailsafeAction) -> super::FailsafeAction {
+    match value {
+        0 => super::FailsafeAction::None,
+        1..=3 => super::FailsafeAction::LandImmediately,
+        _ => fallback,
+    }
+}
+
+fn gcs_fs_action_from_param(value: u8, fallback: super::FailsafeAction) -> super::FailsafeAction {
+    match value {
+        0 => super::FailsafeAction::None,
+        1..=4 => super::FailsafeAction::ReturnToLaunch,
+        5 => super::FailsafeAction::LandImmediately,
+        _ => fallback,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn param_value_3_maps_safely_never_disarm_kill() {
+        assert_eq!(
+            batt_fs_action_from_param(3, super::super::FailsafeAction::DisarmKill),
+            super::super::FailsafeAction::ReturnToLaunch
+        );
+        assert_eq!(
+            ekf_fs_action_from_param(3, super::super::FailsafeAction::DisarmKill),
+            super::super::FailsafeAction::LandImmediately
+        );
+        assert_eq!(
+            gcs_fs_action_from_param(3, super::super::FailsafeAction::DisarmKill),
+            super::super::FailsafeAction::ReturnToLaunch
+        );
+    }
+
+    #[test]
+    fn disabled_battery_failsafe_does_not_mask_rc_loss() {
+        let mut arbiter = AdvancedFailsafeArbiter::default();
+        arbiter.policy.battery_low_action = super::super::FailsafeAction::None;
+        let input = FailsafeInputs {
+            battery_healthy: true,
+            battery_voltage_v: 21.5,
+            battery_remaining_pct: 50.0,
+            rc_lost: true,
+            armed: true,
+            ..Default::default()
+        };
+        let decision = arbiter.evaluate(0.5, input);
+        assert_eq!(decision.source, FailsafeSource::RcLink);
+        assert_eq!(
+            decision.action,
+            super::super::FailsafeAction::ReturnToLaunch
+        );
+    }
+
+    #[test]
+    fn full_battery_with_zero_pct_does_not_trigger_critical() {
+        let mut arbiter = AdvancedFailsafeArbiter::default();
+        let input = FailsafeInputs {
+            battery_healthy: true,
+            battery_voltage_v: 24.0,
+            battery_remaining_pct: 0.0,
+            armed: true,
+            ..Default::default()
+        };
+        let decision = arbiter.evaluate(0.5, input);
+        assert_ne!(decision.source, FailsafeSource::BatteryCritical);
+    }
 
     #[test]
     fn debounces_link_loss_and_recovers_after_disarm() {
@@ -325,6 +414,9 @@ mod tests {
         }
         assert!(decision.active);
         assert_eq!(decision.source, FailsafeSource::RcLink);
-        assert_eq!(decision.action, super::super::FailsafeAction::ReturnToLaunch);
+        assert_eq!(
+            decision.action,
+            super::super::FailsafeAction::ReturnToLaunch
+        );
     }
 }
