@@ -183,6 +183,25 @@ const MSG_ID_AUTOPILOT_VERSION_U32: u32 = 148;
 const MAV_CMD_DO_DIGICAM_CONTROL: u16 = 203;
 const MAV_CMD_DO_MOUNT_CONTROL: u16 = 205;
 
+/// CUAV Bootloader 直接跳转应用时不一定清理 SRAM。清空静态运行区，避免 Embassy
+/// 时间队列、RefCell 借用计数和旧任务对象从上一次应用/看门狗复位中残留。
+unsafe fn clear_retained_runtime_memory() {
+    for base_len in [
+        // Embassy TIM2 time-driver static. It lives in .data and can retain its
+        // RefCell borrow state across a bootloader jump.
+        (0x2400_2778usize, 0x18usize),
+        // AXI SRAM .bss begins at 0x24002880. Leave .data and the top stack area intact.
+        (0x2400_2880usize, 0x0006_D780usize),
+        (0x2000_0000usize, 0x0002_0000usize),
+        (0x3800_0000usize, 0x0001_0000usize),
+    ] {
+        let (base, len) = base_len;
+        for offset in 0..len {
+            core::ptr::write_volatile((base + offset) as *mut u8, 0);
+        }
+    }
+}
+
 static LED_STATE: AtomicU8 = AtomicU8::new(NotifyLedState::Initializing as u8);
 static FRAM_SAVE_SEQ: AtomicU32 = AtomicU32::new(0);
 static SD_MODE_CARD: AtomicBool = AtomicBool::new(false);
@@ -3681,6 +3700,7 @@ async fn usb_secondary_console_task(
 #[cfg(feature = "renode-sim")]
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    unsafe { clear_retained_runtime_memory(); }
     rt_loop::reset_runtime_slots();
     // 1. 设置 VTOR = 0x08020000（与真机完全共享 memory.x）并初始化 HSI 64 MHz 时钟树
     unsafe {
@@ -3870,6 +3890,7 @@ async fn main(spawner: Spawner) {
 #[cfg(not(feature = "renode-sim"))]
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    unsafe { clear_retained_runtime_memory(); }
     rt_loop::reset_runtime_slots();
     // 1. 清理 Bootloader 遗留态 + 开启 Cortex-M7 L1 I-Cache
     unsafe {
