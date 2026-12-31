@@ -214,33 +214,6 @@ fn pin_mode_input_pull(mp: MotorPin, pull: pac::gpio::vals::Pupdr) {
         .modify(|w| w.set_moder(mp.pin, pac::gpio::vals::Moder::INPUT));
 }
 
-/// 采样 60 ms 内目标引脚边沿次数与首个低电平脉宽（微秒），用于诊断任意波特率/电平响应。
-fn probe_rx_edges(mp: MotorPin, bit_cycles: u32) -> (u16, u32) {
-    sw_tx_bytes(mp, &BOOT_INIT, bit_cycles);
-    let cyc_per_us = (bit_cycles as u64 * 19_200 / 1_000_000).max(1) as u32;
-    let t_end = Instant::now().as_micros().saturating_add(60_000);
-    let mut prev = pin_read(mp);
-    let mut edges: u16 = 0;
-    let mut low_start: Option<u32> = None;
-    let mut first_low_us: u32 = 0;
-    while Instant::now().as_micros() < t_end {
-        let cur = pin_read(mp);
-        if cur != prev {
-            edges = edges.saturating_add(1);
-            let now_c = cyccnt();
-            if !cur && low_start.is_none() && first_low_us == 0 {
-                low_start = Some(now_c);
-            } else if cur {
-                if let Some(s) = low_start.take() {
-                    first_low_us = now_c.wrapping_sub(s) / cyc_per_us;
-                }
-            }
-            prev = cur;
-        }
-    }
-    (edges, first_low_us)
-}
-
 #[inline(always)]
 fn pin_read(mp: MotorPin) -> bool {
     let g = gpio_port(mp);
@@ -264,8 +237,8 @@ pub fn blheli_crc16(data: &[u8]) -> u16 {
     crc
 }
 
-/// 单线 19200 bps 8N1 发送原始字节序列，在末字节停止位中点切为上拉输入准备接收（避免与电调快速应答抢总线）。
-fn sw_tx_bytes(mp: MotorPin, bytes: &[u8], bit_cycles: u32) {
+/// 在关闭中断的情况下连续发送原始字节序列，杜绝 P1(4kHz)/P2(500Hz) 在字节间抢占打断 AM32 Bootloader 收包。
+fn sw_tx_bytes_raw_noirq(mp: MotorPin, bytes: &[u8], bit_cycles: u32) {
     let half_bit = bit_cycles / 2;
     pin_mode_output(mp, true);
     let t_idle = cyccnt();
@@ -273,31 +246,29 @@ fn sw_tx_bytes(mp: MotorPin, bytes: &[u8], bit_cycles: u32) {
 
     let last_idx = bytes.len().saturating_sub(1);
     for (idx, &b) in bytes.iter().enumerate() {
-        cortex_m::interrupt::free(|_| {
-            let t0 = cyccnt();
-            // Start bit (LOW)
-            pin_set_level(mp, false);
-            spin_until(t0, bit_cycles);
-            // 8 data bits LSB-first
-            for bit in 0..8u32 {
-                pin_set_level(mp, ((b >> bit) & 1) != 0);
-                spin_until(t0, bit_cycles * (bit + 2));
-            }
-            // Stop bit (HIGH)
-            pin_set_level(mp, true);
-            if idx == last_idx {
-                spin_until(t0, bit_cycles * 9 + half_bit);
-                pin_mode_input_pullup(mp);
-            } else {
-                spin_until(t0, bit_cycles * 10);
-            }
-        });
+        let t0 = cyccnt();
+        // Start bit (LOW)
+        pin_set_level(mp, false);
+        spin_until(t0, bit_cycles);
+        // 8 data bits LSB-first
+        for bit in 0..8u32 {
+            pin_set_level(mp, ((b >> bit) & 1) != 0);
+            spin_until(t0, bit_cycles * (bit + 2));
+        }
+        // Stop bit (HIGH)
+        pin_set_level(mp, true);
+        if idx == last_idx {
+            spin_until(t0, bit_cycles * 9 + half_bit);
+            pin_mode_input_pullup(mp);
+        } else {
+            spin_until(t0, bit_cycles * 10);
+        }
     }
     pin_mode_input_pullup(mp);
 }
 
-/// 发送带 CRC-16（小端）的 Bootloader 命令或数据块。
-fn sw_tx_with_crc(mp: MotorPin, payload: &[u8], bit_cycles: u32) {
+/// 在关闭中断的情况下连续发送 payload + CRC16（小端），末字节停止位中点立刻切为上拉输入。
+fn sw_tx_with_crc_noirq(mp: MotorPin, payload: &[u8], bit_cycles: u32) {
     let half_bit = bit_cycles / 2;
     let crc = blheli_crc16(payload);
     let crc_bytes = [crc as u8, (crc >> 8) as u8];
@@ -307,81 +278,115 @@ fn sw_tx_with_crc(mp: MotorPin, payload: &[u8], bit_cycles: u32) {
 
     let total = payload.len() + 2;
     for (idx, &b) in payload.iter().chain(crc_bytes.iter()).enumerate() {
-        cortex_m::interrupt::free(|_| {
-            let t0 = cyccnt();
-            pin_set_level(mp, false);
-            spin_until(t0, bit_cycles);
-            for bit in 0..8u32 {
-                pin_set_level(mp, ((b >> bit) & 1) != 0);
-                spin_until(t0, bit_cycles * (bit + 2));
-            }
-            pin_set_level(mp, true);
-            if idx + 1 == total {
-                spin_until(t0, bit_cycles * 9 + half_bit);
-                pin_mode_input_pullup(mp);
-            } else {
-                spin_until(t0, bit_cycles * 10);
-            }
-        });
+        let t0 = cyccnt();
+        pin_set_level(mp, false);
+        spin_until(t0, bit_cycles);
+        for bit in 0..8u32 {
+            pin_set_level(mp, ((b >> bit) & 1) != 0);
+            spin_until(t0, bit_cycles * (bit + 2));
+        }
+        pin_set_level(mp, true);
+        if idx + 1 == total {
+            spin_until(t0, bit_cycles * 9 + half_bit);
+            pin_mode_input_pullup(mp);
+        } else {
+            spin_until(t0, bit_cycles * 10);
+        }
     }
     pin_mode_input_pullup(mp);
 }
 
-/// 单线 19200 bps 8N1 接收指定长度字节，返回实际收到的字节数。
-fn sw_rx_bytes(mp: MotorPin, out: &mut [u8], first_timeout_ms: u32, bit_cycles: u32) -> usize {
+/// 在关闭中断的情况下按 DWT 周期精确接收 `out.len()` 字节（无任何中断抖动或 TX->RX 切换空窗）。
+fn sw_rx_bytes_noirq(mp: MotorPin, out: &mut [u8], first_timeout_ms: u32, bit_cycles: u32) -> usize {
     let half_bit = bit_cycles / 2;
     let sample_first = bit_cycles + half_bit;
+    let cyc_per_ms = ((bit_cycles as u64) * 19_200 / 1_000).max(1) as u32;
+    let inter_byte_cyc = cyc_per_ms.saturating_mul(8);
     pin_mode_input_pullup(mp);
 
     for (idx, slot) in out.iter_mut().enumerate() {
-        let timeout_us = if idx == 0 {
-            (first_timeout_ms as u64) * 1_000
+        // 等待下降沿（Start bit = LOW），支持 > 100 ms 的长超时（以 1 ms 步进避免 32-bit CYCCNT 溢出）
+        if idx == 0 {
+            let mut found = false;
+            for _ in 0..first_timeout_ms {
+                let t_ms = cyccnt();
+                while cyccnt().wrapping_sub(t_ms) < cyc_per_ms {
+                    if !pin_read(mp) {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+            if !found {
+                return 0;
+            }
         } else {
-            8_000 // 字节间最大间隔 8 ms（~15 字节时间）
-        };
-        let deadline = Instant::now().as_micros().saturating_add(timeout_us);
-
-        // 等待下降沿（Start bit = LOW）
-        while pin_read(mp) {
-            if Instant::now().as_micros() >= deadline {
-                return idx;
+            let t_wait = cyccnt();
+            while pin_read(mp) {
+                if cyccnt().wrapping_sub(t_wait) >= inter_byte_cyc {
+                    return idx;
+                }
             }
         }
 
-        let byte = cortex_m::interrupt::free(|_| {
-            let t_start = cyccnt();
-            let mut val: u8 = 0;
-            for bit in 0..8u32 {
-                spin_until(t_start, sample_first + bit * bit_cycles);
-                if pin_read(mp) {
-                    val |= 1u8 << bit;
-                }
+        let t_start = cyccnt();
+        let mut val: u8 = 0;
+        for bit in 0..8u32 {
+            spin_until(t_start, sample_first + bit * bit_cycles);
+            if pin_read(mp) {
+                val |= 1u8 << bit;
             }
-            // 等至停止位中点（9.5 bit），确保线已回到空闲高电平，避免把 bit7=0 误判成下一字节起始位。
-            spin_until(t_start, bit_cycles * 9 + half_bit);
-            val
-        });
-        *slot = byte;
+        }
+        // 等至停止位中点（9.5 bit），确保线已回到空闲高电平，避免把 bit7=0 误判成下一字节起始位。
+        spin_until(t_start, bit_cycles * 9 + half_bit);
+        *slot = val;
     }
 
     out.len()
 }
 
-fn bl_get_ack(mp: MotorPin, timeout_ms: u32, bit_cycles: u32) -> Option<u8> {
-    let mut b = [0u8; 1];
-    if sw_rx_bytes(mp, &mut b, timeout_ms, bit_cycles) == 1 {
-        Some(b[0])
-    } else {
-        None
-    }
+/// 采样 60 ms 内目标引脚边沿次数与首个低电平脉宽（微秒），全程原子关闭中断避免错过快速应答。
+fn probe_rx_edges(mp: MotorPin, bit_cycles: u32) -> (u16, u32) {
+    cortex_m::interrupt::free(|_| {
+        sw_tx_bytes_raw_noirq(mp, &BOOT_INIT, bit_cycles);
+        let cyc_per_us = ((bit_cycles as u64) * 19_200 / 1_000_000).max(1) as u32;
+        let cyc_per_ms = cyc_per_us.saturating_mul(1_000);
+        let mut prev = pin_read(mp);
+        let mut edges: u16 = 0;
+        let mut low_start: Option<u32> = None;
+        let mut first_low_us: u32 = 0;
+        for _ in 0..60u32 {
+            let t_ms = cyccnt();
+            while cyccnt().wrapping_sub(t_ms) < cyc_per_ms {
+                let cur = pin_read(mp);
+                if cur != prev {
+                    edges = edges.saturating_add(1);
+                    let now_c = cyccnt();
+                    if !cur && low_start.is_none() && first_low_us == 0 {
+                        low_start = Some(now_c);
+                    } else if cur {
+                        if let Some(s) = low_start.take() {
+                            first_low_us = now_c.wrapping_sub(s) / cyc_per_us;
+                        }
+                    }
+                    prev = cur;
+                }
+            }
+        }
+        (edges, first_low_us)
+    })
 }
 
-/// 尝试与单颗 AM32 Bootloader 握手，成功返回 8 字节 `BootInfo`（以 `"471"` 开头），
-/// 失败返回 `(错误码, 实际收到字节数, 首4字节原始值)` 便于现场诊断。
+/// 尝试与单颗 AM32 Bootloader 握手（TX + RX 原子完成，零抢占空窗），成功返回 8 字节 `BootInfo`。
 fn bl_connect(mp: MotorPin, bit_cycles: u32) -> Result<[u8; 8], (&'static str, usize, [u8; 4])> {
-    sw_tx_bytes(mp, &BOOT_INIT, bit_cycles);
     let mut reply = [0u8; 9];
-    let n = sw_rx_bytes(mp, &mut reply, 50, bit_cycles);
+    let n = cortex_m::interrupt::free(|_| {
+        sw_tx_bytes_raw_noirq(mp, &BOOT_INIT, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut reply, 50, bit_cycles)
+    });
     let preview = [reply[0], reply[1], reply[2], reply[3]];
     if n < 9 {
         return Err(("short", n, preview));
@@ -399,8 +404,12 @@ fn bl_connect(mp: MotorPin, bit_cycles: u32) -> Result<[u8; 8], (&'static str, u
 
 fn bl_set_address(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
     let cmd = [CMD_SET_ADDRESS, 0x00, (addr >> 8) as u8, (addr & 0xFF) as u8];
-    sw_tx_with_crc(mp, &cmd, bit_cycles);
-    bl_get_ack(mp, 40, bit_cycles) == Some(BR_SUCCESS)
+    let mut ack = [0u8; 1];
+    let n = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &cmd, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut ack, 40, bit_cycles)
+    });
+    n == 1 && ack[0] == BR_SUCCESS
 }
 
 fn bl_read_flash(
@@ -413,10 +422,11 @@ fn bl_read_flash(
         return false;
     }
     let cmd = [CMD_READ_FLASH_SIL, AM32_EEPROM_LEN as u8];
-    sw_tx_with_crc(mp, &cmd, bit_cycles);
-
     let mut raw = [0u8; AM32_EEPROM_LEN + 3];
-    let n = sw_rx_bytes(mp, &mut raw, 80, bit_cycles);
+    let n = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &cmd, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut raw, 80, bit_cycles)
+    });
     if n != raw.len() {
         return false;
     }
@@ -447,21 +457,29 @@ fn bl_write_flash(
         (AM32_EEPROM_LEN >> 8) as u8,
         (AM32_EEPROM_LEN & 0xFF) as u8,
     ];
-    sw_tx_with_crc(mp, &set_buf, bit_cycles);
-    if let Some(ack) = bl_get_ack(mp, 5, bit_cycles) {
-        if ack != BR_SUCCESS {
-            return false;
-        }
+    let mut ack = [0u8; 1];
+    let n_sb = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &set_buf, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut ack, 5, bit_cycles)
+    });
+    if n_sb == 1 && ack[0] != BR_SUCCESS {
+        return false;
     }
 
-    sw_tx_with_crc(mp, data, bit_cycles);
-    if bl_get_ack(mp, 80, bit_cycles) != Some(BR_SUCCESS) {
+    let n_data = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, data, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut ack, 80, bit_cycles)
+    });
+    if n_data != 1 || ack[0] != BR_SUCCESS {
         return false;
     }
 
     let prog = [CMD_PROG_FLASH, 0x01];
-    sw_tx_with_crc(mp, &prog, bit_cycles);
-    bl_get_ack(mp, 500, bit_cycles) == Some(BR_SUCCESS)
+    let n_prog = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &prog, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut ack, 500, bit_cycles)
+    });
+    n_prog == 1 && ack[0] == BR_SUCCESS
 }
 
 fn bl_erase_page(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
@@ -469,13 +487,19 @@ fn bl_erase_page(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
         return false;
     }
     let erase = [CMD_ERASE_FLASH, 0x01];
-    sw_tx_with_crc(mp, &erase, bit_cycles);
-    bl_get_ack(mp, 2500, bit_cycles) == Some(BR_SUCCESS)
+    let mut ack = [0u8; 1];
+    let n = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &erase, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut ack, 2500, bit_cycles)
+    });
+    n == 1 && ack[0] == BR_SUCCESS
 }
 
 fn bl_exit_bootloader(mp: MotorPin, bit_cycles: u32) {
     let run = [CMD_RUN, 0x00];
-    sw_tx_with_crc(mp, &run, bit_cycles);
+    cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &run, bit_cycles);
+    });
 }
 
 #[inline]
