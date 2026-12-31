@@ -32,7 +32,6 @@ const LEGACY_LOC_RATCHET: &[(&str, usize)] = &[
     ("crates/rp-estimator/src/calibration.rs", 1864),
     ("crates/rp-estimator/src/eskf.rs", 1744),
     ("crates/rp-flight-core/src/mission.rs", 646),
-    ("crates/rp-flight-core/src/modes.rs", 2284),
     ("crates/rp-flight-core/src/motor_test.rs", 633),
     ("crates/rp-flight-core/src/nav.rs", 1422),
     ("crates/rp-logger/src/blackbox.rs", 1031),
@@ -166,6 +165,11 @@ fn check_dag(root: &Path, errors: &mut Vec<String>) -> usize {
                     if to > from && !debt(name, &dep) {
                         errors.push(format!(
                             "layer violation: {name} (L{from}) depends upward on {dep} (L{to})"
+                        ));
+                    }
+                    if name.starts_with("rp-hal-") && to > 1 && !debt(name, &dep) {
+                        errors.push(format!(
+                            "hal layer violation: {name} may only depend on L0-L1, not {dep} (L{to})"
                         ));
                     }
                 }
