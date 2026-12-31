@@ -130,6 +130,7 @@ pub struct FastLoopKernel {
     pub tick: u32,
     pub armed: bool,
     pub motor_test_active: bool,
+    pub clip_count: u32,
     pub last_imu2_gyro: [f32; 3],
     pub last_imu2_accel: [f32; 3],
     pub last_imu3_gyro: [f32; 3],
@@ -165,7 +166,12 @@ impl FastLoopKernel {
             imu_front: ImuFrontend::new(f, p.gyro_lpf_hz, 20.0),
             fft_lpf: BiquadLpf::new(f, 160.0),
             arm_stage: ArmStage::Disarmed(SafetyOutputStage::new_disarmed()),
-            pid: CascadedPidController::new(),
+            pid: {
+                let mut pid = CascadedPidController::new();
+                pid.set_d_lpf_hz_axes([p.atc_rat_rll_fltd, p.atc_rat_pit_fltd, p.atc_rat_yaw_flte]);
+                pid.set_rate_imax([p.atc_rat_rll_imax, p.atc_rat_pit_imax, p.atc_rat_yaw_imax]);
+                pid
+            },
             allocator: DynamicAllocator::from_frame_class(p.frame_class),
             motor_test: MotorTestController::new(),
             prev_sat: AllocationStatus::default(),
@@ -193,6 +199,7 @@ impl FastLoopKernel {
             tick: 0,
             armed: false,
             motor_test_active: false,
+            clip_count: 0,
             last_imu2_gyro: [0.0; 3],
             last_imu2_accel: [0.0, 0.0, -9.80665],
             last_imu3_gyro: [0.0; 3],
@@ -311,6 +318,9 @@ impl FastLoopKernel {
             }
         }
         let mut voted = self.voter.vote(now);
+        if voted.sample.accel_clipped {
+            self.clip_count = self.clip_count.saturating_add(1);
+        }
         let raw_g = voted.sample.gyro.raw;
         let raw_a = voted.sample.accel.raw;
         if self.gyro_cal_active {
@@ -600,7 +610,7 @@ impl FastLoopKernel {
                 healthy_mask: voted.healthy_mask,
                 temp_c: voted.sample.temp_c,
                 vibe_rms: self.vibe_var.map(|v| libm::sqrtf(v.max(0.0))),
-                clip_count: 0,
+                clip_count: self.clip_count,
                 baro_raw: i.baro_raw,
                 spi1_mag_raw: i.spi1_mag_raw,
                 armed: self.armed,
@@ -911,7 +921,9 @@ impl SlowLoopKernel {
                 position_healthy: state.position_healthy,
             },
         );
-        let action = if pkt.armed {
+        let action = if pkt.armed && i.ctrl.rc.failsafe && !state.position_healthy {
+            FailsafeAction::LandImmediately
+        } else if pkt.armed {
             fs.action
         } else {
             FailsafeAction::None
@@ -1101,6 +1113,44 @@ impl SlowLoopKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn armed_fast_kernel() -> (FastLoopKernel, FastLoopInput) {
+        let p = CoreParams::default();
+        let mut k = FastLoopKernel::new(&p, 4000.0, 8, true);
+        k.boot_gyro_cal_done = true;
+        let mut i = FastLoopInput::default();
+        i.safety_engaged = false;
+        i.ctrl.arm_request = true;
+        i.ctrl.rc.failsafe = false;
+        i.ctrl.rc.throttle = 0.0;
+        i.ctrl.battery.healthy = true;
+        i.ctrl.battery.voltage_v = 24.0;
+        i.anchor.seq = 1;
+        i.anchor.attitude_healthy = true;
+        i.anchor.baro_ok = true;
+        i.anchor.mag_ok = true;
+        let sample = ImuSample {
+            imu_id: 0,
+            sample_time: TimestampUs(1),
+            gyro: Vec3::zero(),
+            accel: Vec3::new(0.0, 0.0, -9.80665),
+            temp_c: 25.0,
+            accel_clipped: false,
+        };
+        i.raw_imus = [
+            Some(sample),
+            Some(ImuSample {
+                imu_id: 1,
+                ..sample
+            }),
+            Some(ImuSample {
+                imu_id: 2,
+                ..sample
+            }),
+        ];
+        assert!(k.step(&i).act_cmd.armed);
+        (k, i)
+    }
     #[test]
     fn kernel_has_real_frontend_components() {
         let p = CoreParams::default();
@@ -1168,24 +1218,52 @@ mod tests {
     }
     #[test]
     fn fast_kernel_stabilize_min_throttle_returns_to_ground_idle_without_windup() {
-        let p = CoreParams::default();
-        let mut k = FastLoopKernel::new(&p, 4000.0, 8, true);
-        k.on_ground = true;
-        let mut i = FastLoopInput::default();
+        let (mut k, mut i) = armed_fast_kernel();
         i.anchor.mode = rp_vehicles::FlightMode::Stabilize;
+        i.ctrl.rc.throttle = 0.5;
+        i.anchor.setpoint.collective_thrust = 0.5;
+        i.anchor.att_b2n = rp_math::Quat::from_euler(rp_math::EulerRpy {
+            roll: 0.12,
+            pitch: -0.10,
+            yaw: 0.0,
+        });
+        i.anchor.seq = 2;
+        let high = k.step(&i);
+        assert!(high.act_cmd.armed);
+        assert!(!high.on_ground);
+        assert!(high.act_cmd.pwm_us[..4].iter().max() > high.act_cmd.pwm_us[..4].iter().min());
         i.ctrl.rc.throttle = 0.01;
-        let o = k.step(&i);
-        assert!(o.on_ground);
+        i.anchor.setpoint.collective_thrust = 0.0;
+        i.anchor.seq = 3;
+        let mut out = k.step(&i);
+        for _ in 0..4 {
+            out = k.step(&i);
+        }
+        assert!(out.act_cmd.armed);
+        assert!(out.on_ground);
+        assert_eq!(out.act_cmd.pwm_us[0], out.act_cmd.pwm_us[1]);
+        assert_eq!(out.act_cmd.pwm_us[1], out.act_cmd.pwm_us[2]);
+        assert_eq!(out.act_cmd.pwm_us[2], out.act_cmd.pwm_us[3]);
+        assert!(out.act_cmd.pwm_us[0] > 1000 && out.act_cmd.pwm_us[0] < 1250);
     }
     #[test]
     fn fast_kernel_stabilize_mid_throttle_tilt_produces_correct_quadx_counter_torque() {
-        let p = CoreParams::default();
-        let mut k = FastLoopKernel::new(&p, 4000.0, 8, true);
-        let mut i = FastLoopInput::default();
+        let (mut k, mut i) = armed_fast_kernel();
         i.anchor.mode = rp_vehicles::FlightMode::Stabilize;
         i.ctrl.rc.throttle = 0.5;
-        let _ = k.step(&i);
-        assert!(!k.is_armed());
+        i.anchor.setpoint.collective_thrust = 0.5;
+        i.anchor.setpoint.target_att = rp_math::Quat::identity();
+        i.anchor.att_b2n = rp_math::Quat::from_euler(rp_math::EulerRpy {
+            roll: 0.20,
+            pitch: -0.20,
+            yaw: 0.0,
+        });
+        i.anchor.seq = 2;
+        let out = k.step(&i);
+        assert!(out.act_cmd.armed);
+        assert!(!out.on_ground);
+        let m = &out.act_cmd.pwm_us;
+        assert!(m[0] > m[2] && m[0] > m[3] && m[3] > m[1] && m[2] > m[1]);
     }
     #[test]
     fn fast_kernel_emergency_stop_and_safety_switch_disarm_immediately() {
@@ -1219,10 +1297,12 @@ mod tests {
         i.pkt.armed = true;
         i.pkt.imu_healthy = true;
         i.ctrl.rc.failsafe = true;
+        i.position_healthy = false;
         let mut o = k.step(&i);
         for _ in 0..1000 {
             o = k.step(&i);
         }
-        assert!(o.snapshot.p2_loop_count > 1000);
+        assert_eq!(o.anchor.failsafe_action, FailsafeAction::LandImmediately);
+        assert_eq!(o.anchor.mode, rp_vehicles::FlightMode::Land);
     }
 }
