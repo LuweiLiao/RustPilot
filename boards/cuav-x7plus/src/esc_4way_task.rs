@@ -727,9 +727,9 @@ impl BlHeli4WaySession {
                     (page as u16) << 9
                 };
                 let mp = MOTOR_PINS[idx];
-                crate::kick_iwdg();
+                rp_hal_stm32::boot::kick_iwdg();
                 let ok = bl_erase_page(mp, addr, self.bit_cycles);
-                crate::kick_iwdg();
+                rp_hal_stm32::boot::kick_iwdg();
                 pin_mode_output(mp, true);
                 let ack = if ok { ACK_OK } else { ACK_D_GENERAL_ERROR };
                 self.send_fourway_reply(&[page], ack, send_reply);
@@ -742,14 +742,14 @@ impl BlHeli4WaySession {
                 }
                 let nbytes = self.fw_param_len.clamp(1, MAX_BL_CHUNK);
                 let mp = MOTOR_PINS[idx];
-                crate::kick_iwdg();
+                rp_hal_stm32::boot::kick_iwdg();
                 let ok = bl_write_flash_slice(
                     mp,
                     self.fw_addr,
                     &self.fw_buf[..nbytes],
                     self.bit_cycles,
                 );
-                crate::kick_iwdg();
+                rp_hal_stm32::boot::kick_iwdg();
                 pin_mode_output(mp, true);
                 let ack = if ok { ACK_OK } else { ACK_D_GENERAL_ERROR };
                 self.send_fourway_reply(&[0], ack, send_reply);
@@ -781,3 +781,4 @@ impl BlHeli4WaySession {
         }
     }
 }
+
