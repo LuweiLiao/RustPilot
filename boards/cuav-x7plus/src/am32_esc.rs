@@ -38,10 +38,8 @@ pub const EEPROM_OFF_BEEP_VOLUME: usize = 30;
 #[allow(dead_code)]
 pub const EEPROM_OFF_LVC_ENABLE: usize = 36;
 
-/// 480 MHz CPU 下的 19200 bps 精确时钟周期数（`480_000_000 / 19_200 = 25_000`）。
+/// 480 MHz CPU 下的 19200 bps 默认周期数（运行时按 DWT 实测自动标定）。
 const BIT_CYCLES: u32 = 25_000;
-const HALF_BIT_CYCLES: u32 = 12_500;
-const SAMPLE_FIRST_BIT_CYCLES: u32 = 37_500;
 
 /// Cortex-M7 CoreDebug / DWT 寄存器地址。
 const DEMCR_ADDR: usize = 0xE000_EDFC;
@@ -227,64 +225,73 @@ pub fn blheli_crc16(data: &[u8]) -> u16 {
     crc
 }
 
-/// 单线 19200 bps 8N1 发送原始字节序列，发完最后一个停止位半比特后立刻切为上拉输入准备接收。
-fn sw_tx_bytes(mp: MotorPin, bytes: &[u8]) {
+/// 单线 19200 bps 8N1 发送原始字节序列，在末字节停止位中点切为上拉输入准备接收（避免与电调快速应答抢总线）。
+fn sw_tx_bytes(mp: MotorPin, bytes: &[u8], bit_cycles: u32) {
+    let half_bit = bit_cycles / 2;
     pin_mode_output(mp, true);
     let t_idle = cyccnt();
-    spin_until(t_idle, BIT_CYCLES * 2);
+    spin_until(t_idle, bit_cycles * 2);
 
-    for &b in bytes {
+    let last_idx = bytes.len().saturating_sub(1);
+    for (idx, &b) in bytes.iter().enumerate() {
         cortex_m::interrupt::free(|_| {
             let t0 = cyccnt();
             // Start bit (LOW)
             pin_set_level(mp, false);
-            spin_until(t0, BIT_CYCLES);
+            spin_until(t0, bit_cycles);
             // 8 data bits LSB-first
             for bit in 0..8u32 {
                 pin_set_level(mp, ((b >> bit) & 1) != 0);
-                spin_until(t0, BIT_CYCLES * (bit + 2));
+                spin_until(t0, bit_cycles * (bit + 2));
             }
             // Stop bit (HIGH)
             pin_set_level(mp, true);
-            spin_until(t0, BIT_CYCLES * 10);
+            if idx == last_idx {
+                spin_until(t0, bit_cycles * 9 + half_bit);
+                pin_mode_input_pullup(mp);
+            } else {
+                spin_until(t0, bit_cycles * 10);
+            }
         });
     }
-
-    // 对齐 ArduPilot AP_BLHeli：末尾保留半比特余量再切入 RX，防止误采样最后一个停止位边沿。
-    let t_tail = cyccnt();
-    spin_until(t_tail, HALF_BIT_CYCLES);
     pin_mode_input_pullup(mp);
 }
 
 /// 发送带 CRC-16（小端）的 Bootloader 命令或数据块。
-fn sw_tx_with_crc(mp: MotorPin, payload: &[u8]) {
+fn sw_tx_with_crc(mp: MotorPin, payload: &[u8], bit_cycles: u32) {
+    let half_bit = bit_cycles / 2;
     let crc = blheli_crc16(payload);
     let crc_bytes = [crc as u8, (crc >> 8) as u8];
     pin_mode_output(mp, true);
     let t_idle = cyccnt();
-    spin_until(t_idle, BIT_CYCLES * 2);
+    spin_until(t_idle, bit_cycles * 2);
 
-    for &b in payload.iter().chain(crc_bytes.iter()) {
+    let total = payload.len() + 2;
+    for (idx, &b) in payload.iter().chain(crc_bytes.iter()).enumerate() {
         cortex_m::interrupt::free(|_| {
             let t0 = cyccnt();
             pin_set_level(mp, false);
-            spin_until(t0, BIT_CYCLES);
+            spin_until(t0, bit_cycles);
             for bit in 0..8u32 {
                 pin_set_level(mp, ((b >> bit) & 1) != 0);
-                spin_until(t0, BIT_CYCLES * (bit + 2));
+                spin_until(t0, bit_cycles * (bit + 2));
             }
             pin_set_level(mp, true);
-            spin_until(t0, BIT_CYCLES * 10);
+            if idx + 1 == total {
+                spin_until(t0, bit_cycles * 9 + half_bit);
+                pin_mode_input_pullup(mp);
+            } else {
+                spin_until(t0, bit_cycles * 10);
+            }
         });
     }
-
-    let t_tail = cyccnt();
-    spin_until(t_tail, HALF_BIT_CYCLES);
     pin_mode_input_pullup(mp);
 }
 
 /// 单线 19200 bps 8N1 接收指定长度字节，返回实际收到的字节数。
-fn sw_rx_bytes(mp: MotorPin, out: &mut [u8], first_timeout_ms: u32) -> usize {
+fn sw_rx_bytes(mp: MotorPin, out: &mut [u8], first_timeout_ms: u32, bit_cycles: u32) -> usize {
+    let half_bit = bit_cycles / 2;
+    let sample_first = bit_cycles + half_bit;
     pin_mode_input_pullup(mp);
 
     for (idx, slot) in out.iter_mut().enumerate() {
@@ -306,13 +313,13 @@ fn sw_rx_bytes(mp: MotorPin, out: &mut [u8], first_timeout_ms: u32) -> usize {
             let t_start = cyccnt();
             let mut val: u8 = 0;
             for bit in 0..8u32 {
-                spin_until(t_start, SAMPLE_FIRST_BIT_CYCLES + bit * BIT_CYCLES);
+                spin_until(t_start, sample_first + bit * bit_cycles);
                 if pin_read(mp) {
                     val |= 1u8 << bit;
                 }
             }
             // 等至停止位中点（9.5 bit），确保线已回到空闲高电平，避免把 bit7=0 误判成下一字节起始位。
-            spin_until(t_start, BIT_CYCLES * 9 + HALF_BIT_CYCLES);
+            spin_until(t_start, bit_cycles * 9 + half_bit);
             val
         });
         *slot = byte;
@@ -321,49 +328,56 @@ fn sw_rx_bytes(mp: MotorPin, out: &mut [u8], first_timeout_ms: u32) -> usize {
     out.len()
 }
 
-fn bl_get_ack(mp: MotorPin, timeout_ms: u32) -> Option<u8> {
+fn bl_get_ack(mp: MotorPin, timeout_ms: u32, bit_cycles: u32) -> Option<u8> {
     let mut b = [0u8; 1];
-    if sw_rx_bytes(mp, &mut b, timeout_ms) == 1 {
+    if sw_rx_bytes(mp, &mut b, timeout_ms, bit_cycles) == 1 {
         Some(b[0])
     } else {
         None
     }
 }
 
-/// 尝试与单颗 AM32 Bootloader 握手，成功返回 8 字节 `BootInfo`（以 `"471"` 开头）。
-fn bl_connect(mp: MotorPin) -> Result<[u8; 8], &'static str> {
-    sw_tx_bytes(mp, &BOOT_INIT);
+/// 尝试与单颗 AM32 Bootloader 握手，成功返回 8 字节 `BootInfo`（以 `"471"` 开头），
+/// 失败返回 `(错误码, 实际收到字节数, 首4字节原始值)` 便于现场诊断。
+fn bl_connect(mp: MotorPin, bit_cycles: u32) -> Result<[u8; 8], (&'static str, usize, [u8; 4])> {
+    sw_tx_bytes(mp, &BOOT_INIT, bit_cycles);
     let mut reply = [0u8; 9];
-    let n = sw_rx_bytes(mp, &mut reply, 45);
+    let n = sw_rx_bytes(mp, &mut reply, 50, bit_cycles);
+    let preview = [reply[0], reply[1], reply[2], reply[3]];
     if n < 9 {
-        return Err("no reply");
+        return Err(("short", n, preview));
     }
     if &reply[0..3] != b"471" {
-        return Err("bad magic");
+        return Err(("magic", n, preview));
     }
     if reply[8] != BR_SUCCESS {
-        return Err("bad init ack");
+        return Err(("ack", n, preview));
     }
     let mut info = [0u8; 8];
     info.copy_from_slice(&reply[0..8]);
     Ok(info)
 }
 
-fn bl_set_address(mp: MotorPin, addr: u16) -> bool {
+fn bl_set_address(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
     let cmd = [CMD_SET_ADDRESS, 0x00, (addr >> 8) as u8, (addr & 0xFF) as u8];
-    sw_tx_with_crc(mp, &cmd);
-    bl_get_ack(mp, 40) == Some(BR_SUCCESS)
+    sw_tx_with_crc(mp, &cmd, bit_cycles);
+    bl_get_ack(mp, 40, bit_cycles) == Some(BR_SUCCESS)
 }
 
-fn bl_read_flash(mp: MotorPin, addr: u16, out: &mut [u8; AM32_EEPROM_LEN]) -> bool {
-    if !bl_set_address(mp, addr) {
+fn bl_read_flash(
+    mp: MotorPin,
+    addr: u16,
+    out: &mut [u8; AM32_EEPROM_LEN],
+    bit_cycles: u32,
+) -> bool {
+    if !bl_set_address(mp, addr, bit_cycles) {
         return false;
     }
     let cmd = [CMD_READ_FLASH_SIL, AM32_EEPROM_LEN as u8];
-    sw_tx_with_crc(mp, &cmd);
+    sw_tx_with_crc(mp, &cmd, bit_cycles);
 
     let mut raw = [0u8; AM32_EEPROM_LEN + 3];
-    let n = sw_rx_bytes(mp, &mut raw, 80);
+    let n = sw_rx_bytes(mp, &mut raw, 80, bit_cycles);
     if n != raw.len() {
         return false;
     }
@@ -379,8 +393,13 @@ fn bl_read_flash(mp: MotorPin, addr: u16, out: &mut [u8; AM32_EEPROM_LEN]) -> bo
     true
 }
 
-fn bl_write_flash(mp: MotorPin, addr: u16, data: &[u8; AM32_EEPROM_LEN]) -> bool {
-    if !bl_set_address(mp, addr) {
+fn bl_write_flash(
+    mp: MotorPin,
+    addr: u16,
+    data: &[u8; AM32_EEPROM_LEN],
+    bit_cycles: u32,
+) -> bool {
+    if !bl_set_address(mp, addr, bit_cycles) {
         return false;
     }
     let set_buf = [
@@ -389,36 +408,35 @@ fn bl_write_flash(mp: MotorPin, addr: u16, data: &[u8; AM32_EEPROM_LEN]) -> bool
         (AM32_EEPROM_LEN >> 8) as u8,
         (AM32_EEPROM_LEN & 0xFF) as u8,
     ];
-    sw_tx_with_crc(mp, &set_buf);
-    // AM32/BLHeli Bootloader 对 CMD_SET_BUFFER 通常无即时 ACK（或返回 BR_SUCCESS），遵循 AP_BLHeli 5ms 窗口。
-    if let Some(ack) = bl_get_ack(mp, 5) {
+    sw_tx_with_crc(mp, &set_buf, bit_cycles);
+    if let Some(ack) = bl_get_ack(mp, 5, bit_cycles) {
         if ack != BR_SUCCESS {
             return false;
         }
     }
 
-    sw_tx_with_crc(mp, data);
-    if bl_get_ack(mp, 80) != Some(BR_SUCCESS) {
+    sw_tx_with_crc(mp, data, bit_cycles);
+    if bl_get_ack(mp, 80, bit_cycles) != Some(BR_SUCCESS) {
         return false;
     }
 
     let prog = [CMD_PROG_FLASH, 0x01];
-    sw_tx_with_crc(mp, &prog);
-    bl_get_ack(mp, 500) == Some(BR_SUCCESS)
+    sw_tx_with_crc(mp, &prog, bit_cycles);
+    bl_get_ack(mp, 500, bit_cycles) == Some(BR_SUCCESS)
 }
 
-fn bl_erase_page(mp: MotorPin, addr: u16) -> bool {
-    if !bl_set_address(mp, addr) {
+fn bl_erase_page(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
+    if !bl_set_address(mp, addr, bit_cycles) {
         return false;
     }
     let erase = [CMD_ERASE_FLASH, 0x01];
-    sw_tx_with_crc(mp, &erase);
-    bl_get_ack(mp, 2500) == Some(BR_SUCCESS)
+    sw_tx_with_crc(mp, &erase, bit_cycles);
+    bl_get_ack(mp, 2500, bit_cycles) == Some(BR_SUCCESS)
 }
 
-fn bl_exit_bootloader(mp: MotorPin) {
+fn bl_exit_bootloader(mp: MotorPin, bit_cycles: u32) {
     let run = [CMD_RUN, 0x00];
-    sw_tx_with_crc(mp, &run);
+    sw_tx_with_crc(mp, &run, bit_cycles);
 }
 
 #[inline]
@@ -433,6 +451,7 @@ fn is_valid_am32_eeprom(buf: &[u8; AM32_EEPROM_LEN]) -> bool {
 fn read_verified_eeprom(
     mp: MotorPin,
     boot_info: &[u8; 8],
+    bit_cycles: u32,
 ) -> Option<(u16, [u8; AM32_EEPROM_LEN])> {
     let candidates: &[u16] = match boot_info[4] {
         0x1F => &[0x7C00],
@@ -442,7 +461,7 @@ fn read_verified_eeprom(
     };
     let mut eeprom = [0u8; AM32_EEPROM_LEN];
     for &addr in candidates {
-        if bl_read_flash(mp, addr, &mut eeprom) && is_valid_am32_eeprom(&eeprom) {
+        if bl_read_flash(mp, addr, &mut eeprom, bit_cycles) && is_valid_am32_eeprom(&eeprom) {
             return Some((addr, eeprom));
         }
     }
@@ -483,6 +502,24 @@ where
         return;
     }
 
+    // 实测 DWT CYCCNT 主频并自动标定 19200 bps 周期数，同时确认 DWT 已解锁计数
+    let t0_us = Instant::now().as_micros();
+    let c0 = cyccnt();
+    Timer::after_millis(10).await;
+    let dc = cyccnt().wrapping_sub(c0);
+    let dt_us = Instant::now().as_micros().saturating_sub(t0_us).max(1);
+    let cpu_mhz = ((dc as u64) / dt_us) as u32;
+    let bit_cycles = if (100..=600).contains(&cpu_mhz) {
+        ((dc as u64) * 1_000_000 / (dt_us * 19_200)) as u32
+    } else {
+        BIT_CYCLES
+    };
+    {
+        let mut diag: String<64> = String::new();
+        let _ = write!(diag, "AM32 diag: cpu={}MHz bit_cyc={}", cpu_mhz, bit_cycles);
+        report(6, diag.as_str());
+    }
+
     // 2. 保存 PH10/PH11/PH12/PI0 原始 GPIO 配置；选中电机拉高进 Bootloader，未选中拉低保持主程序
     let saved_pins = save_all_pins();
     for (idx, &mp) in MOTOR_PINS.iter().enumerate() {
@@ -490,9 +527,8 @@ where
         pin_mode_output(mp, selected);
     }
 
-    // AM32 收到 DShot0 处于 armed 状态时 0.5 s 超时重启，disarmed 状态 2.0 s 超时重启；
-    // 静默拉高 2300 ms 确保所有选中电调均已可靠重启进入 Bootloader，避免过早发串口脉冲重置 signaltimeout。
-    Timer::after_millis(2300).await;
+    // 先等待 650 ms（覆盖 armed 0.5 s 超时重启），若未响应再跨过 2.0 s（disarmed 超时重启）重试
+    Timer::after_millis(650).await;
 
     for (idx, &mp) in MOTOR_PINS.iter().enumerate() {
         if (motor_mask & (1u8 << idx)) == 0 {
@@ -501,32 +537,46 @@ where
         let m_num = idx + 1;
 
         let mut boot_info: Option<[u8; 8]> = None;
-        let mut last_err = "timeout";
-        for attempt in 0..5u8 {
-            match bl_connect(mp) {
+        let mut last_err: (&'static str, usize, [u8; 4]) = ("none", 0, [0; 4]);
+        let wait_schedule_ms: [u64; 6] = [0, 150, 250, 1100, 300, 300];
+        for &wait_ms in &wait_schedule_ms {
+            if wait_ms > 0 {
+                pin_mode_output(mp, true);
+                Timer::after_millis(wait_ms).await;
+            }
+            match bl_connect(mp, bit_cycles) {
                 Ok(info) => {
                     boot_info = Some(info);
                     break;
                 }
                 Err(e) => {
                     last_err = e;
-                    pin_mode_output(mp, true);
-                    if attempt < 4 {
-                        Timer::after_millis(120).await;
-                    }
                 }
             }
         }
 
         let Some(info) = boot_info else {
+            pin_mode_input_pullup(mp);
+            let idle_lvl = u8::from(pin_read(mp));
             let mut line: String<64> = String::new();
-            let _ = write!(line, "AM32 M{}: connect failed ({})", m_num, last_err);
+            let _ = write!(
+                line,
+                "AM32 M{}: fail({} n={} pin={} {:02x}{:02x}{:02x}{:02x})",
+                m_num,
+                last_err.0,
+                last_err.1,
+                idle_lvl,
+                last_err.2[0],
+                last_err.2[1],
+                last_err.2[2],
+                last_err.2[3]
+            );
             report(4, line.as_str());
             pin_mode_output(mp, false);
             continue;
         };
 
-        let Some((eeprom_addr, mut eeprom)) = read_verified_eeprom(mp, &info) else {
+        let Some((eeprom_addr, mut eeprom)) = read_verified_eeprom(mp, &info, bit_cycles) else {
             let mut line: String<64> = String::new();
             let _ = write!(
                 line,
@@ -534,7 +584,7 @@ where
                 m_num, info[3], info[4], info[5], info[6]
             );
             report(4, line.as_str());
-            bl_exit_bootloader(mp);
+            bl_exit_bootloader(mp, bit_cycles);
             Timer::after_millis(10).await;
             pin_mode_output(mp, false);
             continue;
@@ -578,7 +628,7 @@ where
                     let mut line: String<64> = String::new();
                     let _ = write!(line, "AM32 M{}: rejected offset {}", m_num, off);
                     report(4, line.as_str());
-                    bl_exit_bootloader(mp);
+                    bl_exit_bootloader(mp, bit_cycles);
                     Timer::after_millis(10).await;
                     pin_mode_output(mp, false);
                     continue;
@@ -600,15 +650,13 @@ where
                 } else {
                     eeprom[off] = new_val;
                     let mut readback = [0u8; AM32_EEPROM_LEN];
-                    // 先直接按 AM32 Bootloader 的 save_flash_nolib 路径写整页 EEPROM 并读回校验；
-                    // 若该 Bootloader 版本未自动擦页，再补显式 CMD_ERASE_FLASH + 重写 + 校验。
-                    let first_ok = bl_write_flash(mp, eeprom_addr, &eeprom)
-                        && bl_read_flash(mp, eeprom_addr, &mut readback)
+                    let first_ok = bl_write_flash(mp, eeprom_addr, &eeprom, bit_cycles)
+                        && bl_read_flash(mp, eeprom_addr, &mut readback, bit_cycles)
                         && readback == eeprom;
                     let verified = first_ok
-                        || (bl_erase_page(mp, eeprom_addr)
-                            && bl_write_flash(mp, eeprom_addr, &eeprom)
-                            && bl_read_flash(mp, eeprom_addr, &mut readback)
+                        || (bl_erase_page(mp, eeprom_addr, bit_cycles)
+                            && bl_write_flash(mp, eeprom_addr, &eeprom, bit_cycles)
+                            && bl_read_flash(mp, eeprom_addr, &mut readback, bit_cycles)
                             && readback == eeprom);
 
                     let mut line: String<64> = String::new();
@@ -632,7 +680,7 @@ where
         }
 
         // 当前电调读写完毕立刻跳回 AM32 主程序并拉低引脚，防止等待超时
-        bl_exit_bootloader(mp);
+        bl_exit_bootloader(mp, bit_cycles);
         Timer::after_millis(10).await;
         pin_mode_output(mp, false);
     }
