@@ -1875,10 +1875,14 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
     ParamMeta { ap_name: "SERIAL4_PROTOCOL", group: "SERIAL", description: "OSD (USART6) protocol (33=MSP DisplayPort)", ap_units: "", min: -1.0, max: 50.0, default_ap: 33.0, scale_to_si: 1.0 },
     ParamMeta { ap_name: "SERIAL5_PROTOCOL", group: "SERIAL", description: "RCIN (UART8/PB4) protocol (23=RCIN)", ap_units: "", min: -1.0, max: 50.0, default_ap: 23.0, scale_to_si: 1.0 },
     ParamMeta { ap_name: "OSD_TYPE", group: "OSD", description: "OSD backend type (5=MSP DisplayPort)", ap_units: "", min: 0.0, max: 5.0, default_ap: 5.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC5_OPTION", group: "RC", description: "Auxiliary switch option for RC5", ap_units: "", min: 0.0, max: 153.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC6_OPTION", group: "RC", description: "Auxiliary switch option for RC6", ap_units: "", min: 0.0, max: 153.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC7_OPTION", group: "RC", description: "Auxiliary switch option for RC7", ap_units: "", min: 0.0, max: 153.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC8_OPTION", group: "RC", description: "Auxiliary switch option for RC8", ap_units: "", min: 0.0, max: 153.0, default_ap: 0.0, scale_to_si: 1.0 },
 ];
 
-/// 编译期校验参数表条目数恒为 248
-const _: () = assert!(PARAM_TABLE.len() == 248);
+/// 编译期校验参数表条目数恒为 252
+const _: () = assert!(PARAM_TABLE.len() == 252);
 
 /// 参数访问错误
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2129,6 +2133,10 @@ impl CoreParams {
             245 => self.serial4_protocol as f32,
             246 => self.serial5_protocol as f32,
             247 => self.osd_type as f32,
+            248 => self.rc5_option as f32,
+            249 => self.rc6_option as f32,
+            250 => self.rc7_option as f32,
+            251 => self.rc8_option as f32,
             _ => return None,
         };
         Some((meta, meta.si_to_ap(si)))
@@ -2344,6 +2352,10 @@ impl CoreParams {
             245 => self.serial4_protocol = si as i8,
             246 => self.serial5_protocol = si as i8,
             247 => self.osd_type = si as u8,
+            248 => self.rc5_option = si as u16,
+            249 => self.rc6_option = si as u16,
+            250 => self.rc7_option = si as u16,
+            251 => self.rc8_option = si as u16,
             _ => return Err(ParamError::NotFound),
         }
         Ok(idx)
@@ -2390,9 +2402,9 @@ mod tests {
     }
 
     #[test]
-    fn param_table_has_exact_248_unique_entries_and_preserves_first_86() {
-        assert_eq!(CoreParams::param_count(), 248);
-        assert_eq!(PARAM_TABLE.len(), 248);
+    fn param_table_has_exact_252_unique_entries_and_preserves_first_86() {
+        assert_eq!(CoreParams::param_count(), 252);
+        assert_eq!(PARAM_TABLE.len(), 252);
 
         let expected_first_64 = [
             "ATC_RAT_RLL_P",
@@ -2503,6 +2515,19 @@ mod tests {
                 assert_ne!(a.ap_name, b.ap_name, "duplicate param at {i} and {j}");
             }
         }
+    }
+
+    #[test]
+    fn rc_auxiliary_options_roundtrip() {
+        let mut p = CoreParams::const_default();
+        for (name, value) in [("RC5_OPTION", 31.0), ("RC6_OPTION", 32.0), ("RC7_OPTION", 41.0), ("RC8_OPTION", 153.0)] {
+            let idx = p.set_ap_by_name(name, value).unwrap();
+            assert_eq!(p.get_ap_by_index(idx).unwrap().1, value);
+        }
+        assert_eq!(p.rc5_option, RC_OPTION_MOTOR_ESTOP);
+        assert_eq!(p.rc6_option, RC_OPTION_MOTOR_INTERLOCK);
+        assert_eq!(p.rc7_option, RC_OPTION_ARM_DISARM);
+        assert_eq!(p.rc8_option, RC_OPTION_ARM_DISARM_AIRMODE);
     }
 
     #[test]

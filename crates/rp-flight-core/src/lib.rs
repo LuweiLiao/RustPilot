@@ -192,11 +192,16 @@ impl SafetyOutputStage<Disarmed> {
         let fail = |s| Err((self, PreArmFailure(s)));
         if enabled(prearm_bits::SAFETY) && !checks.safety_switch_disengaged { return fail("PreArm: safety switch engaged"); }
         if checks.emergency_stop { return fail("PreArm: emergency stop active"); }
-        if enabled(prearm_bits::INS) && (!checks.gyro_calibrated || !checks.accel_calibrated || !checks.imu_healthy || !checks.imu_agreeing || !state.attitude_healthy) { return fail("PreArm: IMU calibration or health failure"); }
+        if enabled(prearm_bits::INS) {
+            if !checks.gyro_calibrated || !checks.accel_calibrated || !checks.imu_healthy || !checks.imu_agreeing || !state.attitude_healthy { return fail("PreArm: IMU calibration or health failure"); }
+            let rpy = state.att_b2n.to_euler();
+            let max_tilt = 20.0_f32.to_radians();
+            if rpy.roll.abs() > max_tilt || rpy.pitch.abs() > max_tilt { return fail("PreArm: vehicle leaning"); }
+        }
         if enabled(prearm_bits::BARO) && !checks.baro_healthy { return fail("PreArm: barometer unhealthy"); }
         if enabled(prearm_bits::COMPASS) && params.compass_enable && !checks.compass_healthy { return fail("PreArm: compass unhealthy"); }
         if enabled(prearm_bits::VOLTAGE) && !(4.3..=5.5).contains(&checks.board_5v) { return fail("PreArm: board 5V rail out of range"); }
-        if params.batt_monitor != 0 && (!battery.healthy || battery.voltage_v < params.batt_arm_volt.max(params.batt_low_volt)) { return fail("PreArm: battery unhealthy or voltage low"); }
+        if enabled(prearm_bits::VOLTAGE) && params.batt_monitor != 0 && (!battery.healthy || battery.voltage_v < params.batt_arm_volt.max(params.batt_low_volt)) { return fail("PreArm: battery unhealthy or voltage low"); }
         if enabled(prearm_bits::RC) && (!checks.rc_present || rc.failsafe || rc.throttle >= 0.08 || !checks.rc_calibrated) { return fail("PreArm: RC unavailable, failsafe, throttle high, or calibration invalid"); }
         if checks.position_required && !state.position_healthy { return fail("PreArm: position estimate unhealthy"); }
         Ok(SafetyOutputStage { _state: PhantomData })
@@ -304,6 +309,7 @@ impl FailsafeArbiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rp_math::{EulerRpy, Quat};
 
     #[test]
     fn arming_gate_blocks_high_throttle_and_low_battery() {
@@ -358,5 +364,30 @@ mod tests {
         assert!(cmd.armed);
         assert_eq!(cmd.pwm_us[0], 1500);
         assert_eq!(cmd.pwm_us[3], 1250);
+    }
+
+    #[test]
+    fn checked_prearm_rejects_lean_and_unhealthy_battery() {
+        let state = VehicleState { attitude_healthy: true, att_b2n: Quat::from_euler(EulerRpy { roll: 25.0_f32.to_radians(), pitch: 0.0, yaw: 0.0 }), ..Default::default() };
+        let battery = BatteryStatus { voltage_v: 24.0, healthy: true, ..Default::default() };
+        let rc = RcInput::default();
+        let params = CoreParams::default();
+        let checks = PreArmChecks::default();
+        let err = SafetyOutputStage::new_disarmed().try_arm_checked(&state, &battery, &rc, &params, &checks).unwrap_err();
+        assert_eq!(err.1.reason(), "PreArm: vehicle leaning");
+
+        let level = VehicleState { attitude_healthy: true, ..Default::default() };
+        let bad_battery = BatteryStatus { voltage_v: 24.0, healthy: false, ..Default::default() };
+        let err = SafetyOutputStage::new_disarmed().try_arm_checked(&level, &bad_battery, &rc, &params, &checks).unwrap_err();
+        assert_eq!(err.1.reason(), "PreArm: battery unhealthy or voltage low");
+    }
+
+    #[test]
+    fn checked_prearm_arming_check_zero_allows_bench_battery_bypass() {
+        let state = VehicleState { attitude_healthy: true, ..Default::default() };
+        let battery = BatteryStatus { voltage_v: 0.0, healthy: false, ..Default::default() };
+        let rc = RcInput { throttle: 0.5, failsafe: true, ..Default::default() };
+        let checks = PreArmChecks { arming_check: 0, ..PreArmChecks::default() };
+        assert!(SafetyOutputStage::new_disarmed().try_arm_checked(&state, &battery, &rc, &CoreParams::default(), &checks).is_ok());
     }
 }
