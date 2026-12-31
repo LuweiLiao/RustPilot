@@ -9,6 +9,7 @@
 
 pub mod esc_4way;
 pub mod flight_kernel;
+pub mod gcs;
 pub mod rc;
 pub mod state;
 
