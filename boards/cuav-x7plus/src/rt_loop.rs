@@ -1894,10 +1894,20 @@ pub async fn p1_fast_control_task(
         // 7. 4 kHz Type-State 安全状态机 + 级联姿态/角速率 PID + 11 机型分配 + DO_MOTOR_TEST
         let ctrl_in = read_control_input();
         let safety_engaged = safety_buzzer::is_safety_engaged();
-        if matches!(arm_stage, ArmStage::Armed(_))
-            && (ctrl_in.rc.throttle > 0.25 || last_anchor.setpoint.collective_thrust > 0.25)
-        {
-            on_ground = false;
+        if matches!(arm_stage, ArmStage::Armed(_)) {
+            let manual_thr_mode = matches!(
+                last_anchor.mode,
+                FlightMode::Stabilize | FlightMode::Acro | FlightMode::Manual | FlightMode::Sport | FlightMode::Drift | FlightMode::AutoTune
+            );
+            if manual_thr_mode {
+                // 对齐 ArduPilot Copter 默认 Stabilize 逻辑：油门拉到底（< 5%）即回地面怠速并清积分，
+                // 避免接地或打左下角 1.5s 上锁时电机飙满油门；推油门 >= 5% 立即启用完整三轴自稳。
+                on_ground = ctrl_in.rc.throttle < 0.05;
+            } else if last_anchor.setpoint.collective_thrust < 0.05 {
+                on_ground = true;
+            } else if ctrl_in.rc.throttle > 0.25 || last_anchor.setpoint.collective_thrust > 0.25 {
+                on_ground = false;
+            }
         }
         let bipolar_mask = dtcm.allocator.bipolar_servo_mask();
         let (next_stage, act_cmd) = match arm_stage {
