@@ -252,8 +252,8 @@ static AM32_PARAM_BUSY: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "renode-sim"))]
 static USB_4WAY_MUTE_MAVLINK: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "renode-sim"))]
-static USB_4WAY_SESSION: Mutex<CriticalSectionRawMutex, esc_4way_task::BlHeli4WaySession> =
-    Mutex::new(esc_4way_task::BlHeli4WaySession::new());
+static USB_4WAY_SESSION: Mutex<CriticalSectionRawMutex, esc_4way_task::X7Esc4WaySession> =
+    Mutex::new(esc_4way_task::X7Esc4WaySession::new());
 
 /// GCS 侧航点镜像与上传事务状态（支持完整 MISSION_COUNT / REQUEST_INT / ITEM_INT 握手）
 struct GcsMissionState {
@@ -4612,6 +4612,7 @@ async fn main(spawner: Spawner) {
 
     core::future::pending::<()>().await;
 }
+
 
 
 
