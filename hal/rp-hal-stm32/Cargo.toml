@@ -4,8 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+stm32h743 = ["dep:cortex-m", "dep:embassy-stm32", "dep:embassy-sync", "dep:embassy-time", "dep:heapless"]
+
 [dependencies]
 rp-pal.workspace = true
+rp-bus.workspace = true
+rp-drivers.workspace = true
+rp-params.workspace = true
+rp-logger.workspace = true
+cortex-m = { version = "0.7.10", optional = true, features = ["inline-asm", "critical-section-single-core"] }
+embassy-stm32 = { version = "0.6.0", optional = true, features = ["stm32h743bi", "time-driver-tim2", "exti", "unstable-pac"] }
+embassy-sync = { version = "0.8.0", optional = true }
+embassy-time = { version = "0.5.2", optional = true, features = ["tick-hz-1_000_000"] }
+heapless = { version = "0.8", optional = true }
 
 [lints]
 workspace = true
