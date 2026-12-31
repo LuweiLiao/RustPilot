@@ -1,0 +1,34 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo run --bin arch-guard
+      - run: cargo run --bin board-gen -- boards
+  arm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+          targets: thumbv7em-none-eabihf
+      - run: cargo clippy -p rp-hal-stm32 --target thumbv7em-none-eabihf --features stm32h743 -- -D warnings
+      - working-directory: boards/cuav-x7plus
+        run: cargo clippy -- -D warnings
+      - working-directory: boards/cuav-x7plus
+        run: cargo clippy --features renode-sim -- -D warnings
+      - working-directory: boards/cuav-x7plus
+        run: cargo build --release
+      - working-directory: boards/cuav-x7plus
+        run: cargo build --release --features renode-sim

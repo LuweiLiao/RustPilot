@@ -26,6 +26,7 @@ members = [
     "tools/board-gen",
     "tools/param-meta-gen",
     "tools/replay-bench",
+    "tools/arch-guard",
 ]
 
 [workspace.package]
@@ -68,5 +69,4 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = true
-
 
