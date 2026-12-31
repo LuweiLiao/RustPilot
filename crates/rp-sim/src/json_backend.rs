@@ -312,8 +312,7 @@ impl JsonPhysicsClient {
                 Ok(self.last_state)
             }
             Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut =>
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 Ok(self.last_state)
             }
@@ -367,8 +366,7 @@ impl StandalonePhysicsServer {
         let (n, src) = match self.socket.recv_from(&mut buf) {
             Ok(v) => v,
             Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut =>
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 return Ok(false);
             }
@@ -460,9 +458,7 @@ pub fn fdm_to_imu_sample(st: &JsonFdmState, now: TimestampUs) -> rp_bus::ImuSamp
 }
 
 /// 将 `JsonFdmState` 转换为导航系 NED 速度与姿态四元数
-pub fn fdm_to_truth_att_vel(
-    st: &JsonFdmState,
-) -> (Quat<BodyFrd, WorldNed>, Vec3<WorldNed, Mps>) {
+pub fn fdm_to_truth_att_vel(st: &JsonFdmState) -> (Quat<BodyFrd, WorldNed>, Vec3<WorldNed, Mps>) {
     let q = Quat::from_euler(EulerRpy {
         roll: st.att_rpy_rad[0],
         pitch: st.att_rpy_rad[1],
@@ -491,7 +487,10 @@ mod tests {
         assert_eq!(bytes[0], 0x1A);
         assert_eq!(bytes[1], 0x48);
         assert_eq!(u16::from_le_bytes([bytes[2], bytes[3]]), 400);
-        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 42);
+        assert_eq!(
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            42
+        );
         assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 1520);
 
         let decoded = ServoPacket16::from_bytes(&bytes).expect("decode valid 40B servo packet");
