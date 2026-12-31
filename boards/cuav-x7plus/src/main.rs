@@ -16,7 +16,7 @@
 #[cfg(not(feature = "renode-sim"))]
 mod am32_esc { pub use rp_hal_stm32::am32_onewire::*; }
 #[cfg(not(feature = "renode-sim"))]
-mod blheli_4way;
+mod esc_4way_task;
 mod dshot_dma { pub use rp_hal_stm32::dshot_dma::*; pub type X7DShotOutputs<'d> = Stm32DShotTim5<'d>; }
 #[allow(dead_code)]
 mod fram { pub use rp_hal_stm32::fram::*; }
@@ -252,8 +252,8 @@ static AM32_PARAM_BUSY: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "renode-sim"))]
 static USB_4WAY_MUTE_MAVLINK: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "renode-sim"))]
-static USB_4WAY_SESSION: Mutex<CriticalSectionRawMutex, blheli_4way::BlHeli4WaySession> =
-    Mutex::new(blheli_4way::BlHeli4WaySession::new());
+static USB_4WAY_SESSION: Mutex<CriticalSectionRawMutex, esc_4way_task::X7Esc4WaySession> =
+    Mutex::new(esc_4way_task::X7Esc4WaySession::new());
 
 /// GCS 侧航点镜像与上传事务状态（支持完整 MISSION_COUNT / REQUEST_INT / ITEM_INT 握手）
 struct GcsMissionState {
@@ -486,8 +486,8 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
 }
 
 fn send_autopilot_version(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
-    let mut ver = AutopilotVersion::rustpilot(4, 6, 0, 0x1209, 0x5740, stm32_uid_u64())
-        .with_board_and_uid2(devid::AP_HW_CUAV_X7_PRO, read_stm32_uid_words());
+    let mut ver = AutopilotVersion::rustpilot(4, 6, 0, 0x1209, 0x5740, rp_hal_stm32::boot::stm32_uid_u64())
+        .with_board_and_uid2(devid::AP_HW_CUAV_X7_PRO, rp_hal_stm32::boot::read_stm32_uid_words());
     ver.flight_custom_version = *b"rp-v1.00";
     let mut buf = [0u8; 280];
     if let Some(n) = encode_autopilot_version(sys_id, 1, *seq, &ver, &mut buf) {
@@ -614,120 +614,12 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
     loop { cortex_m::asm::wfi(); }
 }
 
-/// STM32H743 IWDG1, 32 kHz LSI, PR=5 (/128) and RLR=750 give a roughly 3 s
-/// reset window. Raw register access keeps this helper usable before Embassy
-/// peripheral ownership is transferred to async tasks.
-#[cfg(not(feature = "renode-sim"))]
-pub fn kick_iwdg() {
-    unsafe { core::ptr::write_volatile(0x5800_4800 as *mut u32, 0xAAAA); }
-}
-
-#[cfg(not(feature = "renode-sim"))]
-fn init_iwdg() {
-    unsafe {
-        core::ptr::write_volatile(0x5800_4800 as *mut u32, 0xCCCC);
-        core::ptr::write_volatile(0x5800_4800 as *mut u32, 0x5555);
-        core::ptr::write_volatile(0x5800_4804 as *mut u32, 5);
-        core::ptr::write_volatile(0x5800_4808 as *mut u32, 750);
-        for _ in 0..100_000 {
-            if core::ptr::read_volatile(0x5800_480C as *const u32) == 0 { break; }
-            core::hint::spin_loop();
-        }
-        core::ptr::write_volatile(0x5800_4800 as *mut u32, 0xAAAA);
-    }
-}
-
 // ============================================================================
 // 基础硬件辅助函数（启动自检与 SPI2 复用）
 // ============================================================================
 
 fn uart_print(uart: &mut Uart<'_, embassy_stm32::mode::Blocking>, s: &str) {
     let _ = uart.blocking_write(s.as_bytes());
-}
-
-fn spi_read_reg<M: embassy_stm32::mode::Mode>(
-    spi: &mut Spi<'_, M, embassy_stm32::spi::mode::Master>,
-    cs: &mut Output<'_>,
-    reg: u8,
-) -> u8 {
-    let mut buf = [reg | 0x80, 0x00];
-    cs.set_low();
-    let _ = spi.blocking_transfer_in_place(&mut buf);
-    cs.set_high();
-    buf[1]
-}
-
-fn spi_write_reg<M: embassy_stm32::mode::Mode>(
-    spi: &mut Spi<'_, M, embassy_stm32::spi::mode::Master>,
-    cs: &mut Output<'_>,
-    reg: u8,
-    val: u8,
-) {
-    let buf = [reg & 0x7F, val];
-    cs.set_low();
-    let _ = spi.blocking_write(&buf);
-    cs.set_high();
-}
-
-fn spi_read_burst_local<M: embassy_stm32::mode::Mode>(
-    spi: &mut Spi<'_, M, embassy_stm32::spi::mode::Master>,
-    cs: &mut Output<'_>,
-    start_reg: u8,
-    buf: &mut [u8],
-) {
-    buf[0] = start_reg | 0x80;
-    for b in &mut buf[1..] {
-        *b = 0x00;
-    }
-    cs.set_low();
-    let _ = spi.blocking_transfer_in_place(buf);
-    cs.set_high();
-}
-
-fn probe_ms5611_prom<M: embassy_stm32::mode::Mode>(
-    spi: &mut Spi<'_, M, embassy_stm32::spi::mode::Master>,
-    cs: &mut Output<'_>,
-) -> [u16; 8] {
-    cs.set_low();
-    let _ = spi.blocking_write(&[rp_drivers::ms5611::CMD_RESET]);
-    cs.set_high();
-    cortex_m::asm::delay(2_400_000);
-    let mut prom = [0u16; 8];
-    for (idx, slot) in prom.iter_mut().enumerate() {
-        let mut buf = [rp_drivers::ms5611::CMD_PROM_BASE + (idx as u8) * 2, 0, 0];
-        cs.set_low();
-        let _ = spi.blocking_transfer_in_place(&mut buf);
-        cs.set_high();
-        *slot = u16::from_be_bytes([buf[1], buf[2]]);
-    }
-    prom
-}
-
-fn read_stm32_uid_words() -> (u32, u32, u32) {
-    const UID_BASE: usize = 0x1FF1_E800;
-    unsafe {
-        (
-            core::ptr::read_volatile(UID_BASE as *const u32),
-            core::ptr::read_volatile((UID_BASE + 4) as *const u32),
-            core::ptr::read_volatile((UID_BASE + 8) as *const u32),
-        )
-    }
-}
-
-fn format_stm32_uid(out: &mut String<32>) {
-    let (w0, w1, w2) = read_stm32_uid_words();
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for word in [w0, w1, w2] {
-        for shift in (0..8).rev() {
-            let nibble = ((word >> (shift * 4)) & 0xF) as usize;
-            let _ = out.push(HEX[nibble] as char);
-        }
-    }
-}
-
-fn stm32_uid_u64() -> u64 {
-    let (w0, w1, _) = read_stm32_uid_words();
-    ((w1 as u64) << 32) | (w0 as u64)
 }
 
 async fn write_usb_frame(
@@ -842,9 +734,9 @@ async fn fram_and_spi2_mag_task(
                     if let Some(cs_rm) = spi2_rm3100_cs.as_mut() {
                         let spi = fram_dev.spi_mut();
                         let _ = spi.set_config(&cfg_1m);
-                        let st = spi_read_reg(spi, cs_rm, rm3100::REG_STATUS);
+                        let st = rp_hal_stm32::boot::spi_read_reg(spi, cs_rm, rm3100::REG_STATUS);
                         if (st & rm3100::STATUS_DRDY_BIT) != 0 {
-                            spi_read_burst_local(spi, cs_rm, rm3100::REG_MX2, &mut mag10);
+                            rp_hal_stm32::boot::spi_read_burst(spi, cs_rm, rm3100::REG_MX2, &mut mag10);
                             let raw9: &[u8; 9] = mag10[1..10].try_into().unwrap();
                             let ut = rm3100::parse_raw_9_ut(
                                 raw9,
@@ -3943,21 +3835,21 @@ async fn main(spawner: Spawner) {
     spi4_cfg.frequency = Hertz(1_000_000);
     let mut spi4 = Spi::new_blocking(p.SPI4, p.PE2, p.PE6, p.PE13, spi4_cfg);
 
-    let icm42688_id = spi_read_reg(&mut spi4, &mut cs_icm42688, icm42688p::REG_WHO_AM_I);
+    let icm42688_id = rp_hal_stm32::boot::spi_read_reg(&mut spi4, &mut cs_icm42688, icm42688p::REG_WHO_AM_I);
     let icm42688_ok = icm42688_id == icm42688p::WHO_AM_I_EXPECTED;
     if icm42688_ok {
         for cmd in icm42688p::INIT_SEQ_1KHZ {
-            spi_write_reg(&mut spi4, &mut cs_icm42688, cmd.reg, cmd.val);
+            rp_hal_stm32::boot::spi_write_reg(&mut spi4, &mut cs_icm42688, cmd.reg, cmd.val);
         }
     }
 
-    let ms5611_raw = probe_ms5611_prom(&mut spi4, &mut cs_ms5611_imu);
+    let ms5611_raw = rp_hal_stm32::boot::probe_ms5611_prom(&mut spi4, &mut cs_ms5611_imu);
     let baro_prom = Ms5611Prom::from_raw(ms5611_raw);
     let baro_ok = baro_prom.verify_crc4();
 
     // 3. 构造标准 248 参数与真实 SPI4 24-bit 传感器 HWID，关闭硬件安全开关并注入健康仿真供电与中立 RC
     let mut boot_params = CoreParams::const_default();
-    let uid_words = read_stm32_uid_words();
+    let uid_words = rp_hal_stm32::boot::read_stm32_uid_words();
     boot_params.brd_type = devid::AP_HW_CUAV_X7_PRO;
     boot_params.brd_serial_num = uid_words.0 & 0x00FF_FFFF;
     boot_params.stat_bootcnt = 1;
@@ -4168,7 +4060,7 @@ async fn main(spawner: Spawner) {
 
     let p = embassy_stm32::init(config);
     #[cfg(not(feature = "renode-sim"))]
-    init_iwdg();
+    rp_hal_stm32::boot::init_iwdg();
     #[cfg(not(feature = "renode-sim"))]
     spawner.spawn(periph::imu_heater_task(Output::new(p.PA8, Level::Low, Speed::Low)).unwrap());
 
@@ -4208,7 +4100,7 @@ async fn main(spawner: Spawner) {
     let mut dbg_uart = Uart::new_blocking(p.UART7, p.PF6, p.PE8, uart_cfg).unwrap();
 
     let mut uid_str: String<32> = String::new();
-    format_stm32_uid(&mut uid_str);
+    rp_hal_stm32::boot::format_stm32_uid(&mut uid_str);
     uart_print(
         &mut dbg_uart,
         "\r\n=== RustPilot v1.0.0 | CUAV X7+ (Euler-Free SO3/SE3 + 248 Params) ===\r\n",
@@ -4323,54 +4215,54 @@ async fn main(spawner: Spawner) {
     };
 
     // 9. 三冗余 IMU（4 kHz ICM-42688-P + 8 kHz 陀螺 ICM-20689）+ 双 MS5611 + SPI1/SPI2 RM3100 + I2C3
-    let icm42688_id = spi_read_reg(&mut spi4, &mut cs_icm42688, icm42688p::REG_WHO_AM_I);
+    let icm42688_id = rp_hal_stm32::boot::spi_read_reg(&mut spi4, &mut cs_icm42688, icm42688p::REG_WHO_AM_I);
     let icm42688_ok = icm42688_id == icm42688p::WHO_AM_I_EXPECTED;
     if icm42688_ok {
         for cmd in icm42688p::INIT_SEQ_4KHZ {
-            spi_write_reg(&mut spi4, &mut cs_icm42688, cmd.reg, cmd.val);
+            rp_hal_stm32::boot::spi_write_reg(&mut spi4, &mut cs_icm42688, cmd.reg, cmd.val);
             if cmd.delay_ms > 0 {
                 Timer::after_millis(cmd.delay_ms as u64).await;
             }
         }
     }
 
-    let icm20689_1_id = spi_read_reg(&mut spi1, &mut cs_icm20689_1, icm20689::REG_WHO_AM_I);
+    let icm20689_1_id = rp_hal_stm32::boot::spi_read_reg(&mut spi1, &mut cs_icm20689_1, icm20689::REG_WHO_AM_I);
     let icm20689_1_ok = icm20689_1_id == icm20689::WHO_AM_I_EXPECTED;
     if icm20689_1_ok {
         for cmd in icm20689::INIT_SEQ_HIGHRATE {
-            spi_write_reg(&mut spi1, &mut cs_icm20689_1, cmd.reg, cmd.val);
+            rp_hal_stm32::boot::spi_write_reg(&mut spi1, &mut cs_icm20689_1, cmd.reg, cmd.val);
             if cmd.delay_ms > 0 {
                 Timer::after_millis(cmd.delay_ms as u64).await;
             }
         }
     }
 
-    let icm20689_2_id = spi_read_reg(&mut spi6, &mut cs_icm20689_board, icm20689::REG_WHO_AM_I);
+    let icm20689_2_id = rp_hal_stm32::boot::spi_read_reg(&mut spi6, &mut cs_icm20689_board, icm20689::REG_WHO_AM_I);
     let icm20689_2_ok = icm20689_2_id == icm20689::WHO_AM_I_EXPECTED;
     if icm20689_2_ok {
         for cmd in icm20689::INIT_SEQ_HIGHRATE {
-            spi_write_reg(&mut spi6, &mut cs_icm20689_board, cmd.reg, cmd.val);
+            rp_hal_stm32::boot::spi_write_reg(&mut spi6, &mut cs_icm20689_board, cmd.reg, cmd.val);
             if cmd.delay_ms > 0 {
                 Timer::after_millis(cmd.delay_ms as u64).await;
             }
         }
     }
 
-    let ms5611_imu_raw = probe_ms5611_prom(&mut spi4, &mut cs_ms5611_imu);
+    let ms5611_imu_raw = rp_hal_stm32::boot::probe_ms5611_prom(&mut spi4, &mut cs_ms5611_imu);
     let baro_prom = Ms5611Prom::from_raw(ms5611_imu_raw);
     let baro_ok = baro_prom.verify_crc4();
-    let ms5611_brd_raw = probe_ms5611_prom(&mut spi6, &mut cs_ms5611_board);
+    let ms5611_brd_raw = rp_hal_stm32::boot::probe_ms5611_prom(&mut spi6, &mut cs_ms5611_board);
     // 自检完毕将 SPI4 提速至 15 MHz（ICM-42688-P 支持 24 MHz，MS5611 支持 20 MHz）
     let _ = spi4.set_config(&spi4_fast_cfg);
 
     // 先探测 SPI1 上的 RM3100；若非 0x22，再探测部分批次挂在 SPI2 上的 RM3100 (PF2)
-    let rm3100_spi1_rev = spi_read_reg(&mut spi1, &mut cs_rm3100, rm3100::REG_REVID);
+    let rm3100_spi1_rev = rp_hal_stm32::boot::spi_read_reg(&mut spi1, &mut cs_rm3100, rm3100::REG_REVID);
     let rm3100_spi1_ok = rm3100_spi1_rev == rm3100::REVID_EXPECTED;
     let mut rm3100_spi2_rev: u8 = 0;
     let mut rm3100_spi2_ok = false;
     let (rt_cs_rm3100, spi2_cs_rm3100) = if rm3100_spi1_ok {
         for cmd in rm3100::INIT_SEQ_CC200_75HZ {
-            spi_write_reg(&mut spi1, &mut cs_rm3100, cmd.reg, cmd.val);
+            rp_hal_stm32::boot::spi_write_reg(&mut spi1, &mut cs_rm3100, cmd.reg, cmd.val);
             if cmd.delay_ms > 0 {
                 Timer::after_millis(cmd.delay_ms as u64).await;
             }
@@ -4381,11 +4273,11 @@ async fn main(spawner: Spawner) {
     } else {
         let _ = spi1.set_config(&spi46_cfg);
         let _ = fram_dev.spi_mut().set_config(&spi1_cfg); // 1 MHz 探测 SPI2 RM3100
-        rm3100_spi2_rev = spi_read_reg(fram_dev.spi_mut(), &mut cs_rm3100, rm3100::REG_REVID);
+        rm3100_spi2_rev = rp_hal_stm32::boot::spi_read_reg(fram_dev.spi_mut(), &mut cs_rm3100, rm3100::REG_REVID);
         rm3100_spi2_ok = rm3100_spi2_rev == rm3100::REVID_EXPECTED;
         if rm3100_spi2_ok {
             for cmd in rm3100::INIT_SEQ_CC200_75HZ {
-                spi_write_reg(fram_dev.spi_mut(), &mut cs_rm3100, cmd.reg, cmd.val);
+                rp_hal_stm32::boot::spi_write_reg(fram_dev.spi_mut(), &mut cs_rm3100, cmd.reg, cmd.val);
                 if cmd.delay_ms > 0 {
                     Timer::after_millis(cmd.delay_ms as u64).await;
                 }
@@ -4406,7 +4298,7 @@ async fn main(spawner: Spawner) {
     let i2c_mag_kind = periph::probe_i2c_compass(&mut i2c3);
 
     // 9.5 依据实测芯片填充 ArduPilot 标准 24-bit 传感器 HWID/DEVID、板型 APJ_BOARD_ID 与开机计数并写回 FRAM
-    let uid_words = read_stm32_uid_words();
+    let uid_words = rp_hal_stm32::boot::read_stm32_uid_words();
     let baro2_ok = Ms5611Prom::from_raw(ms5611_brd_raw).verify_crc4();
     boot_params.brd_type = devid::AP_HW_CUAV_X7_PRO;
     boot_params.brd_serial_num = uid_words.0 & 0x00FF_FFFF;
@@ -4720,6 +4612,7 @@ async fn main(spawner: Spawner) {
 
     core::future::pending::<()>().await;
 }
+
 
 
 

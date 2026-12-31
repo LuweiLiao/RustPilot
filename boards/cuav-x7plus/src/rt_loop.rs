@@ -1540,7 +1540,7 @@ pub async fn p2_eskf_fusion_task(
         let pkt = ESKF_IMU_SIGNAL.wait().await;
         #[cfg(not(feature = "renode-sim"))]
         if pkt.p1_loop_count != last_iwdg_p1_count {
-            crate::kick_iwdg();
+            rp_hal_stm32::boot::kick_iwdg();
             last_iwdg_p1_count = pkt.p1_loop_count;
         }
         let p2_start_us = Instant::now().as_micros();
@@ -1704,7 +1704,4 @@ pub async fn diag_uart_task(mut uart: Uart<'static, Blocking>) -> ! {
         }
     }
 }
-
-
-
 
