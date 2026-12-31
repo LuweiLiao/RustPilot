@@ -14,9 +14,9 @@
 //!   * 全部热路径状态驻留 **480 MHz 零等待 `DTCM (0x2000_0000)`**（投票、前向标定、4 kHz 谐波陷波、4 kHz LPF、捷联外推、4 kHz 级联 PID、11 机型分配、`DO_MOTOR_TEST`）
 //!   * 硬件输出：`TIM5 + DMA1_CH0` 4 路同步 **DShot600 (`30 μs`)** / DShot300 / DShot150 或 400 Hz PWM
 //!   * 每 8 拍累积惯导增量（`4000 / 8 = 500 Hz`）无锁推给 `P2`
-//! - **`P2` (`TIM6_DAC` `P2_ESKF_EXECUTOR`) — 500 Hz (`2000 μs`) 稀疏对称 15 态 Joseph ESKF + 导航环**：
+//! - **`P2` (`TIM6_DAC` `P2_ESKF_EXECUTOR`) — 500 Hz (`2000 μs`) EKF3 24 态 Joseph ESKF + 导航环**：
 //!   * 驻留 **`DTCM (0x2000_0000)`**，可被 `P1` 在 12 周期（25 ns）内硬抢占，绝不向 4 kHz 内环传导任何抖动
-//!   * 运行稀疏对称化 `EskfCore` + 50 Hz MS5611 气压 + 50 Hz 磁罗盘 + 10 Hz GNSS + 500 Hz 64 点 FFT 陷波追踪 + `FlightModeManager` / `FailsafeArbiter`
+//!   * 运行 `Eskf3Core` 的 24 状态扩展（风速、地磁地球场、机体磁场、地形高度）+ 50 Hz MS5611 气压 + 50 Hz 磁罗盘 + 10 Hz GNSS + 500 Hz 64 点 FFT 陷波追踪 + `FlightModeManager` / `FailsafeArbiter`
 //! - **`P6` (`OTG_FS`)** / **`P8` (`SDMMC1` / `FDCAN1` / `USART1` / `UART8`)** / **Thread Mode (最低)**：地面站与外设任务
 
 use core::cell::Cell;
@@ -55,7 +55,7 @@ use rp_drivers::ms5611::{
 };
 use rp_drivers::{icm20689, icm42688p, rm3100, SensorRotation};
 use rp_estimator::{
-    AccelCalResult, AccelCalibrator, AccelFace, EskfConfig, EskfCore, GyroCalStatus,
+    AccelCalResult, AccelCalibrator, AccelFace, Eskf3Core, EskfConfig, GyroCalStatus,
     GyroCalibrator, ImuFrontend, MultiImuVoter, SensorCalibrationData, StateEstimator, VoterConfig,
     STANDARD_GRAVITY_MPS2,
 };
@@ -187,7 +187,7 @@ struct P1DtcmState {
 }
 
 struct P2DtcmState {
-    eskf: EskfCore,
+    eskf: Eskf3Core,
     fft_tracker: FftPeakTracker,
     mode_mgr: FlightModeManager,
     failsafe: FailsafeArbiter,
@@ -507,6 +507,9 @@ pub struct RtSnapshot {
     pub imu3_gyro_rad_s: [f32; 3],
     pub imu3_accel_mps2: [f32; 3],
     pub gyro_bias_rad_s: [f32; 3],
+    pub ekf3_wind_ne_mps: [f32; 2],
+    pub ekf3_terrain_height_m: f32,
+    pub ekf3_active_lane: u8,
     pub mag_mgauss: [i16; 3],
     pub temp_c: f32,
     pub prearm_mask: u8,
@@ -584,6 +587,9 @@ impl Default for RtSnapshot {
             imu3_gyro_rad_s: [0.0; 3],
             imu3_accel_mps2: [0.0, 0.0, -9.80665],
             gyro_bias_rad_s: [0.0; 3],
+            ekf3_wind_ne_mps: [0.0; 2],
+            ekf3_terrain_height_m: 0.0,
+            ekf3_active_lane: 0,
             mag_mgauss: [0; 3],
             temp_c: 25.0,
             prearm_mask: 0x05,
@@ -777,6 +783,9 @@ static RT_SNAPSHOT: CriticalSectionMutex<Cell<RtSnapshot>> =
         imu3_gyro_rad_s: [0.0; 3],
         imu3_accel_mps2: [0.0, 0.0, -9.80665],
         gyro_bias_rad_s: [0.0; 3],
+        ekf3_wind_ne_mps: [0.0; 2],
+        ekf3_terrain_height_m: 0.0,
+        ekf3_active_lane: 0,
         mag_mgauss: [0; 3],
         temp_c: 25.0,
         prearm_mask: 0x05,
@@ -1931,10 +1940,13 @@ pub async fn p2_eskf_fusion_task(
     mode_mgr_init.fence.config.max_radius_m = params.fence_radius_m;
     mode_mgr_init.fence.config.max_alt_m = params.fence_alt_max_m;
 
-    // P2 ESKF + FFT + 导航/围栏/任务全部驻留 480 MHz 零等待 DTCM (0x2000_0000)
+    let mut ekf3 = Eskf3Core::new(EskfConfig::default());
+    ekf3.set_extended_enabled(params.ek3_enable);
+
+    // P2 EKF3 + FFT + 导航/围栏/任务全部驻留 480 MHz 零等待 DTCM (0x2000_0000)
     let fft_hi_hz = (P2_FREQ_HZ * 0.44).min(220.0);
     let dtcm = init_p2_dtcm(P2DtcmState {
-        eskf: EskfCore::new(EskfConfig::default()),
+        eskf: ekf3,
         fft_tracker: FftPeakTracker::new(P2_FREQ_HZ, 20.0, fft_hi_hz),
         mode_mgr: mode_mgr_init,
         failsafe: FailsafeArbiter::default(),
@@ -1959,6 +1971,17 @@ pub async fn p2_eskf_fusion_task(
         let p2_start_us = Instant::now().as_micros();
         p2_count = p2_count.wrapping_add(1);
 
+        if p2_count == 1 {
+            push_status_event(
+                6,
+                if dtcm.eskf.extended_enabled() {
+                    "EKF3 24-state P2 active"
+                } else {
+                    "EKF3 extension disabled by EK3_ENABLE"
+                },
+            );
+        }
+
         // 1. 零等待拉取参数更新与航点同步
         if let Some(new_params) = P2_PARAM_SIGNAL.try_take() {
             if new_params.frame_class != params.frame_class {
@@ -1969,6 +1992,7 @@ pub async fn p2_eskf_fusion_task(
             dtcm.mode_mgr.fence.config.max_radius_m = new_params.fence_radius_m;
             dtcm.mode_mgr.fence.config.max_alt_m = new_params.fence_alt_max_m;
             cal_data = cal_data_from_params(&new_params);
+            dtcm.eskf.set_extended_enabled(new_params.ek3_enable);
             params = new_params;
         }
         if BARO_ZERO_REQ.swap(false, Ordering::AcqRel) {
@@ -2191,6 +2215,7 @@ pub async fn p2_eskf_fusion_task(
 
         let EulerRpy { roll, pitch, yaw } = state.att_b2n.to_euler();
         let alt_m = dtcm.eskf.altitude_m();
+        let ekf3_ext = dtcm.eskf.extended_state();
 
         // 8. 发布遥测快照（真机 100 Hz，Renode 50 Hz）
         let snap_div = if cfg!(feature = "renode-sim") { 2 } else { 5 };
@@ -2212,6 +2237,9 @@ pub async fn p2_eskf_fusion_task(
                 imu3_gyro_rad_s: pkt.imu3_gyro,
                 imu3_accel_mps2: pkt.imu3_accel,
                 gyro_bias_rad_s: dtcm.eskf.gyro_bias().raw,
+                ekf3_wind_ne_mps: ekf3_ext.wind_ne_mps,
+                ekf3_terrain_height_m: ekf3_ext.terrain_height_m,
+                ekf3_active_lane: state.active_ekf_lane,
                 mag_mgauss,
                 temp_c: pkt.temp_c,
                 prearm_mask,

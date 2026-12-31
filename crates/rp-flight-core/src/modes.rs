@@ -208,6 +208,16 @@ impl FlightModeManager {
         self.guided_pose_se3 = None;
     }
 
+    /// 设置固定翼 Land 模式的跑道端点和进近航向。这个接口供 SITL、任务上传器
+    /// 和实机着陆任务共同使用，内部仍只保存水平单位航向向量。
+    pub fn set_fixed_wing_landing_target(&mut self, runway_ne: [f32; 2], heading_ne: [f32; 2]) {
+        let norm = libm::sqrtf(heading_ne[0] * heading_ne[0] + heading_ne[1] * heading_ne[1]);
+        if norm.is_finite() && norm > 1e-5 {
+            self.target_heading_ne = [heading_ne[0] / norm, heading_ne[1] / norm];
+        }
+        self.target_pos_ne = runway_ne;
+    }
+
     /// 设置 Guided 全姿态 $SO(3)$ 四元数与集体推力直接指令（支持 ±90° 垂直与 180° 倒飞）
     pub fn set_guided_attitude(
         &mut self,

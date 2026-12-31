@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rp_sim::ardu_sitl::{ArduSitl, MavStreamParser, PhysicsBackend, SitlHome};
+use rp_sim::fixed_wing::FixedWingLandingJointSim;
 use rp_sim::json_backend::{JsonPhysicsClient, StandalonePhysicsServer};
 use rp_sim::RigidBodyPlant;
 
@@ -63,6 +64,7 @@ fn print_help() {
          \x20 --steps <N>                  Run finite number of 500Hz steps and exit\n\
          \x20 --log <PATH.bin>             Write ArduPilot DataFlash .bin log on exit\n\
          \x20 --auto-arm                   Automatically arm on start (useful for headless CI regression)\n\
+         \x20 --scenario fixedwing-land    Run fixed-wing automatic landing joint simulation and exit\n\
          \x20 --realtime                   Alias for --speedup 1.0\n\
          \x20 --tri                        Alias for --frame tri"
     );
@@ -80,6 +82,7 @@ fn main() {
     let mut steps: Option<usize> = None;
     let mut log_path: Option<String> = None;
     let mut auto_arm = false;
+    let mut scenario: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -136,10 +139,32 @@ fn main() {
                 auto_arm = true;
                 i += 1;
             }
+            "--scenario" if i + 1 < args.len() => {
+                scenario = Some(args[i + 1].clone());
+                i += 2;
+            }
             _ => {
                 i += 1;
             }
         }
+    }
+
+    if scenario.as_deref() == Some("fixedwing-land") {
+        let mut sim = FixedWingLandingJointSim::new();
+        let completed = sim.run_until_complete(45.0);
+        let last = sim.last_trace;
+        println!(
+            "[RustPilot FixedWing JointSim] completed={} phase={:?} t={:.2}s touchdown={} x={:.2}m alt={:.2}m airspeed={:.2}m/s flare={:.2}",
+            completed,
+            last.phase,
+            last.time_s,
+            sim.touchdown,
+            last.position_n_m,
+            last.altitude_m,
+            last.airspeed_mps,
+            last.flare_progress,
+        );
+        std::process::exit(if completed { 0 } else { 2 });
     }
 
     // 模式 A：独立 ArduPilot JSON 6-DOF 物理引擎服务端（UDP 9002）

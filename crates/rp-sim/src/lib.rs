@@ -6,6 +6,7 @@
 //! 在主机 PC / Linux CI 上实现千倍速确定性回归测试与 MAVLink v2 UDP 实时联调。
 
 pub mod ardu_sitl;
+pub mod fixed_wing;
 pub mod json_backend;
 
 use rp_bus::{BatteryStatus, FlightBus, ImuSample, RcInput, TimestampUs};

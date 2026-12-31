@@ -3642,7 +3642,7 @@ async fn usb_secondary_console_task(
             line.clear();
             let _ = writeln!(
                 line,
-                "[X7+ v0.8] P1={} P2={} mode={} rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m 5V={:.2}V arm={} prearm=0x{:02X} jit={}us p1={}/{}us p2={}us rc={} sd={}\r",
+                "[X7+ v1.1] P1={} P2={} mode={} rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m EKF3(w={:+.1},{:+.1},t={:+.1},L{}) 5V={:.2}V arm={} prearm=0x{:02X} jit={}us p1={}/{}us p2={}us rc={} sd={}\r",
                 snap.loop_count,
                 snap.p2_loop_count,
                 to_ardupilot_custom_mode(snap.vehicle_class, snap.mode),
@@ -3650,6 +3650,10 @@ async fn usb_secondary_console_task(
                 snap.pitch_rad * rad2deg,
                 snap.yaw_rad * rad2deg,
                 snap.alt_m,
+                snap.ekf3_wind_ne_mps[0],
+                snap.ekf3_wind_ne_mps[1],
+                snap.ekf3_terrain_height_m,
+                snap.ekf3_active_lane,
                 pwr.vdd_5v_v,
                 snap.armed as u8,
                 snap.prearm_mask,
