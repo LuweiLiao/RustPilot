@@ -994,70 +994,439 @@ async fn command_long<H: GcsHost>(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
-    use rp_flight_core::MissionStore;
-    #[test]
-    fn command_constants_are_standard() {
-        assert_eq!(MAV_CMD_DO_SET_MODE, 176);
-        assert_eq!(MSG_ID_AUTOPILOT_VERSION_U32, 148);
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::vec::Vec;
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    fn block_on<F: core::future::Future>(f: F) -> F::Output {
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut f = std::pin::pin!(f);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+    struct MockGcsHost {
+        snapshot: RtSnapshot,
+        control: RtControlInput,
+        safety: bool,
+        replies: Vec<Vec<u8>>,
+        texts: Vec<(u8, &'static str)>,
+        tones: Vec<TonePattern>,
+        reboot: Option<u8>,
+        arm: Option<bool>,
+        mode: Option<FlightMode>,
+        home: Option<(i32, i32, f32)>,
+        guided: Option<[f32; 3]>,
+        landing: Option<LandingTargetObservation>,
+        adsb: Option<TrafficTarget>,
+        mission: GcsMissionState,
+        syncs: Vec<MissionSyncCmd>,
+    }
+    impl MockGcsHost {
+        fn new() -> Self {
+            Self {
+                snapshot: RtSnapshot::default(),
+                control: RtControlInput::default(),
+                safety: false,
+                replies: Vec::new(),
+                texts: Vec::new(),
+                tones: Vec::new(),
+                reboot: None,
+                arm: None,
+                mode: None,
+                home: None,
+                guided: None,
+                landing: None,
+                adsb: None,
+                mission: GcsMissionState::new(),
+                syncs: Vec::new(),
+            }
+        }
+    }
+    impl GcsHost for MockGcsHost {
+        fn now_us(&self) -> u64 {
+            1_000_000
+        }
+        fn sys_id(&self) -> u8 {
+            1
+        }
+        fn uid_u64(&self) -> u64 {
+            0x1234
+        }
+        fn board_info(&self) -> rp_ap_compat::telemetry::TelemetryBoardInfo {
+            rp_ap_compat::telemetry::TelemetryBoardInfo {
+                fw_banner: "test",
+                platform_banner: "test",
+                board_name: "test",
+                uid_words: (1, 2, 3),
+                icm42688_ok: true,
+                icm20689_1_ok: true,
+                icm20689_2_ok: true,
+                baro1_ok: true,
+                baro2_ok: false,
+                rm3100_spi1_ok: true,
+                rm3100_spi2_ok: false,
+                i2c_mag_kind: 0,
+                fram_ok: true,
+                sd_card_ok: false,
+                renode_sim: true,
+            }
+        }
+        fn read_snapshot(&self) -> RtSnapshot {
+            self.snapshot
+        }
+        fn read_control_input(&self) -> RtControlInput {
+            self.control
+        }
+        fn read_power(&self) -> PowerReadings {
+            PowerReadings {
+                batt_voltage_v: 16.0,
+                batt_current_a: 0.0,
+                vdd_5v_v: 5.0,
+                vdd_3v3_v: 3.3,
+                vservo_v: 0.0,
+                batt_healthy: true,
+                timestamp_us: 1,
+            }
+        }
+        fn read_current_params(&self) -> CoreParams {
+            CoreParams::default()
+        }
+        fn is_safety_engaged(&self) -> bool {
+            self.safety
+        }
+        fn usb_connected(&self) -> bool {
+            true
+        }
+        fn rc_rssi(&self) -> u8 {
+            100
+        }
+        fn cpu_load_permille(&self) -> u16 {
+            10
+        }
+        fn free_mem_bytes(&self) -> u32 {
+            1_000_000
+        }
+        fn send_reply(&mut self, _: MavLinkSink, f: &[u8]) {
+            self.replies.push(f.to_vec())
+        }
+        fn broadcast_statustext(&mut self, severity: u8, text: &str) {
+            let text = if text == "Reboot denied: vehicle armed" {
+                "Reboot denied: vehicle armed"
+            } else {
+                "other"
+            };
+            self.texts.push((severity, text))
+        }
+        fn mark_banner_sent(&mut self, _: MavLinkSink) -> bool {
+            true
+        }
+        fn play_tone(&mut self, t: TonePattern) {
+            self.tones.push(t)
+        }
+        async fn get_core_params(&mut self) -> CoreParams {
+            CoreParams::default()
+        }
+        async fn get_ext_params(&mut self) -> ExtendedParams {
+            ExtendedParams::default()
+        }
+        async fn set_core_param(&mut self, _: &str, _: f32) -> Option<(usize, CoreParams)> {
+            None
+        }
+        async fn set_ext_param(&mut self, _: &str, _: f32) -> Option<usize> {
+            None
+        }
+        async fn reset_params_to_defaults(&mut self) {}
+        async fn save_params_to_nv(&mut self) {}
+        fn schedule_param_dump(&mut self, _: MavLinkSink) {}
+        fn schedule_param_echo(&mut self, _: MavLinkSink, _: usize) {}
+        fn on_core_param_updated(&mut self, _: &str, _: &CoreParams) {}
+        fn apply_rc_override(&mut self, _: [u16; 18]) {}
+        fn set_arm_request(&mut self, a: bool) {
+            self.arm = Some(a)
+        }
+        fn request_mode_switch(&mut self, m: FlightMode) {
+            self.mode = Some(m)
+        }
+        async fn log_mode_change(&mut self, _: u8, _: u8) {}
+        fn request_set_home(&mut self, a: i32, b: i32, c: f32) {
+            self.home = Some((a, b, c))
+        }
+        fn request_guided_target_ned(&mut self, p: [f32; 3]) {
+            self.guided = Some(p)
+        }
+        fn request_guided_attitude(&mut self, _: GuidedAttitudeCommand) {}
+        fn request_obstacle_sector(&mut self, _: usize, _: f32) {}
+        fn request_landing_target(&mut self, o: LandingTargetObservation) {
+            self.landing = Some(o)
+        }
+        fn request_adsb_target(&mut self, t: TrafficTarget) {
+            self.adsb = Some(t)
+        }
+        fn set_aux_servo_override(&mut self, _: u8, _: u16) -> bool {
+            true
+        }
+        fn start_motor_test(&mut self, _: MotorTestRequest) -> Result<(), MotorTestRejectReason> {
+            Ok(())
+        }
+        fn request_calibration(&mut self, _: CalCommand) {}
+        fn take_pending_accel_face(&mut self) -> u8 {
+            0
+        }
+        fn request_mag_cal_start(&mut self, _: bool) {}
+        fn request_mag_cal_accept(&mut self) {}
+        fn request_mag_cal_cancel(&mut self) {}
+        fn request_reboot(&mut self, m: u8) {
+            self.reboot = Some(m)
+        }
+        fn trigger_camera(&mut self) {}
+        fn request_am32_direction(&mut self, _: u8, _: bool) -> bool {
+            true
+        }
+        fn request_am32_read_params(&mut self, _: u8) -> bool {
+            true
+        }
+        fn request_am32_write_param(&mut self, _: u8, _: u8, _: Option<u8>) -> bool {
+            true
+        }
+        async fn with_mission_state<R>(&mut self, f: impl FnOnce(&mut GcsMissionState) -> R) -> R {
+            f(&mut self.mission)
+        }
+        fn push_mission_sync(&mut self, c: MissionSyncCmd) {
+            self.syncs.push(c)
+        }
+        async fn blackbox_ram_used_bytes(&mut self) -> u32 {
+            0
+        }
+        fn current_log_id(&self) -> u16 {
+            1
+        }
+        fn set_log_download_job(&mut self, _: LogDownloadJob) {}
+        fn stop_log_download_job(&mut self) {}
+        async fn erase_logs(&mut self) {}
+        async fn handle_mavftp(
+            &mut self,
+            _: u8,
+            _: &[u8],
+            _: &mut [u8; 280],
+        ) -> (Option<usize>, Option<u32>) {
+            (None, None)
+        }
+        fn notify_wasm_hot_reload(&mut self, _: u32) {}
+    }
+    fn command(command: u16, target: u8, p0: f32) -> GcsInboundFrame {
+        GcsInboundFrame::CommandLong(CommandLong {
+            src_sys_id: 42,
+            src_comp_id: 7,
+            target_system: target,
+            target_component: 1,
+            command,
+            confirmation: 0,
+            params: [p0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        })
+    }
+    fn run(h: &mut MockGcsHost, f: GcsInboundFrame) {
+        let mut seq = 0;
+        block_on(handle_gcs_frame(h, f, &[], &mut seq, MavLinkSink::Usb));
     }
     #[test]
-    fn sink_is_copy_and_distinct() {
-        assert_ne!(MavLinkSink::Usb, MavLinkSink::Telem1);
+    fn armed_reboot_is_denied_and_disarmed_reboot_succeeds() {
+        let mut h = MockGcsHost::new();
+        h.snapshot.armed = true;
+        run(&mut h, command(MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, 1, 1.0));
+        assert_eq!(h.reboot, None);
+        assert!(h
+            .texts
+            .iter()
+            .any(|x| x.1 == "Reboot denied: vehicle armed"));
+        h.snapshot.armed = false;
+        run(&mut h, command(MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, 1, 1.0));
+        assert_eq!(h.reboot, Some(1));
     }
     #[test]
-    fn mission_state_starts_empty() {
-        let s = GcsMissionState::new();
-        assert_eq!(s.store.len(), 0);
-        assert!(!s.upload_active);
+    fn command_long_ignores_wrong_target_system() {
+        let mut h = MockGcsHost::new();
+        run(&mut h, command(MAV_CMD_COMPONENT_ARM_DISARM, 2, 1.0));
+        assert!(h.replies.is_empty());
+        assert_eq!(h.arm, None);
     }
     #[test]
-    fn mission_store_accepts_items() {
-        let mut s = MissionStore::<64>::new();
-        assert!(s.set_item(MissionItem::default()));
-        assert_eq!(s.len(), 1);
+    fn non_mission_count_returns_unsupported_without_clearing_mission() {
+        let mut h = MockGcsHost::new();
+        assert!(h.mission.store.set_item(MissionItem::default()));
+        run(
+            &mut h,
+            GcsInboundFrame::MissionCount(MissionCount {
+                src_sys_id: 42,
+                src_comp_id: 7,
+                count: 2,
+                target_system: 1,
+                target_component: 1,
+                mission_type: 1,
+            }),
+        );
+        assert_eq!(h.mission.store.len(), 1);
+        assert!(h.syncs.is_empty());
+        assert!(!h.replies.is_empty());
     }
     #[test]
-    fn mission_store_clear_is_idempotent() {
-        let mut s = MissionStore::<64>::new();
-        s.clear();
-        assert_eq!(s.len(), 0);
+    fn set_position_target_global_int_sets_guided_target_not_home() {
+        let mut h = MockGcsHost::new();
+        h.snapshot.home_valid = true;
+        h.snapshot.home_lat_e7 = 100000000;
+        h.snapshot.home_lon_e7 = 200000000;
+        handle_common_offboard_frame(
+            &mut h,
+            CommonInbound::SetPositionTargetGlobalInt(
+                rp_ap_compat::mavlink_common::SetPositionTargetGlobalInt {
+                    src_sys_id: 42,
+                    src_comp_id: 7,
+                    time_boot_ms: 0,
+                    target_system: 1,
+                    target_component: 1,
+                    coordinate_frame: 6,
+                    type_mask: 0,
+                    latitude_e7: 100001000,
+                    longitude_e7: 200001000,
+                    altitude_m: 5.0,
+                    velocity_ned: [0.0; 3],
+                    acceleration_ned: [0.0; 3],
+                    yaw_rad: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                },
+            ),
+        );
+        assert!(h.guided.is_some());
+        assert_eq!(h.home, None);
     }
     #[test]
-    fn log_job_bounds_are_plain_values() {
-        let j = LogDownloadJob {
-            active: true,
-            id: 2,
-            next_ofs: 8,
-            end_ofs: 16,
-        };
-        assert_eq!(j.end_ofs - j.next_ofs, 8);
+    fn mission_upload_zero_count_out_of_sequence_and_clear_all() {
+        let mut h = MockGcsHost::new();
+        run(
+            &mut h,
+            GcsInboundFrame::MissionCount(MissionCount {
+                src_sys_id: 42,
+                src_comp_id: 7,
+                count: 0,
+                target_system: 1,
+                target_component: 1,
+                mission_type: 0,
+            }),
+        );
+        run(
+            &mut h,
+            GcsInboundFrame::MissionItemInt(MissionItemInt {
+                src_sys_id: 42,
+                src_comp_id: 7,
+                seq: 1,
+                mission_type: 0,
+                ..MissionItemInt::default()
+            }),
+        );
+        run(
+            &mut h,
+            GcsInboundFrame::MissionClearAll(MissionClearAll {
+                src_sys_id: 42,
+                src_comp_id: 7,
+                target_system: 1,
+                target_component: 1,
+                mission_type: 0,
+            }),
+        );
+        assert!(!h.replies.is_empty());
     }
     #[test]
-    fn landing_observation_preserves_validity() {
-        let x = LandingTargetObservation {
-            timestamp_us: 1,
-            x_body_m: 1.0,
-            y_body_m: 2.0,
-            distance_m: 3.0,
-            size_rad: 0.1,
-            valid: true,
-        };
-        assert!(x.valid);
+    fn set_mode_and_do_set_mode_decode_ardupilot_custom_modes() {
+        let mut h = MockGcsHost::new();
+        let c =
+            rp_vehicles::to_ardupilot_custom_mode(h.snapshot.vehicle_class, FlightMode::Stabilize);
+        run(
+            &mut h,
+            GcsInboundFrame::SetMode(SetMode {
+                src_sys_id: 42,
+                src_comp_id: 7,
+                custom_mode: c,
+                target_system: 1,
+                base_mode: 0,
+            }),
+        );
+        assert_eq!(h.mode, Some(FlightMode::Stabilize));
+        run(&mut h, command(MAV_CMD_DO_SET_MODE, 1, c as f32));
+        assert_eq!(h.mode, Some(FlightMode::Stabilize));
     }
     #[test]
-    fn traffic_target_preserves_icao() {
-        let x = TrafficTarget {
-            icao: 42,
-            lat_e7: 0,
-            lon_e7: 0,
-            altitude_m: 0.0,
-            heading_rad: 0.0,
-            horizontal_speed_mps: 0.0,
-            vertical_speed_mps: 0.0,
-            age_s: 0.0,
-            valid: true,
-        };
-        assert_eq!(x.icao, 42);
+    fn arm_disarm_denied_when_safety_engaged_and_accepted_when_ready() {
+        let mut h = MockGcsHost::new();
+        h.snapshot.prearm_mask = 0;
+        h.control.rc.failsafe = false;
+        h.safety = true;
+        run(&mut h, command(MAV_CMD_COMPONENT_ARM_DISARM, 1, 1.0));
+        assert_eq!(h.arm, None);
+        assert!(h.tones.contains(&TonePattern::CalFail));
+        h.safety = false;
+        run(&mut h, command(MAV_CMD_COMPONENT_ARM_DISARM, 1, 1.0));
+        assert_eq!(h.arm, Some(true));
+    }
+    #[test]
+    fn request_message_and_service_frames_emit_valid_v2_and_canonical_targets() {
+        let mut h = MockGcsHost::new();
+        for id in [
+            MSG_ID_AUTOPILOT_VERSION_U32,
+            MSG_ID_HOME_POSITION,
+            MSG_ID_SENSOR_OFFSETS,
+            MSG_ID_ATTITUDE_TARGET,
+        ] {
+            run(&mut h, command(512, 1, id as f32));
+            assert!(h.replies.last().is_some_and(|x| x[0] == 0xfd));
+        }
+        handle_service_frame(
+            &mut h,
+            ServiceInbound::LandingTarget(rp_ap_compat::mavlink_services::LandingTargetMsg {
+                src_sys_id: 42,
+                src_comp_id: 7,
+                time_usec: 3,
+                angle_x_rad: 0.0,
+                angle_y_rad: 0.0,
+                distance_m: 2.0,
+                size_x_rad: 0.1,
+                size_y_rad: 0.1,
+                target_num: 0,
+                frame: 0,
+                x: 1.0,
+                y: 2.0,
+                z: 2.0,
+                target_type: 0,
+                position_valid: 1,
+            }),
+        );
+        assert!(h.landing.is_some());
+        handle_service_frame(
+            &mut h,
+            ServiceInbound::AdsbVehicle(rp_ap_compat::mavlink_services::AdsbVehicleMsg {
+                src_sys_id: 42,
+                src_comp_id: 7,
+                icao: 9,
+                latitude_e7: 1,
+                longitude_e7: 2,
+                altitude_m: 3.0,
+                heading_rad: 0.0,
+                horizontal_speed_mps: 0.0,
+                vertical_speed_mps: 0.0,
+                flags: 0,
+                squawk: 0,
+                altitude_type: 0,
+                emitter_type: 0,
+                tslc_s: 0,
+            }),
+        );
+        assert_eq!(h.adsb.map(|x| x.icao), Some(9));
     }
 }
