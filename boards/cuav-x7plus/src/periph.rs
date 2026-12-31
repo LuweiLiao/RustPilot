@@ -278,7 +278,9 @@ impl I2cCompassKind {
     }
 }
 
-pub fn probe_i2c_compass(i2c: &mut I2c<'static, Blocking, embassy_stm32::i2c::Master>) -> I2cCompassKind {
+pub fn probe_i2c_compass(
+    i2c: &mut I2c<'static, Blocking, embassy_stm32::i2c::Master>,
+) -> I2cCompassKind {
     // 1. 探测 CUAV X7+ 板载默认 IST8310 (0x0E, WHO_AM_I = 0x10)
     let mut id = [0u8; 1];
     if i2c
@@ -736,7 +738,11 @@ pub async fn osd_displayport_task(mut uart: Uart<'static, Blocking>) {
         let telem = OsdTelemetry {
             armed: snap.armed,
             mode_name: flight_mode_short_name(snap.mode),
-            voltage_v: if pwr.batt_healthy { pwr.batt_voltage_v } else { pwr.vdd_5v_v },
+            voltage_v: if pwr.batt_healthy {
+                pwr.batt_voltage_v
+            } else {
+                pwr.vdd_5v_v
+            },
             current_a: pwr.batt_current_a,
             alt_m: snap.alt_m,
             groundspeed_mps: snap.gps_groundspeed_mps,
@@ -801,11 +807,12 @@ pub async fn script_sandbox_task() {
             now: TimestampUs(snap.timestamp_us),
             state: VehicleState {
                 timestamp: TimestampUs(snap.timestamp_us),
-                att_b2n: rp_math::Quat::from_euler(rp_math::EulerRpy {
-                    roll: snap.roll_rad,
-                    pitch: snap.pitch_rad,
-                    yaw: snap.yaw_rad,
-                }),
+                att_b2n: rp_math::Quat::from_wxyz_normalized(
+                    snap.attitude_wxyz[0],
+                    snap.attitude_wxyz[1],
+                    snap.attitude_wxyz[2],
+                    snap.attitude_wxyz[3],
+                ),
                 gyro_body: rp_math::Vec3::new(
                     snap.gyro_rad_s[0],
                     snap.gyro_rad_s[1],
@@ -820,6 +827,9 @@ pub async fn script_sandbox_task() {
             },
             battery: pwr.to_battery_status(params.batt_low_volt, params.batt_low_volt + 3.6),
             armed: snap.armed,
+            wind_ne_mps: [0.0; 2],
+            rangefinder_m: 0.0,
+            adsb_threat_level: 0,
         };
 
         let mut out_cmd: Option<ScriptCommand> = None;
@@ -832,13 +842,35 @@ pub async fn script_sandbox_task() {
 
         if let Some(cmd) = out_cmd {
             match cmd {
-                ScriptCommand::SetAuxServo { channel: _, normalized } => {
+                ScriptCommand::SetAuxServo {
+                    channel: _,
+                    normalized,
+                } => {
                     WASM_SERVO_MILLE.store((normalized * 1000.0) as i32, Ordering::Relaxed);
                 }
                 ScriptCommand::RequestModeSwitch(mode) => {
                     rt_loop::request_mode_switch(mode);
                 }
                 ScriptCommand::SendStatusText { .. } => {}
+                ScriptCommand::SetNavTargetNed {
+                    north_m,
+                    east_m,
+                    down_m,
+                } => {
+                    rt_loop::request_guided_target_ned([north_m, east_m, down_m]);
+                    rt_loop::request_mode_switch(FlightMode::Guided);
+                }
+                ScriptCommand::SetAttitudeQuat { q_wxyz, thrust } => {
+                    rt_loop::request_guided_attitude(rt_loop::GuidedAttitudeCommand {
+                        target_att: rp_math::Quat::from_wxyz_normalized(
+                            q_wxyz[0], q_wxyz[1], q_wxyz[2], q_wxyz[3],
+                        ),
+                        collective_thrust: thrust,
+                        attitude_mode: rp_control::AttitudeControlMode::GeometricSo3,
+                    });
+                }
+                ScriptCommand::SetGimbalQuat { .. } => {}
+                ScriptCommand::CameraTrigger => {}
             }
         }
 

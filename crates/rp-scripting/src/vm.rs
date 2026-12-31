@@ -122,11 +122,30 @@ enum HostImport {
     GetYaw,
     GetAltM,
     GetBattV,
+    GetAttQw,
+    GetAttQx,
+    GetAttQy,
+    GetAttQz,
+    GetPosN,
+    GetPosE,
+    GetPosD,
+    GetVelN,
+    GetVelE,
+    GetVelD,
+    GetAirspeed,
+    GetWindN,
+    GetWindE,
+    GetRangefinder,
+    GetAdsbThreat,
     IsArmed,
     NowMs,
     SetAuxServo,
     SendStatusText,
     RequestMode,
+    SetNavTarget,
+    SetAttitudeQuat,
+    SetGimbalQuat,
+    CameraTrigger,
 }
 
 impl HostImport {
@@ -140,11 +159,48 @@ impl HostImport {
             "get_yaw" => (Self::GetYaw, &[], Some(ValType::F32)),
             "get_alt_m" => (Self::GetAltM, &[], Some(ValType::F32)),
             "get_batt_v" => (Self::GetBattV, &[], Some(ValType::F32)),
+            "get_att_qw" => (Self::GetAttQw, &[], Some(ValType::F32)),
+            "get_att_qx" => (Self::GetAttQx, &[], Some(ValType::F32)),
+            "get_att_qy" => (Self::GetAttQy, &[], Some(ValType::F32)),
+            "get_att_qz" => (Self::GetAttQz, &[], Some(ValType::F32)),
+            "get_pos_n" => (Self::GetPosN, &[], Some(ValType::F32)),
+            "get_pos_e" => (Self::GetPosE, &[], Some(ValType::F32)),
+            "get_pos_d" => (Self::GetPosD, &[], Some(ValType::F32)),
+            "get_vel_n" => (Self::GetVelN, &[], Some(ValType::F32)),
+            "get_vel_e" => (Self::GetVelE, &[], Some(ValType::F32)),
+            "get_vel_d" => (Self::GetVelD, &[], Some(ValType::F32)),
+            "get_airspeed" => (Self::GetAirspeed, &[], Some(ValType::F32)),
+            "get_wind_n" => (Self::GetWindN, &[], Some(ValType::F32)),
+            "get_wind_e" => (Self::GetWindE, &[], Some(ValType::F32)),
+            "get_rangefinder" => (Self::GetRangefinder, &[], Some(ValType::F32)),
+            "get_adsb_threat" => (Self::GetAdsbThreat, &[], Some(ValType::I32)),
             "is_armed" => (Self::IsArmed, &[], Some(ValType::I32)),
             "now_ms" => (Self::NowMs, &[], Some(ValType::I32)),
             "set_aux_servo" => (Self::SetAuxServo, &[ValType::I32, ValType::F32], None),
             "send_statustext" => (Self::SendStatusText, &[ValType::I32, ValType::I32], None),
             "request_mode" => (Self::RequestMode, &[ValType::I32], None),
+            "set_nav_target" => (
+                Self::SetNavTarget,
+                &[ValType::F32, ValType::F32, ValType::F32],
+                None,
+            ),
+            "set_attitude_quat" => (
+                Self::SetAttitudeQuat,
+                &[
+                    ValType::F32,
+                    ValType::F32,
+                    ValType::F32,
+                    ValType::F32,
+                    ValType::F32,
+                ],
+                None,
+            ),
+            "set_gimbal_quat" => (
+                Self::SetGimbalQuat,
+                &[ValType::F32, ValType::F32, ValType::F32, ValType::F32],
+                None,
+            ),
+            "camera_trigger" => (Self::CameraTrigger, &[], None),
             _ => return None,
         };
         if ty.matches(params, result) {
@@ -484,12 +540,9 @@ impl<const MEM_BYTES: usize> RustPilotWasmVm<MEM_BYTES> {
                         if type_idx >= self.type_count {
                             return Err(());
                         }
-                        let host = HostImport::resolve(
-                            module_name,
-                            field_name,
-                            &self.types[type_idx],
-                        )
-                        .ok_or(())?;
+                        let host =
+                            HostImport::resolve(module_name, field_name, &self.types[type_idx])
+                                .ok_or(())?;
                         if self.import_count >= MAX_IMPORTS {
                             return Err(());
                         }
@@ -938,7 +991,8 @@ impl<const MEM_BYTES: usize> RustPilotWasmVm<MEM_BYTES> {
                             return self.finish_entry(val_sp, fuel_used, out_cmd);
                         }
                         pc = cf.return_pc as usize;
-                        let caller = self.funcs[self.call_stack[call_sp - 1].defined_func_idx as usize];
+                        let caller =
+                            self.funcs[self.call_stack[call_sp - 1].defined_func_idx as usize];
                         func_end = (caller.body_offset as usize) + (caller.body_len as usize);
                     }
                 }
@@ -993,8 +1047,8 @@ impl<const MEM_BYTES: usize> RustPilotWasmVm<MEM_BYTES> {
                                     return self.finish_entry(val_sp, fuel_used, out_cmd);
                                 }
                                 pc = cf.return_pc as usize;
-                                let caller =
-                                    self.funcs[self.call_stack[call_sp - 1].defined_func_idx as usize];
+                                let caller = self.funcs
+                                    [self.call_stack[call_sp - 1].defined_func_idx as usize];
                                 func_end =
                                     (caller.body_offset as usize) + (caller.body_len as usize);
                             }
@@ -1463,6 +1517,15 @@ impl<const MEM_BYTES: usize> RustPilotWasmVm<MEM_BYTES> {
         ScriptStepOutcome::Faulted
     }
 
+    fn push_host_f32(&mut self, val_sp: &mut usize, value: f32) -> Result<(), ()> {
+        if *val_sp >= MAX_VALUE_STACK {
+            return Err(());
+        }
+        self.val_stack[*val_sp] = value.to_bits();
+        *val_sp += 1;
+        Ok(())
+    }
+
     fn invoke_host_import(
         &mut self,
         import: HostImport,
@@ -1509,6 +1572,29 @@ impl<const MEM_BYTES: usize> RustPilotWasmVm<MEM_BYTES> {
                     return Err(());
                 }
                 self.val_stack[*val_sp] = snapshot.battery.voltage_v.to_bits();
+                *val_sp += 1;
+            }
+            HostImport::GetAttQw => self.push_host_f32(val_sp, snapshot.state.att_b2n.wxyz[0])?,
+            HostImport::GetAttQx => self.push_host_f32(val_sp, snapshot.state.att_b2n.wxyz[1])?,
+            HostImport::GetAttQy => self.push_host_f32(val_sp, snapshot.state.att_b2n.wxyz[2])?,
+            HostImport::GetAttQz => self.push_host_f32(val_sp, snapshot.state.att_b2n.wxyz[3])?,
+            HostImport::GetPosN => self.push_host_f32(val_sp, snapshot.state.pos_ned.x())?,
+            HostImport::GetPosE => self.push_host_f32(val_sp, snapshot.state.pos_ned.y())?,
+            HostImport::GetPosD => self.push_host_f32(val_sp, snapshot.state.pos_ned.z())?,
+            HostImport::GetVelN => self.push_host_f32(val_sp, snapshot.state.vel_ned.x())?,
+            HostImport::GetVelE => self.push_host_f32(val_sp, snapshot.state.vel_ned.y())?,
+            HostImport::GetVelD => self.push_host_f32(val_sp, snapshot.state.vel_ned.z())?,
+            HostImport::GetAirspeed => {
+                self.push_host_f32(val_sp, snapshot.state.airspeed_mps.unwrap_or(0.0))?
+            }
+            HostImport::GetWindN => self.push_host_f32(val_sp, snapshot.wind_ne_mps[0])?,
+            HostImport::GetWindE => self.push_host_f32(val_sp, snapshot.wind_ne_mps[1])?,
+            HostImport::GetRangefinder => self.push_host_f32(val_sp, snapshot.rangefinder_m)?,
+            HostImport::GetAdsbThreat => {
+                if *val_sp >= MAX_VALUE_STACK {
+                    return Err(());
+                }
+                self.val_stack[*val_sp] = snapshot.adsb_threat_level as u32;
                 *val_sp += 1;
             }
             HostImport::IsArmed => {
@@ -1568,6 +1654,61 @@ impl<const MEM_BYTES: usize> RustPilotWasmVm<MEM_BYTES> {
                     self.record_command(ScriptCommand::RequestModeSwitch(mode), out_cmd);
                 }
             }
+            HostImport::SetNavTarget => {
+                if *val_sp < 3 {
+                    return Err(());
+                }
+                let down = f32::from_bits(self.val_stack[*val_sp - 1]);
+                let east = f32::from_bits(self.val_stack[*val_sp - 2]);
+                let north = f32::from_bits(self.val_stack[*val_sp - 3]);
+                *val_sp -= 3;
+                self.record_command(
+                    ScriptCommand::SetNavTargetNed {
+                        north_m: if north.is_finite() { north } else { 0.0 },
+                        east_m: if east.is_finite() { east } else { 0.0 },
+                        down_m: if down.is_finite() { down } else { 0.0 },
+                    },
+                    out_cmd,
+                );
+            }
+            HostImport::SetAttitudeQuat => {
+                if *val_sp < 5 {
+                    return Err(());
+                }
+                let thrust = f32::from_bits(self.val_stack[*val_sp - 1]);
+                let qz = f32::from_bits(self.val_stack[*val_sp - 2]);
+                let qy = f32::from_bits(self.val_stack[*val_sp - 3]);
+                let qx = f32::from_bits(self.val_stack[*val_sp - 4]);
+                let qw = f32::from_bits(self.val_stack[*val_sp - 5]);
+                *val_sp -= 5;
+                let q = [qw, qx, qy, qz];
+                if q.iter().all(|v| v.is_finite()) && thrust.is_finite() {
+                    self.record_command(
+                        ScriptCommand::SetAttitudeQuat {
+                            q_wxyz: q,
+                            thrust: thrust.clamp(0.0, 1.0),
+                        },
+                        out_cmd,
+                    );
+                }
+            }
+            HostImport::SetGimbalQuat => {
+                if *val_sp < 4 {
+                    return Err(());
+                }
+                let qz = f32::from_bits(self.val_stack[*val_sp - 1]);
+                let qy = f32::from_bits(self.val_stack[*val_sp - 2]);
+                let qx = f32::from_bits(self.val_stack[*val_sp - 3]);
+                let qw = f32::from_bits(self.val_stack[*val_sp - 4]);
+                *val_sp -= 4;
+                let q = [qw, qx, qy, qz];
+                if q.iter().all(|v| v.is_finite()) {
+                    self.record_command(ScriptCommand::SetGimbalQuat { q_wxyz: q }, out_cmd);
+                }
+            }
+            HostImport::CameraTrigger => {
+                self.record_command(ScriptCommand::CameraTrigger, out_cmd);
+            }
             HostImport::None => return Err(()),
         }
         Ok(())
@@ -1625,6 +1766,10 @@ const fn command_priority(cmd: ScriptCommand) -> u8 {
         ScriptCommand::SendStatusText { .. } => 1,
         ScriptCommand::SetAuxServo { .. } => 2,
         ScriptCommand::RequestModeSwitch(_) => 3,
+        ScriptCommand::CameraTrigger => 2,
+        ScriptCommand::SetGimbalQuat { .. } => 2,
+        ScriptCommand::SetAttitudeQuat { .. } => 3,
+        ScriptCommand::SetNavTargetNed { .. } => 3,
     }
 }
 
@@ -1960,6 +2105,9 @@ mod tests {
                 ..Default::default()
             },
             armed: true,
+            wind_ne_mps: [0.0; 2],
+            rangefinder_m: 0.0,
+            adsb_threat_level: 0,
         }
     }
 
@@ -1979,6 +2127,9 @@ mod tests {
                 ..Default::default()
             },
             armed: true,
+            wind_ne_mps: [0.0; 2],
+            rangefinder_m: 0.0,
+            adsb_threat_level: 0,
         }
     }
 
@@ -2201,24 +2352,20 @@ mod tests {
         const WASM_RICH: &[u8] = &[
             0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic
             // Type section (id=1, size=10=0x0A)
-            0x01, 0x0A, 0x02,
-            0x60, 0x01, 0x7F, 0x01, 0x7F, // type 0: (i32) -> i32
+            0x01, 0x0A, 0x02, 0x60, 0x01, 0x7F, 0x01, 0x7F, // type 0: (i32) -> i32
             0x60, 0x00, 0x01, 0x7F, // type 1: () -> i32
             // Function section (id=3, size=3)
-            0x03, 0x03, 0x02, 0x00, 0x01,
-            // Memory section (id=5, size=3)
+            0x03, 0x03, 0x02, 0x00, 0x01, // Memory section (id=5, size=3)
             0x05, 0x03, 0x01, 0x00, 0x01,
             // Global section (id=6, size=6): 1 mutable i32 = 10
             0x06, 0x06, 0x01, 0x7F, 0x01, 0x41, 0x0A, 0x0B,
             // Export section (id=7, size=8): "step" -> func 1
             0x07, 0x08, 0x01, 0x04, b's', b't', b'e', b'p', 0x00, 0x01,
             // Code section (id=10, size = 1 + 1 + 7 + 1 + 26 = 36 = 0x24)
-            0x0A, 0x24, 0x02,
-            // Body 0 (helper): size = 7
+            0x0A, 0x24, 0x02, // Body 0 (helper): size = 7
             0x07, 0x00, 0x20, 0x00, 0xB2, 0x91, 0xA8, 0x0B,
             // Body 1 (step): size = 26 = 0x1A
-            0x1A, 0x00,
-            0x23, 0x00, // global.get 0
+            0x1A, 0x00, 0x23, 0x00, // global.get 0
             0x41, 0x01, // i32.const 1
             0x6A, // i32.add
             0x24, 0x00, // global.set 0
@@ -2310,13 +2457,11 @@ mod tests {
         //   )
         // )
         const WASM_CTRL: &[u8] = &[
-            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F,
-            0x03, 0x02, 0x01, 0x00,
-            0x07, 0x0A, 0x01, 0x06, b'u', b'p', b'd', b'a', b't', b'e', 0x00, 0x00,
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
+            0x7F, 0x03, 0x02, 0x01, 0x00, 0x07, 0x0A, 0x01, 0x06, b'u', b'p', b'd', b'a', b't',
+            b'e', 0x00, 0x00,
             // Code section: count=1, body_size=46 (0x2E), sec_size=48 (0x30)
-            0x0A, 0x30, 0x01, 0x2E,
-            0x01, 0x02, 0x7F, // 2x i32 locals (3)
+            0x0A, 0x30, 0x01, 0x2E, 0x01, 0x02, 0x7F, // 2x i32 locals (3)
             0x03, 0x40, // loop (2)
             0x20, 0x00, // local.get 0 (2)
             0x41, 0x01, // i32.const 1 (2)
@@ -2358,11 +2503,9 @@ mod tests {
 
         // 负返回值 -> Halted
         const WASM_HALT: &[u8] = &[
-            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F,
-            0x03, 0x02, 0x01, 0x00,
-            0x07, 0x0A, 0x01, 0x06, b'u', b'p', b'd', b'a', b't', b'e', 0x00, 0x00,
-            0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x7F, 0x0B, // i32.const -1
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
+            0x7F, 0x03, 0x02, 0x01, 0x00, 0x07, 0x0A, 0x01, 0x06, b'u', b'p', b'd', b'a', b't',
+            b'e', 0x00, 0x00, 0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x7F, 0x0B, // i32.const -1
         ];
         vm.load_module(WASM_HALT).unwrap();
         assert_eq!(
@@ -2378,25 +2521,20 @@ mod tests {
         const WASM_TELEM: &[u8] = &[
             0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
             // Type section: type 0 = ()->f32, type 1 = ()->i32 (size = 1 + 4 + 4 = 9)
-            0x01, 0x09, 0x02,
-            0x60, 0x00, 0x01, 0x7D,
-            0x60, 0x00, 0x01, 0x7F,
+            0x01, 0x09, 0x02, 0x60, 0x00, 0x01, 0x7D, 0x60, 0x00, 0x01, 0x7F,
             // Import section:
             //   0: "rp"."get_alt_m" : type 0 -> 3 + 10 + 2 = 15
             //   1: "rp"."is_armed"  : type 1 -> 3 + 9 + 2 = 14
             //   2: "rp"."now_ms"    : type 1 -> 3 + 7 + 2 = 12
             //   total = 1 + 15 + 14 + 12 = 42 = 0x2A
-            0x02, 0x2A, 0x03,
-            0x02, b'r', b'p', 0x09, b'g', b'e', b't', b'_', b'a', b'l', b't', b'_', b'm', 0x00, 0x00,
-            0x02, b'r', b'p', 0x08, b'i', b's', b'_', b'a', b'r', b'm', b'e', b'd', 0x00, 0x01,
-            0x02, b'r', b'p', 0x06, b'n', b'o', b'w', b'_', b'm', b's', 0x00, 0x01,
-            // Function section: func 3 -> type 1
-            0x03, 0x02, 0x01, 0x01,
-            // Export section: "update" -> func 3
+            0x02, 0x2A, 0x03, 0x02, b'r', b'p', 0x09, b'g', b'e', b't', b'_', b'a', b'l', b't',
+            b'_', b'm', 0x00, 0x00, 0x02, b'r', b'p', 0x08, b'i', b's', b'_', b'a', b'r', b'm',
+            b'e', b'd', 0x00, 0x01, 0x02, b'r', b'p', 0x06, b'n', b'o', b'w', b'_', b'm', b's',
+            0x00, 0x01, // Function section: func 3 -> type 1
+            0x03, 0x02, 0x01, 0x01, // Export section: "update" -> func 3
             0x07, 0x0A, 0x01, 0x06, b'u', b'p', b'd', b'a', b't', b'e', 0x00, 0x03,
             // Code section: body = 0x00 + call 1 + call 2 + call 0 + trunc + add + mul + end = 11 bytes
-            0x0A, 0x0D, 0x01, 0x0B, 0x00,
-            0x10, 0x01, // is_armed()
+            0x0A, 0x0D, 0x01, 0x0B, 0x00, 0x10, 0x01, // is_armed()
             0x10, 0x02, // now_ms()
             0x10, 0x00, // get_alt_m()
             0xA8, // i32.trunc_f32_s
@@ -2471,14 +2609,11 @@ mod tests {
         //     i32.const 999   ;; unreachable due to br 0
         //   )
         const WASM_ALU: &[u8] = &[
-            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F,
-            0x03, 0x02, 0x01, 0x00,
-            0x05, 0x03, 0x01, 0x00, 0x01,
-            0x07, 0x0A, 0x01, 0x06, b'u', b'p', b'd', b'a', b't', b'e', 0x00, 0x00,
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
+            0x7F, 0x03, 0x02, 0x01, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x0A, 0x01, 0x06,
+            b'u', b'p', b'd', b'a', b't', b'e', 0x00, 0x00,
             // Code: 1 body, body_size = 69 (0x45), sec_size = 71 (0x47)
-            0x0A, 0x47, 0x01, 0x45,
-            0x00, // 0 locals (1)
+            0x0A, 0x47, 0x01, 0x45, 0x00, // 0 locals (1)
             0x01, // nop (1)
             0x02, 0x7F, // block (result i32) (2)
             0x41, 0xE4, 0x00, // i32.const 100 (3)
@@ -2531,11 +2666,9 @@ mod tests {
 
         // 除零陷阱 -> Faulted
         const WASM_DIV0: &[u8] = &[
-            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F,
-            0x03, 0x02, 0x01, 0x00,
-            0x07, 0x0A, 0x01, 0x06, b'u', b'p', b'd', b'a', b't', b'e', 0x00, 0x00,
-            0x0A, 0x09, 0x01, 0x07, 0x00, 0x41, 0x0A, 0x41, 0x00, 0x6D, 0x0B,
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
+            0x7F, 0x03, 0x02, 0x01, 0x00, 0x07, 0x0A, 0x01, 0x06, b'u', b'p', b'd', b'a', b't',
+            b'e', 0x00, 0x00, 0x0A, 0x09, 0x01, 0x07, 0x00, 0x41, 0x0A, 0x41, 0x00, 0x6D, 0x0B,
         ];
         vm.load_module(WASM_DIV0).unwrap();
         assert_eq!(

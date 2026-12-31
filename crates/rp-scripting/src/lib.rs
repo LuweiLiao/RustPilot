@@ -58,14 +58,36 @@ pub struct ScriptReadSnapshot {
     pub state: VehicleState,
     pub battery: BatteryStatus,
     pub armed: bool,
+    pub wind_ne_mps: [f32; 2],
+    pub rangefinder_m: f32,
+    pub adsb_threat_level: u8,
 }
 
 /// 脚本允许发出的受限控制请求（必须经由 `rp-flight-core` 安全仲裁器裁决）
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ScriptCommand {
-    SendStatusText { severity: u8, code: u16 },
+    SendStatusText {
+        severity: u8,
+        code: u16,
+    },
     RequestModeSwitch(FlightMode),
-    SetAuxServo { channel: u8, normalized: f32 },
+    SetAuxServo {
+        channel: u8,
+        normalized: f32,
+    },
+    SetNavTargetNed {
+        north_m: f32,
+        east_m: f32,
+        down_m: f32,
+    },
+    SetAttitudeQuat {
+        q_wxyz: [f32; 4],
+        thrust: f32,
+    },
+    SetGimbalQuat {
+        q_wxyz: [f32; 4],
+    },
+    CameraTrigger,
 }
 
 /// 纯 Rust 脚本引擎统一后端契约（`wasmi` / `piccolo` / 静态 Rust 插件通用）

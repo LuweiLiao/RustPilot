@@ -1,4 +1,7 @@
-#![cfg_attr(feature = "renode-sim", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(
+    feature = "renode-sim",
+    allow(dead_code, unused_imports, unused_variables)
+)]
 
 //! CUAV X7+ 双速率硬抢占实时控制与估计引擎（v0.5 High-Rate Dual-Loop）：
 //!
@@ -38,15 +41,17 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker};
 use heapless::String;
 
-use rp_bus::{ActuatorCommand, BatteryStatus, ImuFiltered, ImuSample, RcInput, TimestampUs, VehicleState};
+use rp_bus::{
+    ActuatorCommand, BatteryStatus, ImuFiltered, ImuSample, RcInput, TimestampUs, VehicleState,
+};
 use rp_control::{
-    ActuatorFeedback, AllocationStatus, AttitudeControlMode, AttitudeRateSetpoint, CascadedPidController,
-    ControlAllocator, DynamicAllocator, FftPeakTracker, HarmonicNotchBank, InnerLoopController,
+    ActuatorFeedback, AllocationStatus, AttitudeControlMode, AttitudeRateSetpoint,
+    CascadedPidController, ControlAllocator, DynamicAllocator, FftPeakTracker, HarmonicNotchBank,
+    InnerLoopController,
 };
 use rp_drivers::ext_sensors::dshot::{encode_frame, throttle_from_normalized, DShotRate};
 use rp_drivers::ms5611::{
-    self, Ms5611Prom, CMD_ADC_READ, CMD_CONVERT_D1_4096, CMD_CONVERT_D2_4096,
-    STANDARD_SEA_LEVEL_PA,
+    self, Ms5611Prom, CMD_ADC_READ, CMD_CONVERT_D1_4096, CMD_CONVERT_D2_4096, STANDARD_SEA_LEVEL_PA,
 };
 use rp_drivers::{icm20689, icm42688p, rm3100, SensorRotation};
 use rp_estimator::{
@@ -55,9 +60,9 @@ use rp_estimator::{
     STANDARD_GRAVITY_MPS2,
 };
 use rp_flight_core::{
-    Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, MissionItem,
-    MotorTestController, MotorTestRejectReason, MotorTestRequest, SafetyOutputStage,
-    LandingTargetObservation, TrafficTarget,
+    Armed, Disarmed, FailsafeAction, FailsafeArbiter, FlightModeManager, LandingTargetObservation,
+    MissionItem, MotorTestController, MotorTestRejectReason, MotorTestRequest, SafetyOutputStage,
+    TrafficTarget,
 };
 use rp_math::{BodyFrd, EulerRpy, Meters, Mps, Mps2, Quat, RadPerSec, Vec3, WorldNed};
 use rp_params::CoreParams;
@@ -499,6 +504,7 @@ pub struct RtSnapshot {
     pub temp_c: f32,
     pub prearm_mask: u8,
     pub cal_active: bool,
+    pub attitude_wxyz: [f32; 4],
     pub target_att_wxyz: [f32; 4],
     pub target_thrust: f32,
     #[allow(dead_code)]
@@ -575,6 +581,7 @@ impl Default for RtSnapshot {
             temp_c: 25.0,
             prearm_mask: 0x05,
             cal_active: false,
+            attitude_wxyz: [1.0, 0.0, 0.0, 0.0],
             target_att_wxyz: [1.0, 0.0, 0.0, 0.0],
             target_thrust: 0.0,
             home_valid: false,
@@ -767,6 +774,7 @@ static RT_SNAPSHOT: CriticalSectionMutex<Cell<RtSnapshot>> =
         temp_c: 25.0,
         prearm_mask: 0x05,
         cal_active: false,
+        attitude_wxyz: [1.0, 0.0, 0.0, 0.0],
         target_att_wxyz: [1.0, 0.0, 0.0, 0.0],
         target_thrust: 0.0,
         home_valid: false,
@@ -1299,9 +1307,8 @@ pub async fn p1_fast_control_task(
                 match cal_cmd {
                     CalCommand::Gyro => {
                         dtcm.gyro_cal.start(2000, 0.08);
-                        let _ = CAL_EVENT_CH.try_send(CalEvent::StatusMsg(
-                            "Gyro cal started: keep vehicle still",
-                        ));
+                        let _ = CAL_EVENT_CH
+                            .try_send(CalEvent::StatusMsg("Gyro cal started: keep vehicle still"));
                     }
                     CalCommand::AccelStart => {
                         dtcm.accel_cal.start();
@@ -1809,9 +1816,12 @@ pub async fn p1_fast_control_task(
             }
         }
         let mtest_active = !act_cmd.armed
-            && dtcm
-                .motor_test
-                .update(tick_start_us, act_cmd.armed, safety_engaged, &mut test_pwm16);
+            && dtcm.motor_test.update(
+                tick_start_us,
+                act_cmd.armed,
+                safety_engaged,
+                &mut test_pwm16,
+            );
 
         let cpu_us = Instant::now().as_micros().saturating_sub(cpu_start_us) as u32;
         if cpu_us > win_max_cpu_us {
@@ -2034,10 +2044,7 @@ pub async fn p2_eskf_fusion_task(
 
         // 5. 10 Hz GNSS 位置与速度融合
         let gnss = read_gnss_fix();
-        if p2_count % 10 == 7
-            && gnss.fix.valid_fix
-            && gnss.fix.timestamp.as_u64() != last_gnss_ts
-        {
+        if p2_count % 10 == 7 && gnss.fix.valid_fix && gnss.fix.timestamp.as_u64() != last_gnss_ts {
             last_gnss_ts = gnss.fix.timestamp.as_u64();
             if let Some(pos_ned) = gnss.local_ned {
                 let _ = dtcm.eskf.fuse_gnss_pos_vel(
@@ -2070,7 +2077,8 @@ pub async fn p2_eskf_fusion_task(
 
         // 7. 模式切换、Home 设置、Failsafe 仲裁与外环制导（生成 AttitudeRateSetpoint 馈入 4 kHz P1）
         if let Some((lat_e7, lon_e7, alt_m)) = HOME_CMD_SIGNAL.try_take() {
-            dtcm.mode_mgr.set_home_from_state(&state, lat_e7, lon_e7, alt_m);
+            dtcm.mode_mgr
+                .set_home_from_state(&state, lat_e7, lon_e7, alt_m);
             push_status_event(6, "EKF3 IMU0 origin set");
         }
         if let Some(target_ned) = GUIDED_TARGET_SIGNAL.try_take() {
@@ -2201,6 +2209,7 @@ pub async fn p2_eskf_fusion_task(
                 temp_c: pkt.temp_c,
                 prearm_mask,
                 cal_active: pkt.cal_active,
+                attitude_wxyz: state.att_b2n.wxyz,
                 target_att_wxyz: setpoint.target_att.wxyz,
                 target_thrust: setpoint.collective_thrust,
                 home_valid: dtcm.mode_mgr.home.valid,
