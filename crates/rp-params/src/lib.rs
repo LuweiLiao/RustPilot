@@ -390,9 +390,24 @@ pub struct CoreParams {
     pub serial4_protocol: i8,
     pub serial5_protocol: i8,
     pub osd_type: u8,
+    /// Auxiliary switch options for RC5..RC8 (ArduPilot RCx_OPTION values).
+    pub rc5_option: u16,
+    pub rc6_option: u16,
+    pub rc7_option: u16,
+    pub rc8_option: u16,
 }
 
+pub const RC_OPTION_DO_NOTHING: u16 = 0;
+pub const RC_OPTION_MOTOR_ESTOP: u16 = 31;
+pub const RC_OPTION_MOTOR_INTERLOCK: u16 = 32;
+pub const RC_OPTION_ARM_DISARM: u16 = 41;
+pub const RC_OPTION_ARM_DISARM_AIRMODE: u16 = 153;
+
 impl CoreParams {
+    pub const fn rc_aux_option(&self, channel: usize) -> u16 {
+        match channel { 5 => self.rc5_option, 6 => self.rc6_option, 7 => self.rc7_option, 8 => self.rc8_option, _ => RC_OPTION_DO_NOTHING }
+    }
+
     /// 编译期常量默认构造（供嵌入式固件 `static SHARED_PARAMS: Mutex<..., CoreParams>` 零开销静态初始化）
     pub const fn const_default() -> Self {
         Self {
@@ -489,9 +504,9 @@ impl CoreParams {
             batt_amp_pervlt: 24.0,
             batt_amp_offset: 0.0,
             // 83..86 Safety Switch / Buzzer / DShot Motor Output
-            brd_safety_deflt: false,
+            brd_safety_deflt: true,
             ntf_buzz_types: 1,
-            mot_pwm_type: 0,
+            mot_pwm_type: 6,
             // 86..108 System/Board ID, Sensor 24-bit DEVID/HWID & 4kHz Inner-Loop Tuning
             sysid_thismav: 1,
             sysid_mygcs: 255,
@@ -579,6 +594,10 @@ impl CoreParams {
             serial4_protocol: 33,
             serial5_protocol: 23,
             osd_type: 5,
+            rc5_option: RC_OPTION_DO_NOTHING,
+            rc6_option: RC_OPTION_DO_NOTHING,
+            rc7_option: RC_OPTION_DO_NOTHING,
+            rc8_option: RC_OPTION_DO_NOTHING,
         }
     }
 
@@ -1461,7 +1480,7 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
         ap_units: "",
         min: 0.0,
         max: 1.0,
-        default_ap: 0.0,
+        default_ap: 1.0,
         scale_to_si: 1.0,
     },
     ParamMeta {
@@ -1481,7 +1500,7 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
         ap_units: "",
         min: 0.0,
         max: 8.0,
-        default_ap: 0.0,
+        default_ap: 6.0,
         scale_to_si: 1.0,
     },
     // --- 86..91: System & Board Identity ---
@@ -2634,9 +2653,9 @@ mod tests {
         assert!((p.batt_volt_mult - 18.0).abs() < 1e-6);
         assert!((p.batt_amp_pervlt - 24.0).abs() < 1e-6);
         assert!((p.batt_amp_offset - 0.0).abs() < 1e-6);
-        assert!(!p.brd_safety_deflt);
+        assert!(p.brd_safety_deflt);
         assert_eq!(p.ntf_buzz_types, 1);
-        assert_eq!(p.mot_pwm_type, 0);
+        assert_eq!(p.mot_pwm_type, 6);
 
         // 写入传感器校准参数
         assert_eq!(p.set_ap_by_name("INS_ACCOFFS_X", -0.15).unwrap(), 64);

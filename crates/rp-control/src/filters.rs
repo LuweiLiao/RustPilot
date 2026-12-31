@@ -15,6 +15,42 @@ pub const FFT_SIZE: usize = 64;
 /// 64 点 FFT 单边频谱 bin 数量（含 DC 到 Nyquist）
 const FFT_HALF: usize = FFT_SIZE / 2;
 
+/// Second-order Butterworth low-pass for gyro anti-aliasing before decimation.
+#[derive(Copy, Clone, Debug)]
+pub struct BiquadLpf {
+    b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, z1: f32, z2: f32,
+}
+
+impl BiquadLpf {
+    pub fn new(sample_hz: f32, cutoff_hz: f32) -> Self {
+        let mut out = Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 };
+        out.reconfigure(sample_hz, cutoff_hz);
+        out
+    }
+
+    pub fn reconfigure(&mut self, sample_hz: f32, cutoff_hz: f32) {
+        if !sample_hz.is_finite() || !cutoff_hz.is_finite() || sample_hz <= 0.0 || cutoff_hz <= 0.0 { return; }
+        let fc = clamp_f32(cutoff_hz, 1.0, sample_hz * 0.45);
+        let w = TAU * fc / sample_hz;
+        let (s, c) = libm::sincosf(w);
+        let alpha = s / (2.0 * core::f32::consts::SQRT_2);
+        let a0 = 1.0 + alpha;
+        self.b0 = (1.0 - c) * 0.5 / a0;
+        self.b1 = (1.0 - c) / a0;
+        self.b2 = self.b0;
+        self.a1 = -2.0 * c / a0;
+        self.a2 = (1.0 - alpha) / a0;
+    }
+
+    #[inline] pub fn apply(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+    pub fn reset(&mut self, x: f32) { self.z1 = x * (1.0 - self.b0); self.z2 = x * (self.b2 - self.a2); }
+}
+
 /// 二阶陷波滤波器（Direct Form II Transposed，带安全 Nyquist 限幅与可调衰减深度）
 #[derive(Copy, Clone, Debug)]
 pub struct BiquadNotch {
@@ -74,7 +110,7 @@ impl BiquadNotch {
             || !bandwidth_hz.is_finite()
             || !attenuation_db.is_finite()
             || sample_hz <= 0.0
-            || center_hz <= 0.5
+            || center_hz < 45.0
             || center_hz >= sample_hz * 0.48
             || bandwidth_hz <= 0.0
         {
@@ -89,7 +125,7 @@ impl BiquadNotch {
         }
 
         let nyquist_safe = sample_hz * 0.48;
-        let fc = clamp_f32(center_hz, 0.5, nyquist_safe);
+        let fc = clamp_f32(center_hz, 45.0, nyquist_safe);
         let bw = clamp_f32(bandwidth_hz, 0.5, fc * 1.5);
         let atten = clamp_f32(attenuation_db, 0.0, 80.0);
 
@@ -154,6 +190,7 @@ pub struct HarmonicNotchBank<const HARMONICS: usize = 3> {
     max_freq_hz: f32,
     center_hz: f32,
     freq_smoothing_alpha: f32,
+    harmonic_mask: u32,
 }
 
 impl<const HARMONICS: usize> HarmonicNotchBank<HARMONICS> {
@@ -164,7 +201,7 @@ impl<const HARMONICS: usize> HarmonicNotchBank<HARMONICS> {
         } else {
             1000.0
         };
-        let min_freq_hz = 10.0;
+        let min_freq_hz = 45.0;
         let max_freq_hz = safe_fs * 0.45;
         let init_center = clamp_f32(center_hz, min_freq_hz, max_freq_hz);
         let mut bank = Self {
@@ -176,6 +213,7 @@ impl<const HARMONICS: usize> HarmonicNotchBank<HARMONICS> {
             max_freq_hz,
             center_hz: init_center,
             freq_smoothing_alpha: 1.0,
+            harmonic_mask: if HARMONICS >= 32 { u32::MAX } else { (1u32 << HARMONICS) - 1 },
         };
         bank.reconfigure_all(init_center);
         bank
@@ -184,9 +222,15 @@ impl<const HARMONICS: usize> HarmonicNotchBank<HARMONICS> {
     /// 配置中心频率跟踪的合法范围 `[min_hz, max_hz]`
     pub fn set_freq_bounds(&mut self, min_hz: f32, max_hz: f32) {
         let safe_max = clamp_f32(max_hz, 1.0, self.sample_hz * 0.47);
-        let safe_min = clamp_f32(min_hz, 1.0, safe_max);
+        let safe_min = clamp_f32(min_hz.max(45.0), 45.0, safe_max);
         self.min_freq_hz = safe_min;
         self.max_freq_hz = safe_max;
+    }
+
+    /// Configure enabled harmonics using the ArduPilot INS_HNTCH_HMNCS mask.
+    pub fn set_harmonic_mask(&mut self, mask: u32) {
+        self.harmonic_mask = mask;
+        self.reconfigure_all(self.center_hz);
     }
 
     /// 设置中心频率更新的一阶平滑系数 `alpha`（`(0.0..=1.0]`，1.0 表示无滞后立即更新）
@@ -224,6 +268,10 @@ impl<const HARMONICS: usize> HarmonicNotchBank<HARMONICS> {
 
     fn reconfigure_all(&mut self, base_hz: f32) {
         for h in 0..HARMONICS {
+            if (self.harmonic_mask & (1u32 << h)) == 0 {
+                for axis in 0..3 { self.notches[axis][h] = BiquadNotch::passthrough(); }
+                continue;
+            }
             let mult = (h + 1) as f32;
             let harmonic_hz = base_hz * mult;
             // 等 Q 值缩放各次谐波带宽（与 ArduPilot HarmonicNotchFilter 一致）
@@ -300,7 +348,7 @@ impl FftPeakTracker {
             1000.0
         };
         let safe_max = clamp_f32(max_hz, 2.0, safe_fs * 0.48);
-        let safe_min = clamp_f32(min_hz, 1.0, safe_max);
+        let safe_min = clamp_f32(min_hz.max(45.0), 45.0, safe_max);
         Self {
             sample_hz: safe_fs,
             min_hz: safe_min,

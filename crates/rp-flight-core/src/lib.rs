@@ -74,6 +74,55 @@ pub struct PreArmFlags {
     pub emergency_killed: bool,
 }
 
+/// Detailed pre-arm inputs. Integrators can populate the optional health and
+/// calibration signals from their estimator and board drivers without changing
+/// the legacy `try_arm` call signature.
+#[derive(Copy, Clone, Debug)]
+pub struct PreArmChecks {
+    pub safety_switch_disengaged: bool,
+    pub emergency_stop: bool,
+    pub gyro_calibrated: bool,
+    pub accel_calibrated: bool,
+    pub imu_healthy: bool,
+    pub imu_agreeing: bool,
+    pub baro_healthy: bool,
+    pub compass_healthy: bool,
+    pub board_5v: f32,
+    pub rc_present: bool,
+    pub rc_calibrated: bool,
+    pub position_required: bool,
+    pub arming_check: u32,
+}
+
+impl Default for PreArmChecks {
+    fn default() -> Self {
+        Self { safety_switch_disengaged: true, emergency_stop: false, gyro_calibrated: true,
+            accel_calibrated: true, imu_healthy: true, imu_agreeing: true, baro_healthy: true,
+            compass_healthy: true, board_5v: 5.0, rc_present: true, rc_calibrated: true,
+            position_required: false, arming_check: u32::MAX }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PreArmFailure(pub &'static str);
+
+impl PreArmFailure {
+    pub const fn reason(self) -> &'static str { self.0 }
+}
+
+pub mod prearm_bits {
+    pub const ALL: u32 = 1 << 0;
+    pub const BARO: u32 = 1 << 1;
+    pub const COMPASS: u32 = 1 << 2;
+    pub const GPS: u32 = 1 << 3;
+    pub const INS: u32 = 1 << 4;
+    pub const PARAMS: u32 = 1 << 5;
+    pub const RC: u32 = 1 << 6;
+    pub const VOLTAGE: u32 = 1 << 7;
+    pub const LOGGING: u32 = 1 << 8;
+    pub const SAFETY: u32 = 1 << 9;
+}
+
 impl PreArmFlags {
     pub const fn all_ok(&self) -> bool {
         !self.attitude_unhealthy
@@ -116,7 +165,8 @@ impl SafetyOutputStage<Disarmed> {
     ) -> Result<SafetyOutputStage<Armed>, (Self, PreArmFlags)> {
         let flags = PreArmFlags {
             attitude_unhealthy: !state.attitude_healthy,
-            battery_too_low: battery.healthy && battery.voltage_v < params.batt_low_volt,
+            battery_too_low: params.batt_monitor != 0
+                && (!battery.healthy || battery.voltage_v < params.batt_arm_volt.max(params.batt_low_volt)),
             rc_failsafe: rc.failsafe,
             throttle_not_low: rc.throttle > 0.08,
             emergency_killed,
@@ -126,6 +176,30 @@ impl SafetyOutputStage<Disarmed> {
         } else {
             Err((self, flags))
         }
+    }
+
+    /// Full pre-arm gate with explicit health and calibration evidence.
+    pub fn try_arm_checked(
+        self,
+        state: &VehicleState,
+        battery: &BatteryStatus,
+        rc: &RcInput,
+        params: &CoreParams,
+        checks: &PreArmChecks,
+    ) -> Result<SafetyOutputStage<Armed>, (Self, PreArmFailure)> {
+        let enabled = |bit: u32| checks.arming_check != 0 &&
+            (checks.arming_check & prearm_bits::ALL != 0 || checks.arming_check & bit != 0);
+        let fail = |s| Err((self, PreArmFailure(s)));
+        if enabled(prearm_bits::SAFETY) && !checks.safety_switch_disengaged { return fail("PreArm: safety switch engaged"); }
+        if checks.emergency_stop { return fail("PreArm: emergency stop active"); }
+        if enabled(prearm_bits::INS) && (!checks.gyro_calibrated || !checks.accel_calibrated || !checks.imu_healthy || !checks.imu_agreeing || !state.attitude_healthy) { return fail("PreArm: IMU calibration or health failure"); }
+        if enabled(prearm_bits::BARO) && !checks.baro_healthy { return fail("PreArm: barometer unhealthy"); }
+        if enabled(prearm_bits::COMPASS) && params.compass_enable && !checks.compass_healthy { return fail("PreArm: compass unhealthy"); }
+        if enabled(prearm_bits::VOLTAGE) && !(4.3..=5.5).contains(&checks.board_5v) { return fail("PreArm: board 5V rail out of range"); }
+        if params.batt_monitor != 0 && (!battery.healthy || battery.voltage_v < params.batt_arm_volt.max(params.batt_low_volt)) { return fail("PreArm: battery unhealthy or voltage low"); }
+        if enabled(prearm_bits::RC) && (!checks.rc_present || rc.failsafe || rc.throttle >= 0.08 || !checks.rc_calibrated) { return fail("PreArm: RC unavailable, failsafe, throttle high, or calibration invalid"); }
+        if checks.position_required && !state.position_healthy { return fail("PreArm: position estimate unhealthy"); }
+        Ok(SafetyOutputStage { _state: PhantomData })
     }
 }
 

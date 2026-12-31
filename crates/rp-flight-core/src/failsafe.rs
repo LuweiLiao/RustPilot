@@ -4,6 +4,7 @@
 //! 飞行模式各自实现一套互相冲突的失控逻辑。
 
 use rp_math::clamp_f32;
+use rp_params::CoreParams;
 
 /// 触发失控的来源，按安全优先级排序。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,6 +38,7 @@ pub struct FailsafeInputs {
     pub battery_healthy: bool,
     pub landed: bool,
     pub armed: bool,
+    pub position_healthy: bool,
 }
 
 /// 各类失控的动作策略。
@@ -119,6 +121,14 @@ impl Default for AdvancedFailsafeArbiter {
 }
 
 impl AdvancedFailsafeArbiter {
+    pub fn apply_params(&mut self, params: &CoreParams) {
+        self.low_voltage_v = params.batt_low_volt;
+        self.critical_voltage_v = params.batt_crt_volt;
+        self.policy.gcs_action = action_from_param(params.fs_gcs_enable, self.policy.gcs_action);
+        self.policy.ekf_action = action_from_param(params.fs_ekf_action, self.policy.ekf_action);
+        self.policy.battery_low_action = action_from_param(params.batt_fs_low_act, self.policy.battery_low_action);
+        self.policy.battery_critical_action = action_from_param(params.batt_fs_crt_act, self.policy.battery_critical_action);
+    }
     pub fn reset(&mut self) {
         self.active_source = FailsafeSource::None;
         self.active_action = super::FailsafeAction::None;
@@ -197,10 +207,14 @@ impl AdvancedFailsafeArbiter {
             return (FailsafeSource::GcsLink, self.policy.gcs_action);
         }
         if input.gps_unhealthy && !input.landed {
-            return (FailsafeSource::Gps, self.policy.gps_action);
+            return (FailsafeSource::Gps, if input.position_healthy { self.policy.gps_action } else { super::FailsafeAction::LandImmediately });
         }
         (FailsafeSource::None, super::FailsafeAction::None)
     }
+}
+
+fn action_from_param(value: u8, fallback: super::FailsafeAction) -> super::FailsafeAction {
+    match value { 0 => super::FailsafeAction::None, 1 => super::FailsafeAction::LandImmediately, 2 => super::FailsafeAction::ReturnToLaunch, 3 => super::FailsafeAction::DisarmKill, _ => fallback }
 }
 
 #[cfg(test)]
