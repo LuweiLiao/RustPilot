@@ -253,8 +253,7 @@ mod tests {
         let mut ctrl = DualQuatSe3Controller::new(cfg);
 
         // 目标位姿：三维平移 [4, -3, -5] m + 复合大姿态（+90° 垂直俯仰后接 180° 滚转倒置！）
-        let q_pitch90: Quat<BodyFrd, WorldNed> =
-            Quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
+        let q_pitch90: Quat<BodyFrd, WorldNed> = Quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
         let q_roll180: Quat<BodyFrd, BodyFrd> = Quat::from_axis_angle([1.0, 0.0, 0.0], PI);
         let target_rot = Quat::compose(q_pitch90, q_roll180);
         let target_pos: Vec3<WorldNed, Meters> = Vec3::new(4.0, -3.0, -5.0);

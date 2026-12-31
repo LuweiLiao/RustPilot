@@ -304,7 +304,9 @@ impl AutoTuneController {
         self.iteration = self.iteration.saturating_add(1);
         let target = self.config.twitch_rate_rad_s.max(0.2);
         let overshoot = (self.peak_rate - target) / target;
-        let rise_t = self.rise_time_s.unwrap_or(self.config.max_twitch_duration_s);
+        let rise_t = self
+            .rise_time_s
+            .unwrap_or(self.config.max_twitch_duration_s);
 
         let aggr = clamp_f32(self.config.aggressiveness, 0.02, 0.35);
         let os_high = aggr * 1.6;
@@ -393,11 +395,18 @@ impl AutoTuneController {
     }
 
     fn clamp_candidate_gains(&mut self) {
-        for g in [&mut self.candidate_gains.roll, &mut self.candidate_gains.pitch] {
+        for g in [
+            &mut self.candidate_gains.roll,
+            &mut self.candidate_gains.pitch,
+        ] {
             g.rate_kp = clamp_f32(g.rate_kp, self.config.min_rate_kp, self.config.max_rate_kp);
             g.rate_ki = clamp_f32(g.rate_ki, self.config.min_rate_kp, self.config.max_rate_kp);
             g.rate_kd = clamp_f32(g.rate_kd, self.config.min_rate_kd, self.config.max_rate_kd);
-            g.angle_kp = clamp_f32(g.angle_kp, self.config.min_angle_kp, self.config.max_angle_kp);
+            g.angle_kp = clamp_f32(
+                g.angle_kp,
+                self.config.min_angle_kp,
+                self.config.max_angle_kp,
+            );
         }
     }
 }
@@ -432,9 +441,21 @@ mod tests {
                 return (out.state, tuner.tuned_gains());
             }
 
-            let kp = [out.active_gains.roll.rate_kp, out.active_gains.pitch.rate_kp, 0.18];
-            let kd = [out.active_gains.roll.rate_kd, out.active_gains.pitch.rate_kd, 0.0];
-            let ki = [out.active_gains.roll.rate_ki * 0.5, out.active_gains.pitch.rate_ki * 0.5, 0.02];
+            let kp = [
+                out.active_gains.roll.rate_kp,
+                out.active_gains.pitch.rate_kp,
+                0.18,
+            ];
+            let kd = [
+                out.active_gains.roll.rate_kd,
+                out.active_gains.pitch.rate_kd,
+                0.0,
+            ];
+            let ki = [
+                out.active_gains.roll.rate_ki * 0.5,
+                out.active_gains.pitch.rate_ki * 0.5,
+                0.02,
+            ];
 
             for i in 0..2 {
                 // 静置期间通过弱角度回正控制让机身回平；激励期间追踪目标角速率脉冲
@@ -470,8 +491,14 @@ mod tests {
         let (state, gains) = simulate_autotune(sluggish, 0.015);
         assert_eq!(state, AutoTuneState::Converged);
         let g = gains.expect("converged autotune must yield tuned gains");
-        assert!(g.roll.rate_kp > sluggish.roll_rate_kp, "roll Kp should increase from sluggish");
-        assert!(g.pitch.rate_kp > sluggish.pitch_rate_kp, "pitch Kp should increase from sluggish");
+        assert!(
+            g.roll.rate_kp > sluggish.roll_rate_kp,
+            "roll Kp should increase from sluggish"
+        );
+        assert!(
+            g.pitch.rate_kp > sluggish.pitch_rate_kp,
+            "pitch Kp should increase from sluggish"
+        );
         assert!(g.roll.angle_kp >= 2.0 && g.roll.angle_kp <= 10.0);
     }
 
