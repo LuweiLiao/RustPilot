@@ -664,7 +664,13 @@ fn read_stm32_uid_words() -> (u32, u32, u32) {
 
 fn format_stm32_uid(out: &mut String<32>) {
     let (w0, w1, w2) = read_stm32_uid_words();
-    let _ = write!(out, "{:08X}{:08X}{:08X}", w0, w1, w2);
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for word in [w0, w1, w2] {
+        for shift in (0..8).rev() {
+            let nibble = ((word >> (shift * 4)) & 0xF) as usize;
+            let _ = out.push(HEX[nibble] as char);
+        }
+    }
 }
 
 fn stm32_uid_u64() -> u64 {
