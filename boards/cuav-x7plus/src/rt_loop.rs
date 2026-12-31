@@ -78,7 +78,7 @@ use crate::dshot_dma::{
 };
 use crate::power_adc;
 use crate::pwm::{X7AuxPwm, X7PwmOutputs};
-use crate::safety_buzzer::{self, TonePattern};
+use crate::safety_buzzer::{self, TonePattern as BuzzerTonePattern};
 
 // ============================================================================
 // 双速率实时调度常量与 NVIC 中断优先级表
@@ -1915,7 +1915,7 @@ pub async fn p1_fast_control_task(
                 if ctrl_in.arm_request {
                     if safety_engaged || ctrl_in.emergency_stop {
                         set_arm_request(false);
-                        safety_buzzer::play_tone(TonePattern::CalFail);
+                        safety_buzzer::play_tone(BuzzerTonePattern::CalFail);
                         push_status_event(
                             3,
                             if safety_engaged {
@@ -1951,7 +1951,7 @@ pub async fn p1_fast_control_task(
                                 dtcm.motor_test.stop();
                                 dtcm.pid.reset();
                                 prev_sat = AllocationStatus::default();
-                                safety_buzzer::play_tone(TonePattern::Arming);
+                                safety_buzzer::play_tone(BuzzerTonePattern::Arming);
                                 safety_buzzer::set_system_armed(true);
                                 on_ground = true;
                                 push_status_event(6, "Arming motors");
@@ -1964,7 +1964,7 @@ pub async fn p1_fast_control_task(
                             }
                             Err((still_disarmed, flags)) => {
                                 set_arm_request(false);
-                                safety_buzzer::play_tone(TonePattern::CalFail);
+                                safety_buzzer::play_tone(BuzzerTonePattern::CalFail);
                                 push_status_event(3, flags.reason());
                                 let cmd = still_disarmed.safe_disarmed_frame(now_ts);
                                 (ArmStage::Disarmed(still_disarmed), cmd)
@@ -1988,7 +1988,7 @@ pub async fn p1_fast_control_task(
                     on_ground = true;
                     dtcm.pid.reset();
                     prev_sat = AllocationStatus::default();
-                    safety_buzzer::play_tone(TonePattern::Disarm);
+                    safety_buzzer::play_tone(BuzzerTonePattern::Disarm);
                     push_status_event(6, "Disarming motors");
                     let cmd = disarmed.safe_disarmed_frame(now_ts);
                     (ArmStage::Disarmed(disarmed), cmd)
@@ -2747,3 +2747,7 @@ pub async fn diag_uart_task(mut uart: Uart<'static, Blocking>) -> ! {
         }
     }
 }
+
+
+
+

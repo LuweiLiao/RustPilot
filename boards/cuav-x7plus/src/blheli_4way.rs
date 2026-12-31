@@ -11,7 +11,7 @@
 
 use embassy_time::{Instant, Timer};
 
-use crate::am32_esc::{
+use rp_hal_stm32::am32_onewire::{
     bl_connect, bl_erase_page, bl_exit_bootloader, bl_keep_alive, bl_read_flash_slice,
     bl_verify_flash_slice, bl_write_flash_slice, calibrate_bit_cycles, pin_mode_output,
     restore_all_pins, save_all_pins, SavedPinConfig, BR_ERROR_VERIFY, BR_SUCCESS, MAX_BL_CHUNK,
@@ -241,7 +241,7 @@ impl BlHeli4WaySession {
             return true;
         }
         let snap = crate::rt_loop::read_snapshot();
-        if snap.armed || snap.motor_test_active || crate::safety_buzzer::is_safety_engaged() {
+        if snap.armed || snap.motor_test_active || rp_hal_stm32::safety_buzzer::is_safety_engaged() {
             return false;
         }
 

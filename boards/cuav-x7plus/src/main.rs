@@ -14,20 +14,20 @@
 //!   * `SDMMC1` 纯 Rust FAT32 黑匣子 + 可写 MAVFTP `/APM/SCRIPTS/MAIN.WASM` 热重载 + `PB4` DMA SBUS + `USART2` TELEM1
 
 #[cfg(not(feature = "renode-sim"))]
-mod am32_esc;
+mod am32_esc { pub use rp_hal_stm32::am32_onewire::*; }
 #[cfg(not(feature = "renode-sim"))]
 mod blheli_4way;
-mod dshot_dma;
+mod dshot_dma { pub use rp_hal_stm32::dshot_dma::*; pub type X7DShotOutputs<'d> = Stm32DShotTim5<'d>; }
 #[allow(dead_code)]
-mod fram;
+mod fram { pub use rp_hal_stm32::fram::*; }
 mod periph;
-mod power_adc;
+mod power_adc { pub use rp_hal_stm32::power_adc::*; pub type X7PowerAdc<'d> = Stm32PowerAdc<'d>; #[embassy_executor::task] pub async fn power_adc_task(power_adc: Stm32PowerAdc<'static>) -> ! { rp_hal_stm32::power_adc::run_power_adc_loop(power_adc).await } }
 #[allow(dead_code)]
-mod pwm;
-mod rcin_pb4;
+mod pwm { pub use rp_hal_stm32::pwm::*; pub type X7PwmOutputs<'d> = Stm32PwmOutputs<'d>; pub type X7AuxPwm<'d> = Stm32AuxPwm<'d>; }
+mod rcin_pb4 { pub use rp_hal_stm32::rcin_tim3_dma::*; #[embassy_executor::task] pub async fn rcin_pb4_task(pb4: embassy_stm32::Peri<'static, embassy_stm32::peripherals::PB4>, tim3: embassy_stm32::Peri<'static, embassy_stm32::peripherals::TIM3>, dma: embassy_stm32::Peri<'static, embassy_stm32::peripherals::DMA2_CH0>) -> ! { let mut c = RcinTim3DmaCapture::init(pb4, tim3, dma); loop { c.poll_edges(|_, _| {}); embassy_time::Timer::after_millis(1).await; } } }
 mod rt_loop;
-mod safety_buzzer;
-mod sdlog;
+mod safety_buzzer { pub use rp_hal_stm32::safety_buzzer::*; #[embassy_executor::task] pub async fn safety_switch_task(btn: embassy_stm32::Peri<'static, embassy_stm32::peripherals::PE10>, led: embassy_stm32::Peri<'static, embassy_stm32::peripherals::PE12>) -> ! { rp_hal_stm32::safety_buzzer::run_safety_switch_loop(btn, led).await } #[embassy_executor::task] pub async fn buzzer_tone_task(tim15: embassy_stm32::Peri<'static, embassy_stm32::peripherals::TIM15>, pe5: embassy_stm32::Peri<'static, embassy_stm32::peripherals::PE5>) -> ! { rp_hal_stm32::safety_buzzer::run_buzzer_tone_loop(tim15, pe5).await } }
+mod sdlog { pub use rp_hal_stm32::sdlog::*; }
 
 use core::cell::Cell;
 use core::fmt::Write as FmtWrite;
@@ -126,11 +126,11 @@ use rp_math::{BodyFrd, Quat, WorldNed};
 use rp_control::AttitudeControlMode;
 use rp_vehicles::{from_ardupilot_custom_mode, to_ardupilot_custom_mode, FlightMode};
 
-use dshot_dma::{DShotMode, X7DShotOutputs};
+use dshot_dma::X7DShotOutputs;
 use power_adc::X7PowerAdc;
 use pwm::X7AuxPwm;
 use rt_loop::{CalCommand, CalEvent, X7OutputStage};
-use safety_buzzer::TonePattern;
+use safety_buzzer::TonePattern as BuzzerTonePattern;
 
 bind_interrupts!(pub(crate) struct Irqs {
     OTG_FS => usb::InterruptHandler<peripherals::USB_OTG_FS>;
@@ -431,13 +431,7 @@ fn send_ardupilot_banner(sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
     );
     push_statustext_to(sink, sys_id, seq, MAV_SEVERITY_INFO, line.as_str());
 
-    let rcout = match DShotMode::from_mot_pwm_type(params.mot_pwm_type).to_rate() {
-        Some(rp_drivers::ext_sensors::dshot::DShotRate::DShot150) => "RCOut: DShot150:1-4 PWM:5-8",
-        Some(rp_drivers::ext_sensors::dshot::DShotRate::DShot300) => "RCOut: DShot300:1-4 PWM:5-8",
-        Some(rp_drivers::ext_sensors::dshot::DShotRate::DShot600) => "RCOut: DShot600:1-4 PWM:5-8",
-        None => "RCOut: PWM400:1-4 PWM50:5-8",
-    };
-    push_statustext_to(sink, sys_id, seq, MAV_SEVERITY_INFO, rcout);
+    let rcout = match params.mot_pwm_type { 4 => "RCOut: DShot150:1-4 PWM:5-8", 5 => "RCOut: DShot300:1-4 PWM:5-8", 6 => "RCOut: DShot600:1-4 PWM:5-8", _ => "RCOut: PWM400:1-4 PWM50:5-8" };push_statustext_to(sink, sys_id, seq, MAV_SEVERITY_INFO, rcout);
 
     line.clear();
     let _ = write!(
@@ -973,7 +967,7 @@ async fn handle_rt_cal_event(ev: CalEvent) {
                 p.ins_gyroffs_z = bias[2];
             })
             .await;
-            safety_buzzer::play_tone(TonePattern::CalSuccess);
+            safety_buzzer::play_tone(BuzzerTonePattern::CalSuccess);
             push_statustext(MAV_SEVERITY_INFO, "Gyro cal complete, saved to FRAM");
         }
         CalEvent::AccelFacePrompt(face) => {
@@ -1016,11 +1010,11 @@ async fn handle_rt_cal_event(ev: CalEvent) {
                         p.ins_accscal_z = res.scale[2];
                     })
                     .await;
-                    safety_buzzer::play_tone(TonePattern::CalSuccess);
+                    safety_buzzer::play_tone(BuzzerTonePattern::CalSuccess);
                     push_statustext(MAV_SEVERITY_INFO, "Accel 6-face cal complete, saved to FRAM");
                 }
                 Err(_) => {
-                    safety_buzzer::play_tone(TonePattern::CalFail);
+                    safety_buzzer::play_tone(BuzzerTonePattern::CalFail);
                     push_statustext(MAV_SEVERITY_ERROR, "Accel 6-face cal failed: retry");
                 }
             }
@@ -1035,7 +1029,7 @@ async fn handle_rt_cal_event(ev: CalEvent) {
                 p.ins_accscal_z = res.scale[2];
             })
             .await;
-            safety_buzzer::play_tone(TonePattern::CalSuccess);
+            safety_buzzer::play_tone(BuzzerTonePattern::CalSuccess);
             push_statustext(MAV_SEVERITY_INFO, "Simple level accel cal saved to FRAM");
         }
         CalEvent::StatusMsg(msg) => {
@@ -1043,7 +1037,7 @@ async fn handle_rt_cal_event(ev: CalEvent) {
         }
         CalEvent::Failed(msg) => {
             PENDING_ACCEL_FACE.store(0, Ordering::Relaxed);
-            safety_buzzer::play_tone(TonePattern::CalFail);
+            safety_buzzer::play_tone(BuzzerTonePattern::CalFail);
             push_statustext(MAV_SEVERITY_WARNING, msg);
         }
     }
@@ -1106,7 +1100,7 @@ async fn finish_mag_cal(mag_cal: &mut MagCalibrator, save: bool) {
             {
                 push_reply(buf, n);
             }
-            safety_buzzer::play_tone(TonePattern::CalSuccess);
+            safety_buzzer::play_tone(BuzzerTonePattern::CalSuccess);
             push_statustext(MAV_SEVERITY_INFO, "Mag 3D cal complete, saved to FRAM");
         }
         Err(_) => {
@@ -1122,7 +1116,7 @@ async fn finish_mag_cal(mag_cal: &mut MagCalibrator, save: bool) {
             {
                 push_reply(buf, n);
             }
-            safety_buzzer::play_tone(TonePattern::CalFail);
+            safety_buzzer::play_tone(BuzzerTonePattern::CalFail);
             push_statustext(MAV_SEVERITY_ERROR, "Mag 3D cal failed: insufficient coverage");
         }
     }
@@ -1134,10 +1128,7 @@ async fn am32_esc_param_task() -> ! {
     loop {
         let job = AM32_PARAM_SIGNAL.wait().await;
         AM32_PARAM_BUSY.store(true, Ordering::Release);
-        am32_esc::run_am32_eeprom_job(job, |sev, text| {
-            push_statustext(sev, text);
-        })
-        .await;
+        am32_esc::run_am32_eeprom_job(job, !rt_loop::read_snapshot().armed && !rt_loop::read_snapshot().motor_test_active && !rp_hal_stm32::safety_buzzer::is_safety_engaged(), rt_loop::set_esc_passthrough_request, rt_loop::is_esc_passthrough_active, |sev, text| { push_statustext(sev, text); }).await;
         AM32_PARAM_BUSY.store(false, Ordering::Release);
     }
 }
@@ -3054,7 +3045,7 @@ async fn handle_gcs_frame(
                             match rt_loop::validate_and_start_motor_test(req) {
                                 Ok(()) => MAV_RESULT_ACCEPTED,
                                 Err(_) => {
-                                    safety_buzzer::play_tone(TonePattern::CalFail);
+                                    safety_buzzer::play_tone(BuzzerTonePattern::CalFail);
                                     MAV_RESULT_DENIED
                                 }
                             }
@@ -3127,7 +3118,7 @@ async fn handle_gcs_frame(
                                 || safety_buzzer::is_safety_engaged()
                                 || snap.prearm_mask != 0)
                         {
-                            safety_buzzer::play_tone(TonePattern::CalFail);
+                            safety_buzzer::play_tone(BuzzerTonePattern::CalFail);
                             MAV_RESULT_DENIED
                         } else {
                             rt_loop::modify_control_input(|input| input.arm_request = arm);
@@ -4296,8 +4287,8 @@ async fn main(spawner: Spawner) {
     power_adc::publish_power_readings(boot_pwr);
 
     // 依据 `MOT_PWM_TYPE` 初始化 8 路硬件 PWM 或 TIM5 DMA DShot150/300/600 + TIM4 辅助 PWM
-    let dshot_mode = DShotMode::from_mot_pwm_type(boot_params.mot_pwm_type);
-    let (output_stage, output_desc) = if let Some(rate) = dshot_mode.to_rate() {
+    let dshot_rate = match boot_params.mot_pwm_type { 4 => Some(rp_drivers::ext_sensors::dshot::DShotRate::DShot150), 5 => Some(rp_drivers::ext_sensors::dshot::DShotRate::DShot300), 6 => Some(rp_drivers::ext_sensors::dshot::DShotRate::DShot600), _ => None };
+    let (output_stage, output_desc) = if let Some(rate) = dshot_rate {
         let dshot = X7DShotOutputs::new(
             p.TIM5, p.PH10, p.PH11, p.PH12, p.PI0, p.DMA1_CH0, rate,
         );
@@ -4701,7 +4692,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(periph::script_sandbox_task().unwrap());
 
     // 播放 ArduPilot 经典开机就绪和弦（可通过 NTF_BUZZ_TYPES=0 静音）
-    safety_buzzer::play_tone(TonePattern::Startup);
+    safety_buzzer::play_tone(BuzzerTonePattern::Startup);
 
     // 13. 启动双级硬抢占执行器：P1 (TIM7, 4 kHz) 硬件抢占 P2 (TIM6_DAC, 500 Hz Sparse ESKF)
     let rt_sensors = rt_loop::RtSensors {
@@ -4729,4 +4720,22 @@ async fn main(spawner: Spawner) {
 
     core::future::pending::<()>().await;
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
