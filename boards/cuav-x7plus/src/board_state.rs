@@ -16,7 +16,9 @@ use rp_runtime::state::BoardHwSummary;
 
 #[cfg(not(feature = "renode-sim"))]
 use crate::{am32_esc, esc_4way_task};
-use crate::{periph, rt_loop, safety_buzzer, sdlog};
+use crate::{rt_loop, sdlog};
+
+pub(crate) use crate::gcs_host::X7GcsHost;
 
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -68,10 +70,12 @@ pub(crate) static SHARED_PARAMS: Mutex<CriticalSectionRawMutex, CoreParams> =
 pub(crate) static SHARED_EXT_PARAMS: Mutex<CriticalSectionRawMutex, ExtendedParams> =
     Mutex::new(ExtendedParams::const_default());
 pub(crate) static FRAM_SAVE_SIGNAL: Signal<CriticalSectionRawMutex, CoreParams> = Signal::new();
-pub(crate) static BOOT_REPORT: Mutex<CriticalSectionRawMutex, String<896>> = Mutex::new(String::new());
+pub(crate) static BOOT_REPORT: Mutex<CriticalSectionRawMutex, String<896>> =
+    Mutex::new(String::new());
 pub(crate) static BLACKBOX: Mutex<CriticalSectionRawMutex, BlackboxStore<32768>> =
     Mutex::new(BlackboxStore::new());
-pub(crate) static MAVFTP: Mutex<CriticalSectionRawMutex, MavFtpServer<4>> = Mutex::new(MavFtpServer::new());
+pub(crate) static MAVFTP: Mutex<CriticalSectionRawMutex, MavFtpServer<4>> =
+    Mutex::new(MavFtpServer::new());
 
 /// Thread-Mode 3D 磁罗盘标定指令（将 96 点 `MagCalibrator` 与 `f64` LM 求解完全隔离于 1 kHz 实时环之外）
 #[derive(Copy, Clone)]
@@ -84,16 +88,22 @@ pub(crate) enum MagCalCmd {
 pub(crate) static MAG_CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, MagCalCmd> = Signal::new();
 
 #[cfg(not(feature = "renode-sim"))]
-pub(crate) static AM32_PARAM_SIGNAL: Signal<CriticalSectionRawMutex, am32_esc::Am32ParamJob> = Signal::new();
+pub(crate) static AM32_PARAM_SIGNAL: Signal<CriticalSectionRawMutex, am32_esc::Am32ParamJob> =
+    Signal::new();
 #[cfg(not(feature = "renode-sim"))]
 pub(crate) static AM32_PARAM_BUSY: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "renode-sim"))]
 pub(crate) static USB_4WAY_MUTE_MAVLINK: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "renode-sim"))]
-pub(crate) static USB_4WAY_SESSION: Mutex<CriticalSectionRawMutex, esc_4way_task::X7Esc4WaySession> =
-    Mutex::new(esc_4way_task::X7Esc4WaySession::new());
+pub(crate) static USB_4WAY_SESSION: Mutex<
+    CriticalSectionRawMutex,
+    esc_4way_task::X7Esc4WaySession,
+> = Mutex::new(esc_4way_task::X7Esc4WaySession::new());
 
-pub(crate) static GCS_MISSION: Mutex<CriticalSectionRawMutex, Option<rp_runtime::state::GcsMissionState>> = Mutex::new(None);
+pub(crate) static GCS_MISSION: Mutex<
+    CriticalSectionRawMutex,
+    Option<rp_runtime::state::GcsMissionState>,
+> = Mutex::new(None);
 
 #[derive(Copy, Clone)]
 pub(crate) struct MavReplyFrame {
@@ -103,8 +113,10 @@ pub(crate) struct MavReplyFrame {
 
 pub(crate) use rp_runtime::gcs::MavLinkSink;
 
-pub(crate) static MAV_REPLY_CH: Channel<CriticalSectionRawMutex, MavReplyFrame, 32> = Channel::new();
-pub(crate) static TELEM1_REPLY_CH: Channel<CriticalSectionRawMutex, MavReplyFrame, 16> = Channel::new();
+pub(crate) static MAV_REPLY_CH: Channel<CriticalSectionRawMutex, MavReplyFrame, 32> =
+    Channel::new();
+pub(crate) static TELEM1_REPLY_CH: Channel<CriticalSectionRawMutex, MavReplyFrame, 16> =
+    Channel::new();
 pub(crate) static REPLY_SEQ_COUNTER: AtomicU8 = AtomicU8::new(192);
 pub(crate) static USB_BANNER_SENT: AtomicBool = AtomicBool::new(false);
 pub(crate) static TELEM1_BANNER_SENT: AtomicBool = AtomicBool::new(false);
@@ -174,7 +186,13 @@ pub(crate) fn push_statustext(severity: u8, text: &str) {
     }
 }
 
-pub(crate) fn push_statustext_to(sink: MavLinkSink, sys_id: u8, seq: &mut u8, severity: u8, text: &str) {
+pub(crate) fn push_statustext_to(
+    sink: MavLinkSink,
+    sys_id: u8,
+    seq: &mut u8,
+    severity: u8,
+    text: &str,
+) {
     let mut buf = [0u8; 280];
     if let Some(n) = encode_statustext(sys_id, 1, *seq, severity, text, &mut buf) {
         *seq = seq.wrapping_add(1);
@@ -365,75 +383,4 @@ pub(crate) fn send_attitude_target(
 ) {
     let input = build_telemetry_input(snap, usb_connected);
     telemetry::emit_attitude_target(sys_id, seq, boot_ms, &input, |f| push_reply_slice(sink, f));
-}
-
-
-
-#[derive(Copy, Clone, Default)]
-pub(crate) struct X7GcsHost;
-
-impl rp_runtime::gcs::GcsHost for X7GcsHost {
-    fn now_us(&self) -> u64 { embassy_time::Instant::now().as_micros() }
-    fn sys_id(&self) -> u8 { active_sys_id() }
-    fn uid_u64(&self) -> u64 { rp_hal_stm32::boot::stm32_uid_u64() }
-    fn board_info(&self) -> rp_ap_compat::telemetry::TelemetryBoardInfo { build_telemetry_board_info() }
-    fn read_snapshot(&self) -> rp_runtime::state::RtSnapshot { let l=rt_loop::read_snapshot(); rp_runtime::state::RtSnapshot { armed:l.armed, safety_engaged:l.safety_engaged, prearm_mask:l.prearm_mask, rc_failsafe:l.rc_failsafe, vehicle_class:l.vehicle_class, mode:l.mode, pos_ned:l.pos_ned, home_valid:l.home_valid, home_lat_e7:l.home_lat_e7, home_lon_e7:l.home_lon_e7, home_alt_mm:l.home_alt_mm, ..Default::default() } }
-    fn read_control_input(&self) -> rp_runtime::state::RtControlInput { rp_runtime::state::RtControlInput::default() }
-    fn read_power(&self) -> rp_runtime::state::PowerReadings { rp_runtime::state::PowerReadings::zeroed() }
-    fn read_current_params(&self) -> CoreParams { rt_loop::read_current_params() }
-    fn is_safety_engaged(&self) -> bool { safety_buzzer::is_safety_engaged() }
-    fn usb_connected(&self) -> bool { true }
-    fn rc_rssi(&self) -> u8 { rt_loop::read_snapshot().rc_rssi }
-    fn cpu_load_permille(&self) -> u16 { 120 }
-    fn free_mem_bytes(&self) -> u32 { 380_000 }
-    fn send_reply(&mut self, sink: MavLinkSink, frame: &[u8]) { push_reply_slice(sink, frame) }
-    fn broadcast_statustext(&mut self, severity: u8, text: &str) { push_statustext(severity, text) }
-    fn mark_banner_sent(&mut self, sink: MavLinkSink) -> bool {
-        match sink { MavLinkSink::Usb => USB_BANNER_SENT.swap(true, Ordering::AcqRel), MavLinkSink::Telem1 => TELEM1_BANNER_SENT.swap(true, Ordering::AcqRel) }
-    }
-    fn play_tone(&mut self, _tone: rp_runtime::state::TonePattern) {}
-    async fn get_core_params(&mut self) -> CoreParams { *SHARED_PARAMS.lock().await }
-    async fn get_ext_params(&mut self) -> ExtendedParams { *SHARED_EXT_PARAMS.lock().await }
-    async fn set_core_param(&mut self, name: &str, value: f32) -> Option<(usize, CoreParams)> {
-        let mut p = SHARED_PARAMS.lock().await;
-        let idx = p.set_ap_by_name(name, value).ok()?;
-        let out = *p; rt_loop::notify_param_update(out); FRAM_SAVE_SIGNAL.signal(out); Some((idx, out))
-    }
-    async fn set_ext_param(&mut self, name: &str, value: f32) -> Option<usize> { SHARED_EXT_PARAMS.lock().await.set_ap_by_name(name, value).ok() }
-    async fn reset_params_to_defaults(&mut self) { let p = CoreParams::const_default(); *SHARED_PARAMS.lock().await = p; rt_loop::notify_param_update(p); }
-    async fn save_params_to_nv(&mut self) { FRAM_SAVE_SIGNAL.signal(*SHARED_PARAMS.lock().await) }
-    fn schedule_param_dump(&mut self, sink: MavLinkSink) { match sink { MavLinkSink::Usb => PENDING_PARAM_DUMP.store(true, Ordering::Relaxed), MavLinkSink::Telem1 => TELEM1_PARAM_DUMP.store(true, Ordering::Relaxed) } }
-    fn schedule_param_echo(&mut self, sink: MavLinkSink, idx: usize) { match sink { MavLinkSink::Usb => PENDING_PARAM_IDX.store(idx as u16, Ordering::Relaxed), MavLinkSink::Telem1 => TELEM1_PARAM_IDX.store(idx as u16, Ordering::Relaxed) } }
-    fn on_core_param_updated(&mut self, _: &str, p: &CoreParams) { rt_loop::notify_param_update(*p); FRAM_SAVE_SIGNAL.signal(*p) }
-    fn apply_rc_override(&mut self, c: [u16;18]) { rt_loop::modify_control_input(|ci| { ci.rc_channels_us[..8].copy_from_slice(&c[..8]); }); periph::mark_rc_valid_now(); }
-    fn set_arm_request(&mut self, arm: bool) { rt_loop::set_arm_request(arm) }
-    fn request_mode_switch(&mut self, mode: rp_vehicles::FlightMode) { rt_loop::request_mode_switch(mode) }
-    async fn log_mode_change(&mut self, custom_mode: u8, reason: u8) { if let Ok(mut bb)=BLACKBOX.try_lock() { bb.log_mode(self.now_us(), custom_mode, reason); } }
-    fn request_set_home(&mut self, a:i32,b:i32,c:f32) { rt_loop::request_set_home(a,b,c) }
-    fn request_guided_target_ned(&mut self, p:[f32;3]) { rt_loop::request_guided_target_ned(p) }
-    fn request_guided_attitude(&mut self, c:rp_runtime::state::GuidedAttitudeCommand) { rt_loop::request_guided_attitude(c) }
-    fn request_obstacle_sector(&mut self, s:usize,d:f32) { rt_loop::request_obstacle_sector(s,d) }
-    fn request_landing_target(&mut self, o:rp_flight_core::LandingTargetObservation) { rt_loop::request_landing_target(o) }
-    fn request_adsb_target(&mut self, t:rp_flight_core::TrafficTarget) { rt_loop::request_adsb_target(t) }
-    fn set_aux_servo_override(&mut self,ch:u8,p:u16)->bool { rt_loop::set_aux_servo_override(ch,p) }
-    fn start_motor_test(&mut self, _:rp_flight_core::MotorTestRequest)->Result<(),rp_flight_core::MotorTestRejectReason>{ Ok(()) }
-    fn request_calibration(&mut self,c:rp_runtime::state::CalCommand){ rt_loop::request_calibration(c) }
-    fn take_pending_accel_face(&mut self)->u8 { PENDING_ACCEL_FACE.swap(0,Ordering::Relaxed) }
-    fn request_mag_cal_start(&mut self,a:bool){ MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Start{autosave:a}) }
-    fn request_mag_cal_accept(&mut self){ MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Accept) }
-    fn request_mag_cal_cancel(&mut self){ MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Cancel) }
-    fn request_reboot(&mut self,m:u8){ PENDING_REBOOT_MODE.store(m,Ordering::Relaxed) }
-    fn trigger_camera(&mut self){ CAMERA_TRIGGER_SEQ.fetch_add(1,Ordering::Relaxed); }
-    fn request_am32_direction(&mut self,m:u8,r:bool)->bool { rt_loop::request_am32_direction(m,r) }
-    fn request_am32_read_params(&mut self,_:u8)->bool { false }
-    fn request_am32_write_param(&mut self,_:u8,_:u8,_:Option<u8>)->bool { false }
-    async fn with_mission_state<R>(&mut self,f:impl FnOnce(&mut rp_runtime::state::GcsMissionState)->R)->R { let mut g=GCS_MISSION.lock().await; f(g.get_or_insert_with(rp_runtime::state::GcsMissionState::new)) }
-    fn push_mission_sync(&mut self,c:rp_runtime::state::MissionSyncCmd){ rt_loop::push_mission_sync(c) }
-    async fn blackbox_ram_used_bytes(&mut self)->u32 { BLACKBOX.lock().await.ram_used_bytes() as u32 }
-    fn current_log_id(&self)->u16 { sdlog::SD_LOG_FILE_NUM.load(Ordering::Relaxed).max(1) as u16 }
-    fn set_log_download_job(&mut self,j:rp_runtime::state::LogDownloadJob){ LOG_DL_JOB.lock(|c| c.set(j)) }
-    fn stop_log_download_job(&mut self){ LOG_DL_JOB.lock(|c| { let mut j=c.get(); j.active=false; c.set(j); }) }
-    async fn erase_logs(&mut self){ let p=*SHARED_PARAMS.lock().await; BLACKBOX.lock().await.write_boot_header(&p,"RustPilot X7+ Log Reset"); }
-    async fn handle_mavftp(&mut self,_:u8,_:&[u8],_:&mut [u8;280])->(Option<usize>,Option<u32>){(None,None)}
-    fn notify_wasm_hot_reload(&mut self,rev:u32){ periph::notify_wasm_hot_reload(rev) }
 }

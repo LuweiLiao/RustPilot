@@ -232,7 +232,6 @@ pub(super) static MISSION_CMD_CH: Channel<CriticalSectionRawMutex, MissionSyncCm
 pub(super) static DIAG_CHANNEL: Channel<CriticalSectionRawMutex, DiagRecord, 4> = Channel::new();
 pub(super) static LOG_CHANNEL: Channel<CriticalSectionRawMutex, BlackboxSample, 8> = Channel::new();
 pub(super) static USB_CONNECTED_HINT: AtomicBool = AtomicBool::new(false);
-#[allow(dead_code)]
 pub(super) static DIAG_DROPPED: AtomicU32 = AtomicU32::new(0);
 pub(super) static AUX_SERVO_OVERRIDE: CriticalSectionMutex<Cell<[u16; 4]>> =
     CriticalSectionMutex::new(Cell::new([0; 4]));

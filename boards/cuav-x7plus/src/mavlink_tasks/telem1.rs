@@ -11,6 +11,7 @@ use rp_ap_compat::mavlink_ext::{MAV_SEVERITY_INFO, MAV_SEVERITY_NOTICE};
 use rp_ap_compat::telemetry::{self, TelemetryLinkKind};
 
 use super::framing::MavFrameAssembler;
+use super::tx_batch::TxBatch;
 use super::{echo_pending_param, reboot_if_requested};
 use crate::board_state::*;
 use crate::rt_loop;
@@ -36,6 +37,7 @@ async fn tx_loop(mut tx: BufferedUartTx<'static>) {
     let mut tick_idx: u32 = 0;
     let mut seq: u8 = 0;
     let mut ekf_aligned_sent = false;
+    let mut batch = TxBatch::new();
 
     loop {
         while let Ok(reply) = TELEM1_REPLY_CH.try_receive() {
@@ -87,6 +89,7 @@ async fn tx_loop(mut tx: BufferedUartTx<'static>) {
 
         let snap_in = build_telemetry_input(&snap, false);
         let board_info = build_telemetry_board_info();
+        batch.clear();
         telemetry::emit_periodic_telemetry(
             TelemetryLinkKind::TelemRadio,
             tick_idx,
@@ -96,16 +99,19 @@ async fn tx_loop(mut tx: BufferedUartTx<'static>) {
             &snap_in,
             &params_now,
             &board_info,
-            |f| push_reply_slice(MavLinkSink::Telem1, f),
+            |f| batch.push(f),
         );
+        let _ = tx.write_all(batch.as_bytes()).await;
 
         if TELEM1_PARAM_DUMP.swap(false, Ordering::Relaxed) {
             let core = *SHARED_PARAMS.lock().await;
             let ext = *SHARED_EXT_PARAMS.lock().await;
             for idx in 0..rp_params::CoreParams::param_count() + ext.count() {
+                batch.clear();
                 telemetry::emit_param_by_combined_index(sys_id, &mut seq, &core, &ext, idx, |f| {
-                    push_reply_slice(MavLinkSink::Telem1, f)
+                    batch.push(f)
                 });
+                let _ = tx.write_all(batch.as_bytes()).await;
                 if idx % 4 == 3 {
                     Timer::after_millis(10).await;
                 }

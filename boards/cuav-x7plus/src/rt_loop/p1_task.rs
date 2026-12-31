@@ -42,6 +42,7 @@ pub async fn p1_fast_control_task(
             cfg!(feature = "renode-sim"),
         ),
     });
+    configure_kernel(&mut dtcm.kernel, &initial_params);
     let (axi, sram4) = init_spi_dma_buffers();
 
     // 预填充静态 SPI 命令首字节（后续每拍仅零拷贝直发 DMA）
@@ -59,6 +60,7 @@ pub async fn p1_fast_control_task(
     let mut win_max_jitter_us: u32 = 0;
     let mut win_max_cpu_us: u32 = 0;
     let mut win_max_wall_us: u32 = 0;
+    let mut win_start_loop: u32 = 0;
     let mut am32_job: Option<Am32DirectionJob> = None;
 
     loop {
@@ -145,6 +147,13 @@ pub async fn p1_fast_control_task(
         win_max_wall_us = win_max_wall_us.max(wall_us);
         if let Some(pkt) = out.decim_pkt {
             ESKF_IMU_SIGNAL.signal(pkt);
+            // 抖动与耗时峰值按 1 s 窗口统计；本窗末值已随上面的包送给 P2。
+            if loop_count.wrapping_sub(win_start_loop) >= P1_FREQ_HZ as u32 {
+                win_start_loop = loop_count;
+                win_max_jitter_us = 0;
+                win_max_cpu_us = 0;
+                win_max_wall_us = 0;
+            }
         }
     }
 }
@@ -152,6 +161,7 @@ pub async fn p1_fast_control_task(
 fn apply_pending_commands(kernel: &mut FastLoopKernel, tick_start_us: u64) {
     if let Some(new_params) = P1_PARAM_SIGNAL.try_take() {
         kernel.apply_params(&new_params);
+        configure_kernel(kernel, &new_params);
     }
     if let Some(cmd) = CAL_CMD_SIGNAL.try_take() {
         if let Some(ev) = kernel.handle_cal_command(cmd) {
@@ -281,4 +291,16 @@ async fn step_am32_job(
         push_status_event(4, "AM32 direction rejected: PWM output");
         false
     }
+}
+
+/// 共享内核构造/热更新时不覆盖的板级设置：陷波器平滑、谐波掩码与频率范围，电机测试的舵机通道。
+fn configure_kernel(kernel: &mut FastLoopKernel, params: &CoreParams) {
+    kernel.notch.set_freq_smoothing(0.15);
+    kernel
+        .notch
+        .set_harmonic_mask(params.ins_hntch_hmncs as u32);
+    kernel.notch.set_freq_bounds(45.0, P1_FREQ_HZ * 0.45);
+    kernel
+        .motor_test
+        .set_servo_channels(kernel.allocator.bipolar_servo_mask());
 }
