@@ -3,8 +3,6 @@ pub const AM32_EEPROM_LEN:usize=192;pub const MAX_BL_CHUNK:usize=256;pub const B
 pub fn blheli_crc16(data:&[u8])->u16{let mut crc=0;for &b in data{let mut x=b;for _ in 0..8{if (x&1)^((crc&1)as u8)!=0{crc=(crc>>1)^0xa001}else{crc>>=1}x>>=1;}}crc}
 pub fn is_valid_am32_eeprom(e:&[u8])->bool{e.len()==AM32_EEPROM_LEN && e.iter().any(|&x|x!=0)}
 #[cfg(feature="stm32h743")] #[allow(dead_code)] mod hw {
-fn set_esc_passthrough_request(_: bool) {}
-fn is_passthrough_active() -> bool { true }
 // CUAV X7+ AM32 电调单线半双工 Bootloader 参数直读/直写驱动（19200 bps 8N1）。
 //
 // 不经由 DShot 命令帧，直接沿 `PH10/PH11/PH12/PI0` (M1..M4) 与 AM32 Bootloader 通信，
@@ -665,9 +663,11 @@ fn read_verified_eeprom(
 /// 执行一次完整的 AM32 单线 Bootloader EEPROM 读取或参数写入（带逐字节读回校验）。
 ///
 /// 调用前必须已确认未解锁、安全开关已解除、电机测试未运行，并已暂停 P1 对 `TIM5` 的访问。
-pub async fn run_am32_eeprom_job<F>(job: Am32ParamJob, mut report: F)
+pub async fn run_am32_eeprom_job<F, R, Q>(job: Am32ParamJob, can_enter: bool, mut request_passthrough: R, mut is_passthrough_active: Q, mut report: F)
 where
     F: FnMut(u8, &str),
+    R: FnMut(bool),
+    Q: FnMut() -> bool,
 {
     enable_dwt_cyccnt();
 
@@ -675,13 +675,14 @@ where
         Am32ParamJob::Read { motor_mask } => motor_mask & 0x0F,
         Am32ParamJob::Write { motor_mask, .. } => motor_mask & 0x0F,
     };
+    if !can_enter { report(4, "AM32 EEPROM: gate denied"); return; }
     if motor_mask == 0 {
         report(4, "AM32 EEPROM: empty motor mask");
         return;
     }
 
     // 1. 暂停 P1 DShot/PWM 输出（等待 P1 完成当前拍并交出 TIM5 引脚控制权）
-    set_esc_passthrough_request(true);
+    request_passthrough(true);
     let mut acked = false;
     for _ in 0..40 {
         if is_passthrough_active() {
@@ -691,7 +692,7 @@ where
         Timer::after_millis(1).await;
     }
     if !acked {
-        set_esc_passthrough_request(false);
+        request_passthrough(false);
         report(4, "AM32 EEPROM: P1 refused pause (armed/safety)");
         return;
     }
@@ -939,7 +940,7 @@ where
     // 3. 等待全部电调完成复位初始化，再恢复 TIM5 DShot/PWM 输出并释放 P1
     Timer::after_millis(250).await;
     restore_all_pins(&saved_pins);
-    set_esc_passthrough_request(false);
+    request_passthrough(false);
     report(6, "AM32 EEPROM: done, DShot resumed");
 }
 

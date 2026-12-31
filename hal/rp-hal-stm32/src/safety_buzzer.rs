@@ -180,7 +180,7 @@ pub const fn pattern_notes(pattern: TonePattern) -> &'static [Note] {
 ///
 /// - `SAFETY_ENGAGED == true`（安全锁定）：`PE12` 按 ArduPilot 标准 1 Hz 双闪
 /// - `SAFETY_ENGAGED == false`（已解除/就绪）：`PE12` 常亮
-pub async fn safety_switch_task(
+pub async fn run_safety_switch_loop(
     safety_in_pe10: Peri<'static, PE10>,
     led_safety_pe12: Peri<'static, PE12>,
 ) -> ! {
@@ -227,7 +227,7 @@ pub async fn safety_switch_task(
 ///
 /// 响应 [`play_tone`] 信号；仅在 `NTF_BUZZ_TYPES != 0` 时以 50% 占空比驱动无源蜂鸣器，
 /// 每段旋律结束后严格恢复 `set_duty_cycle_fully_off()`（0% 占空比静音）。
-pub async fn buzzer_tone_task(
+pub async fn run_buzzer_tone_loop(
     tim15: Peri<'static, TIM15>,
     alarm_pe5: Peri<'static, PE5>,
 ) -> ! {

@@ -337,7 +337,7 @@ impl<'d> Stm32PowerAdc<'d> {
 }
 
 /// 20 Hz 电源轨与电池 ADC 后台轮询任务（运行于 Thread Mode，零阻塞 1 kHz 实时环）
-pub async fn power_adc_task(mut power_adc: Stm32PowerAdc<'static>) -> ! {
+pub async fn run_power_adc_loop(mut power_adc: Stm32PowerAdc<'static>) -> ! {
     loop {
         let cal = read_power_calibration();
         let now_us = Instant::now().as_micros();

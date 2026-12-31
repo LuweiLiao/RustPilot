@@ -1,3 +1,5 @@
+#[cfg(not(feature="stm32h743"))]
+#[derive(Copy,Clone,Debug,PartialEq,Eq)] pub enum SdLogMode{Fat32Card,RamOnly}
 
 #[cfg(feature="stm32h743")] mod hw {
 //! CUAV X7+ (STM32H743II) `SDMMC1` 4-bit 异步 FAT32 黑匣子落盘驱动（v0.6）。
