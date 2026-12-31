@@ -312,7 +312,11 @@ mod tests {
 
         assert_eq!(reading.temp_centic, 2007);
         assert_eq!(reading.pressure_centimbar, 100_009);
-        assert!((reading.temp_c - 20.07).abs() < 1e-4, "temp_c={}", reading.temp_c);
+        assert!(
+            (reading.temp_c - 20.07).abs() < 1e-4,
+            "temp_c={}",
+            reading.temp_c
+        );
         assert!(
             (reading.pressure_pa - 100_009.0).abs() < 1e-2,
             "pressure_pa={}",
@@ -328,14 +332,22 @@ mod tests {
         // dT = 7_971_091 - 8_566_784 = -595_693 -> 一阶 TEMP = 0 (0.00°C), T2 = 165 -> 补偿后 -1.65°C
         let r_cold = prom.compensate(9_000_000, 7_971_091);
         assert_eq!(r_cold.temp_centic, -165);
-        assert!((r_cold.temp_c - (-1.65)).abs() < 1e-4, "temp={}", r_cold.temp_c);
+        assert!(
+            (r_cold.temp_c - (-1.65)).abs() < 1e-4,
+            "temp={}",
+            r_cold.temp_c
+        );
         assert!(r_cold.pressure_pa > 80_000.0 && r_cold.pressure_pa < 120_000.0);
 
         // 低温分支 2（< -15°C）：
         // dT = 7_226_475 - 8_566_784 = -1_340_309 -> 一阶 TEMP = -2500 (-25.00°C), T2 = 836 -> 补偿后 -33.36°C
         let r_arctic = prom.compensate(9_000_000, 7_226_475);
         assert_eq!(r_arctic.temp_centic, -3336);
-        assert!((r_arctic.temp_c - (-33.36)).abs() < 1e-4, "temp={}", r_arctic.temp_c);
+        assert!(
+            (r_arctic.temp_c - (-33.36)).abs() < 1e-4,
+            "temp={}",
+            r_arctic.temp_c
+        );
         assert!(r_arctic.pressure_pa > 80_000.0 && r_arctic.pressure_pa < 120_000.0);
     }
 

@@ -86,11 +86,7 @@ pub const fn sign_extend_24(b2: u8, b1: u8, b0: u8) -> i32 {
 }
 
 /// 解析 `REG_MX2 (0x24)` 起的 9 字节原始磁场采样 -> 机体 FRD 坐标系微特斯拉（μT）
-pub fn parse_raw_9_ut(
-    raw9: &[u8; 9],
-    cycle_count: u16,
-    rotation: SensorRotation,
-) -> [f32; 3] {
+pub fn parse_raw_9_ut(raw9: &[u8; 9], cycle_count: u16, rotation: SensorRotation) -> [f32; 3] {
     let mx = sign_extend_24(raw9[0], raw9[1], raw9[2]);
     let my = sign_extend_24(raw9[3], raw9[4], raw9[5]);
     let mz = sign_extend_24(raw9[6], raw9[7], raw9[8]);
@@ -106,13 +102,13 @@ pub fn parse_raw_9_ut(
 
 /// 解析 `REG_MX2 (0x24)` 起的 9 字节原始磁场采样 -> 机体 FRD 坐标系毫高斯（mGauss，1 μT = 10 mGauss）
 #[inline]
-pub fn parse_raw_9_mgauss(
-    raw9: &[u8; 9],
-    cycle_count: u16,
-    rotation: SensorRotation,
-) -> [f32; 3] {
+pub fn parse_raw_9_mgauss(raw9: &[u8; 9], cycle_count: u16, rotation: SensorRotation) -> [f32; 3] {
     let ut = parse_raw_9_ut(raw9, cycle_count, rotation);
-    [ut[0] * UT_TO_MGAUSS, ut[1] * UT_TO_MGAUSS, ut[2] * UT_TO_MGAUSS]
+    [
+        ut[0] * UT_TO_MGAUSS,
+        ut[1] * UT_TO_MGAUSS,
+        ut[2] * UT_TO_MGAUSS,
+    ]
 }
 
 #[cfg(test)]
@@ -121,7 +117,11 @@ mod tests {
 
     fn pack_i24_be(v: i32) -> [u8; 3] {
         let u = (v as u32) & 0x00FF_FFFF;
-        [((u >> 16) & 0xFF) as u8, ((u >> 8) & 0xFF) as u8, (u & 0xFF) as u8]
+        [
+            ((u >> 16) & 0xFF) as u8,
+            ((u >> 8) & 0xFF) as u8,
+            (u & 0xFF) as u8,
+        ]
     }
 
     #[test]
@@ -139,7 +139,9 @@ mod tests {
         let bx = pack_i24_be(2250);
         let by = pack_i24_be(-750);
         let bz = pack_i24_be(3000);
-        let raw9 = [bx[0], bx[1], bx[2], by[0], by[1], by[2], bz[0], bz[1], bz[2]];
+        let raw9 = [
+            bx[0], bx[1], bx[2], by[0], by[1], by[2], bz[0], bz[1], bz[2],
+        ];
 
         let ut = parse_raw_9_ut(&raw9, DEFAULT_CYCLE_COUNT, SensorRotation::None);
         assert!((ut[0] - 30.0).abs() < 1e-4);
