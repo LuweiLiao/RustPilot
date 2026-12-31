@@ -1,35 +1,40 @@
-pub const PWM_MIN_US: u16 = 1000;
-pub const PWM_MAX_US: u16 = 2000;
-pub const PWM_MOTOR_DISARMED_US: u16 = 1000;
-pub const PWM_SERVO_DISARMED_US: u16 = 1500;
-pub const DEFAULT_GROUP0_FREQ_HZ: u32 = 400;
-pub const DEFAULT_GROUP1_FREQ_HZ: u32 = 50;
-pub const MIN_PWM_FREQ_HZ: u32 = 50;
-pub const MAX_PWM_FREQ_HZ: u32 = 490;
-pub const PWM_CHANNEL_COUNT: usize = 8;
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ChannelRole {
-    Motor,
-    Servo,
-}
-impl ChannelRole {
-    pub const fn disarmed_us(self) -> u16 {
-        match self {
-            Self::Motor => 1000,
-            Self::Servo => 1500,
+#[cfg(not(feature = "stm32h743"))]
+mod host {
+    pub const PWM_MIN_US: u16 = 1000;
+    pub const PWM_MAX_US: u16 = 2000;
+    pub const PWM_MOTOR_DISARMED_US: u16 = 1000;
+    pub const PWM_SERVO_DISARMED_US: u16 = 1500;
+    pub const DEFAULT_GROUP0_FREQ_HZ: u32 = 400;
+    pub const DEFAULT_GROUP1_FREQ_HZ: u32 = 50;
+    pub const MIN_PWM_FREQ_HZ: u32 = 50;
+    pub const MAX_PWM_FREQ_HZ: u32 = 490;
+    pub const PWM_CHANNEL_COUNT: usize = 8;
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum ChannelRole {
+        Motor,
+        Servo,
+    }
+    impl ChannelRole {
+        pub const fn disarmed_us(self) -> u16 {
+            match self {
+                Self::Motor => 1000,
+                Self::Servo => 1500,
+            }
         }
     }
+    pub const fn pulse_us_to_duty(p: u16, max: u32, f: u32) -> u32 {
+        let p = if p < 1000 {
+            1000
+        } else if p > 2000 {
+            2000
+        } else {
+            p
+        } as u32;
+        p * max / (1_000_000 / f)
+    }
 }
-pub const fn pulse_us_to_duty(p: u16, max: u32, f: u32) -> u32 {
-    let p = if p < 1000 {
-        1000
-    } else if p > 2000 {
-        2000
-    } else {
-        p
-    } as u32;
-    p * max / (1_000_000 / f)
-}
+#[cfg(not(feature = "stm32h743"))]
+pub use host::*;
 
 #[cfg(feature = "stm32h743")]
 mod hw {

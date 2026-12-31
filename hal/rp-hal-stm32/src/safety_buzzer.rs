@@ -1,15 +1,20 @@
-pub const SAFETY_POLL_MS: u64 = 50;
-pub const SAFETY_HOLD_TICKS: u8 = 20;
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum TonePattern {
-    Startup,
-    Arming,
-    Disarm,
-    CalSuccess,
-    CalFail,
-    SafetyToggle,
-    FailsafeWarn,
+#[cfg(not(feature = "stm32h743"))]
+mod host {
+    pub const SAFETY_POLL_MS: u64 = 50;
+    pub const SAFETY_HOLD_TICKS: u8 = 20;
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum TonePattern {
+        Startup,
+        Arming,
+        Disarm,
+        CalSuccess,
+        CalFail,
+        SafetyToggle,
+        FailsafeWarn,
+    }
 }
+#[cfg(not(feature = "stm32h743"))]
+pub use host::*;
 
 #[cfg(feature = "stm32h743")]
 mod hw {

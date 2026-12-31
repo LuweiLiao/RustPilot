@@ -1,42 +1,47 @@
-pub const DSHOT_FRAME_BITS: usize = 16;
-pub const DSHOT_RESET_SLOTS: usize = 2;
-pub const DSHOT_TOTAL_SLOTS: usize = 18;
-pub const DSHOT_MOTOR_CHANNELS: usize = 4;
-pub const DSHOT_DMA_WORDS: usize = 72;
-pub const DSHOT_CMD_MOTOR_STOP: u16 = 0;
-pub const DSHOT_CMD_BEACON1: u16 = 1;
-pub const DSHOT_CMD_BEACON2: u16 = 2;
-pub const DSHOT_CMD_BEACON3: u16 = 3;
-pub const DSHOT_CMD_BEACON4: u16 = 4;
-pub const DSHOT_CMD_BEACON5: u16 = 5;
-pub const AM32_CMD_SET_NORMAL_DIRECTION: u16 = 7;
-pub const AM32_CMD_SET_REVERSED_DIRECTION: u16 = 8;
-pub const AM32_CMD_SAVE_SETTINGS: u16 = 12;
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum DShotMode {
-    #[default]
-    Disabled,
-    DShot150,
-    DShot300,
-    DShot600,
-}
-pub const fn compute_bit_duties(max: u32) -> (u32, u32) {
-    (max * 3 / 8, max * 3 / 4)
-}
-pub fn encode_dshot_dma_burst(frames: [u16; 4], bit0: u32, bit1: u32, out: &mut [u32; 72]) {
-    for i in 0..16 {
-        for c in 0..4 {
-            out[i * 4 + c] = if (frames[c] >> (15 - i)) & 1 != 0 {
-                bit1
-            } else {
-                bit0
-            };
+#[cfg(not(feature = "stm32h743"))]
+mod host {
+    pub const DSHOT_FRAME_BITS: usize = 16;
+    pub const DSHOT_RESET_SLOTS: usize = 2;
+    pub const DSHOT_TOTAL_SLOTS: usize = 18;
+    pub const DSHOT_MOTOR_CHANNELS: usize = 4;
+    pub const DSHOT_DMA_WORDS: usize = 72;
+    pub const DSHOT_CMD_MOTOR_STOP: u16 = 0;
+    pub const DSHOT_CMD_BEACON1: u16 = 1;
+    pub const DSHOT_CMD_BEACON2: u16 = 2;
+    pub const DSHOT_CMD_BEACON3: u16 = 3;
+    pub const DSHOT_CMD_BEACON4: u16 = 4;
+    pub const DSHOT_CMD_BEACON5: u16 = 5;
+    pub const AM32_CMD_SET_NORMAL_DIRECTION: u16 = 7;
+    pub const AM32_CMD_SET_REVERSED_DIRECTION: u16 = 8;
+    pub const AM32_CMD_SAVE_SETTINGS: u16 = 12;
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub enum DShotMode {
+        #[default]
+        Disabled,
+        DShot150,
+        DShot300,
+        DShot600,
+    }
+    pub const fn compute_bit_duties(max: u32) -> (u32, u32) {
+        (max * 3 / 8, max * 3 / 4)
+    }
+    pub fn encode_dshot_dma_burst(frames: [u16; 4], bit0: u32, bit1: u32, out: &mut [u32; 72]) {
+        for i in 0..16 {
+            for c in 0..4 {
+                out[i * 4 + c] = if (frames[c] >> (15 - i)) & 1 != 0 {
+                    bit1
+                } else {
+                    bit0
+                };
+            }
+        }
+        for x in &mut out[64..] {
+            *x = 0;
         }
     }
-    for x in &mut out[64..] {
-        *x = 0;
-    }
 }
+#[cfg(not(feature = "stm32h743"))]
+pub use host::*;
 #[cfg(feature = "stm32h743")]
 mod hw {
     //! CUAV X7+ 4 路硬件 DMA DShot150/300/600 数字电调输出驱动（`TIM5` + `DMA1_CH0` 突发传输）。

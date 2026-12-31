@@ -1,19 +1,24 @@
-pub const FRAM_CAPACITY_BYTES: usize = 32 * 1024;
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum FramError {
-    OutOfBounds,
-    Spi,
+#[cfg(not(feature = "stm32h743"))]
+mod host {
+    pub const FRAM_CAPACITY_BYTES: usize = 32 * 1024;
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum FramError {
+        OutOfBounds,
+        Spi,
+    }
+    pub const fn is_fm25v02_id(id: &[u8; 9]) -> bool {
+        id[0] == 0x7f
+            && id[1] == 0x7f
+            && id[2] == 0x7f
+            && id[3] == 0x7f
+            && id[4] == 0x7f
+            && id[5] == 0x7f
+            && id[6] == 0xc2
+            && id[7] == 0x22
+    }
 }
-pub const fn is_fm25v02_id(id: &[u8; 9]) -> bool {
-    id[0] == 0x7f
-        && id[1] == 0x7f
-        && id[2] == 0x7f
-        && id[3] == 0x7f
-        && id[4] == 0x7f
-        && id[5] == 0x7f
-        && id[6] == 0xc2
-        && id[7] == 0x22
-}
+#[cfg(not(feature = "stm32h743"))]
+pub use host::*;
 #[cfg(feature = "stm32h743")]
 mod hw {
     //! CUAV X7+ 板载 SPI2 32 KiB FRAM 驱动（Cypress / Ramtron `FM25V02A`, `CS = PF5`）。

@@ -1,39 +1,44 @@
-pub const ADC_VREF_V: f32 = 3.3;
-pub const ADC_MAX_COUNTS: f32 = 4095.;
-pub const VDD_5V_DIVIDER_SCALE: f32 = 2.;
-pub const VDD_3V3_DIVIDER_SCALE: f32 = 2.;
-pub const VSERVO_DIVIDER_SCALE: f32 = 3.;
-pub const LPF_ALPHA: f32 = 0.15;
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub struct PowerReadings {
-    pub battery_v: f32,
-    pub battery_a: f32,
-    pub vdd5_v: f32,
-    pub vdd3v3_v: f32,
-    pub vservo_v: f32,
-    pub timestamp_us: u64,
-}
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct PowerCalibration {
-    pub volt_mult: f32,
-    pub amp_per_volt: f32,
-    pub amp_offset_v: f32,
-}
-impl Default for PowerCalibration {
-    fn default() -> Self {
-        Self {
-            volt_mult: 18.,
-            amp_per_volt: 24.,
-            amp_offset_v: 0.,
+#[cfg(not(feature = "stm32h743"))]
+mod host {
+    pub const ADC_VREF_V: f32 = 3.3;
+    pub const ADC_MAX_COUNTS: f32 = 4095.;
+    pub const VDD_5V_DIVIDER_SCALE: f32 = 2.;
+    pub const VDD_3V3_DIVIDER_SCALE: f32 = 2.;
+    pub const VSERVO_DIVIDER_SCALE: f32 = 3.;
+    pub const LPF_ALPHA: f32 = 0.15;
+    #[derive(Copy, Clone, Debug, Default, PartialEq)]
+    pub struct PowerReadings {
+        pub battery_v: f32,
+        pub battery_a: f32,
+        pub vdd5_v: f32,
+        pub vdd3v3_v: f32,
+        pub vservo_v: f32,
+        pub timestamp_us: u64,
+    }
+    #[derive(Copy, Clone, Debug, PartialEq)]
+    pub struct PowerCalibration {
+        pub volt_mult: f32,
+        pub amp_per_volt: f32,
+        pub amp_offset_v: f32,
+    }
+    impl Default for PowerCalibration {
+        fn default() -> Self {
+            Self {
+                volt_mult: 18.,
+                amp_per_volt: 24.,
+                amp_offset_v: 0.,
+            }
         }
     }
+    pub fn raw_to_volts(r: u16) -> f32 {
+        (r as f32).min(4095.) * 3.3 / 4095.
+    }
+    pub fn lpf_step(p: f32, m: f32, a: f32) -> f32 {
+        p + a * (m - p)
+    }
 }
-pub fn raw_to_volts(r: u16) -> f32 {
-    (r as f32).min(4095.) * 3.3 / 4095.
-}
-pub fn lpf_step(p: f32, m: f32, a: f32) -> f32 {
-    p + a * (m - p)
-}
+#[cfg(not(feature = "stm32h743"))]
+pub use host::*;
 
 #[cfg(feature = "stm32h743")]
 mod hw {

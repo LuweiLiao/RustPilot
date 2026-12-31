@@ -1,36 +1,41 @@
-pub const AM32_EEPROM_LEN: usize = 192;
-pub const MAX_BL_CHUNK: usize = 256;
-pub const BR_SUCCESS: u8 = 0x30;
-pub const BR_ERROR_VERIFY: u8 = 0xc0;
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Am32ParamJob {
-    Read {
-        motor_mask: u8,
-    },
-    Write {
-        motor_mask: u8,
-        offset: u8,
-        value: Option<u8>,
-    },
-}
-pub fn blheli_crc16(data: &[u8]) -> u16 {
-    let mut crc = 0;
-    for &b in data {
-        let mut x = b;
-        for _ in 0..8 {
-            if (x & 1) ^ ((crc & 1) as u8) != 0 {
-                crc = (crc >> 1) ^ 0xa001
-            } else {
-                crc >>= 1
-            }
-            x >>= 1;
-        }
+#[cfg(not(feature = "stm32h743"))]
+mod host {
+    pub const AM32_EEPROM_LEN: usize = 192;
+    pub const MAX_BL_CHUNK: usize = 256;
+    pub const BR_SUCCESS: u8 = 0x30;
+    pub const BR_ERROR_VERIFY: u8 = 0xc0;
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Am32ParamJob {
+        Read {
+            motor_mask: u8,
+        },
+        Write {
+            motor_mask: u8,
+            offset: u8,
+            value: Option<u8>,
+        },
     }
-    crc
+    pub fn blheli_crc16(data: &[u8]) -> u16 {
+        let mut crc = 0;
+        for &b in data {
+            let mut x = b;
+            for _ in 0..8 {
+                if (x & 1) ^ ((crc & 1) as u8) != 0 {
+                    crc = (crc >> 1) ^ 0xa001
+                } else {
+                    crc >>= 1
+                }
+                x >>= 1;
+            }
+        }
+        crc
+    }
+    pub fn is_valid_am32_eeprom(e: &[u8]) -> bool {
+        e.len() == AM32_EEPROM_LEN && e.iter().any(|&x| x != 0)
+    }
 }
-pub fn is_valid_am32_eeprom(e: &[u8]) -> bool {
-    e.len() == AM32_EEPROM_LEN && e.iter().any(|&x| x != 0)
-}
+#[cfg(not(feature = "stm32h743"))]
+pub use host::*;
 #[cfg(feature = "stm32h743")]
 #[allow(dead_code)]
 mod hw {
