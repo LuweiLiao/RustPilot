@@ -18,6 +18,7 @@ members = [
     "crates/rp-logger",
     "crates/rp-scripting",
     "crates/rp-sim",
+    "crates/rp-runtime",
     "hal/rp-hal-stm32",
     "hal/rp-hal-imxrt",
     "hal/rp-hal-gd32",
@@ -59,6 +60,7 @@ rp-drivers = { path = "crates/rp-drivers" }
 rp-logger = { path = "crates/rp-logger" }
 rp-scripting = { path = "crates/rp-scripting" }
 rp-sim = { path = "crates/rp-sim" }
+rp-runtime = { path = "crates/rp-runtime" }
 
 [profile.release]
 opt-level = 3
@@ -66,3 +68,5 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = true
+
+
