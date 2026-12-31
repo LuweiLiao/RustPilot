@@ -186,7 +186,7 @@ fn pin_mode_output(mp: MotorPin, initial_high: bool) {
     g.otyper()
         .modify(|w| w.set_ot(mp.pin, pac::gpio::vals::Ot::PUSH_PULL));
     g.ospeedr()
-        .modify(|w| w.set_ospeedr(mp.pin, pac::gpio::vals::Ospeedr::MEDIUM_SPEED));
+        .modify(|w| w.set_ospeedr(mp.pin, pac::gpio::vals::Ospeedr::LOW_SPEED));
     g.pupdr()
         .modify(|w| w.set_pupdr(mp.pin, pac::gpio::vals::Pupdr::PULL_UP));
     g.moder()
@@ -196,10 +196,49 @@ fn pin_mode_output(mp: MotorPin, initial_high: bool) {
 #[inline(always)]
 fn pin_mode_input_pullup(mp: MotorPin) {
     let g = gpio_port(mp);
+    g.ospeedr()
+        .modify(|w| w.set_ospeedr(mp.pin, pac::gpio::vals::Ospeedr::LOW_SPEED));
     g.pupdr()
         .modify(|w| w.set_pupdr(mp.pin, pac::gpio::vals::Pupdr::PULL_UP));
     g.moder()
         .modify(|w| w.set_moder(mp.pin, pac::gpio::vals::Moder::INPUT));
+}
+
+#[inline(always)]
+fn pin_mode_input_pull(mp: MotorPin, pull: pac::gpio::vals::Pupdr) {
+    let g = gpio_port(mp);
+    g.ospeedr()
+        .modify(|w| w.set_ospeedr(mp.pin, pac::gpio::vals::Ospeedr::LOW_SPEED));
+    g.pupdr().modify(|w| w.set_pupdr(mp.pin, pull));
+    g.moder()
+        .modify(|w| w.set_moder(mp.pin, pac::gpio::vals::Moder::INPUT));
+}
+
+/// 采样 60 ms 内目标引脚边沿次数与首个低电平脉宽（微秒），用于诊断任意波特率/电平响应。
+fn probe_rx_edges(mp: MotorPin, bit_cycles: u32) -> (u16, u32) {
+    sw_tx_bytes(mp, &BOOT_INIT, bit_cycles);
+    let cyc_per_us = (bit_cycles as u64 * 19_200 / 1_000_000).max(1) as u32;
+    let t_end = Instant::now().as_micros().saturating_add(60_000);
+    let mut prev = pin_read(mp);
+    let mut edges: u16 = 0;
+    let mut low_start: Option<u32> = None;
+    let mut first_low_us: u32 = 0;
+    while Instant::now().as_micros() < t_end {
+        let cur = pin_read(mp);
+        if cur != prev {
+            edges = edges.saturating_add(1);
+            let now_c = cyccnt();
+            if !cur && low_start.is_none() && first_low_us == 0 {
+                low_start = Some(now_c);
+            } else if cur {
+                if let Some(s) = low_start.take() {
+                    first_low_us = now_c.wrapping_sub(s) / cyc_per_us;
+                }
+            }
+            prev = cur;
+        }
+    }
+    (edges, first_low_us)
 }
 
 #[inline(always)]
@@ -520,15 +559,49 @@ where
         report(6, diag.as_str());
     }
 
-    // 2. 保存 PH10/PH11/PH12/PI0 原始 GPIO 配置；选中电机拉高进 Bootloader，未选中拉低保持主程序
+    // 2. 保存 PH10/PH11/PH12/PI0 原始 GPIO 配置；先做首路引脚电气自检，再拉高进入 Bootloader
     let saved_pins = save_all_pins();
+    if let Some((first_idx, &first_mp)) = MOTOR_PINS
+        .iter()
+        .enumerate()
+        .find(|(i, _)| (motor_mask & (1u8 << *i)) != 0)
+    {
+        pin_mode_output(first_mp, false);
+        spin_until(cyccnt(), bit_cycles);
+        let lo = u8::from(pin_read(first_mp));
+        pin_mode_output(first_mp, true);
+        spin_until(cyccnt(), bit_cycles);
+        let hi = u8::from(pin_read(first_mp));
+        pin_mode_input_pull(first_mp, pac::gpio::vals::Pupdr::PULL_UP);
+        spin_until(cyccnt(), bit_cycles);
+        let pu = u8::from(pin_read(first_mp));
+        pin_mode_input_pull(first_mp, pac::gpio::vals::Pupdr::FLOATING);
+        spin_until(cyccnt(), bit_cycles);
+        let flt = u8::from(pin_read(first_mp));
+        pin_mode_input_pull(first_mp, pac::gpio::vals::Pupdr::PULL_DOWN);
+        spin_until(cyccnt(), bit_cycles);
+        let pd = u8::from(pin_read(first_mp));
+        let mut pdiag: String<64> = String::new();
+        let _ = write!(
+            pdiag,
+            "AM32 pin M{}: lo={} hi={} pu={} flt={} pd={}",
+            first_idx + 1,
+            lo,
+            hi,
+            pu,
+            flt,
+            pd
+        );
+        report(6, pdiag.as_str());
+    }
+
     for (idx, &mp) in MOTOR_PINS.iter().enumerate() {
         let selected = (motor_mask & (1u8 << idx)) != 0;
         pin_mode_output(mp, selected);
     }
 
-    // 先等待 650 ms（覆盖 armed 0.5 s 超时重启），若未响应再跨过 2.0 s（disarmed 超时重启）重试
-    Timer::after_millis(650).await;
+    // 先等待 550 ms（刚跨过 armed 0.5 s 超时重启），随后每隔 160 ms 密集探测至 ~2.6 s，覆盖所有 Bootloader 窗口
+    Timer::after_millis(550).await;
 
     for (idx, &mp) in MOTOR_PINS.iter().enumerate() {
         if (motor_mask & (1u8 << idx)) == 0 {
@@ -538,11 +611,10 @@ where
 
         let mut boot_info: Option<[u8; 8]> = None;
         let mut last_err: (&'static str, usize, [u8; 4]) = ("none", 0, [0; 4]);
-        let wait_schedule_ms: [u64; 6] = [0, 150, 250, 1100, 300, 300];
-        for &wait_ms in &wait_schedule_ms {
-            if wait_ms > 0 {
+        for attempt in 0..14u8 {
+            if attempt > 0 {
                 pin_mode_output(mp, true);
-                Timer::after_millis(wait_ms).await;
+                Timer::after_millis(160).await;
             }
             match bl_connect(mp, bit_cycles) {
                 Ok(info) => {
@@ -556,20 +628,14 @@ where
         }
 
         let Some(info) = boot_info else {
+            let (edges, first_low_us) = probe_rx_edges(mp, bit_cycles);
             pin_mode_input_pullup(mp);
             let idle_lvl = u8::from(pin_read(mp));
             let mut line: String<64> = String::new();
             let _ = write!(
                 line,
-                "AM32 M{}: fail({} n={} pin={} {:02x}{:02x}{:02x}{:02x})",
-                m_num,
-                last_err.0,
-                last_err.1,
-                idle_lvl,
-                last_err.2[0],
-                last_err.2[1],
-                last_err.2[2],
-                last_err.2[3]
+                "AM32 M{}: {} n={} pin={} e={} low={}us",
+                m_num, last_err.0, last_err.1, idle_lvl, edges, first_low_us
             );
             report(4, line.as_str());
             pin_mode_output(mp, false);
