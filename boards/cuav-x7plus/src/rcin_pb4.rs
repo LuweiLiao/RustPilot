@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_stm32::pac;
 use embassy_stm32::peripherals::{DMA2_CH0, PB4, TIM3};
 use embassy_stm32::Peri;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Instant, Timer};
 
 use rp_bus::TimestampUs;
 use rp_protocols::rc::SoftSerialSbusDecoder;
@@ -126,8 +126,8 @@ pub async fn rcin_pb4_task(
     let mut stick_handler = RcStickHandler::new();
     let mut read_idx: usize = 0;
     let mut prev_cap: Option<u16> = None;
-    let mut last_edge_at = Instant::now();
     let mut idle_flushed = true;
+
 
     loop {
         Timer::after_millis(2).await;
@@ -137,8 +137,6 @@ pub async fn rcin_pb4_task(
         let now = TimestampUs(now_inst.as_micros());
 
         if read_idx != write_idx {
-            let gap_before = now_inst.saturating_duration_since(last_edge_at);
-            let mut force_idle = gap_before >= Duration::from_millis(3);
             let mut edges_batch: u32 = 0;
 
             while read_idx != write_idx {
@@ -153,35 +151,37 @@ pub async fn rcin_pb4_task(
 
                 if let Some(prev) = prev_cap {
                     let dt_us = cap.wrapping_sub(prev) as u32;
+                    // 只使用 TIM3 硬件捕获时间戳判断帧间空闲，不能使用 Thread-Mode 延迟。
+                    let force_idle = dt_us >= 3000;
                     if let Some(rc) = decoder.feed_pulse_us(dt_us, force_idle, now) {
                         let ch_us = decoder.channels_us();
                         PB4_SBUS_FRAMES.fetch_add(1, Ordering::Relaxed);
                         periph::on_valid_rc_frame(4, rc, ch_us, now_inst, &mut stick_handler);
                     }
-                    force_idle = false;
                 } else {
                     // 首条边沿：标记为空闲后起始位
                     let _ = decoder.feed_pulse_us(0, true, now);
-                    force_idle = false;
                 }
                 prev_cap = Some(cap);
             }
 
             PB4_EDGES_RX.fetch_add(edges_batch, Ordering::Relaxed);
             PB4_BYTES_RX.store(decoder.bytes_decoded(), Ordering::Relaxed);
-            last_edge_at = now_inst;
             idle_flushed = false;
-        } else if !idle_flushed
-            && now_inst.saturating_duration_since(last_edge_at) >= Duration::from_millis(2)
-        {
-            // 总线静默 >= 2 ms：立即冲刷帧尾字节（Byte 24 = 0x00），实现零帧延迟解出
-            idle_flushed = true;
-            if let Some(rc) = decoder.flush_idle(now) {
-                let ch_us = decoder.channels_us();
-                PB4_SBUS_FRAMES.fetch_add(1, Ordering::Relaxed);
-                periph::on_valid_rc_frame(4, rc, ch_us, now_inst, &mut stick_handler);
+        } else if !idle_flushed {
+            // 使用 TIM3 自身的 1 MHz 计数器，避免 Thread-Mode 调度时间参与判帧。
+            if let Some(prev) = prev_cap {
+                let now_cap = pac::TIM3.cnt().read().cnt();
+                if now_cap.wrapping_sub(prev) >= 2000 {
+                    idle_flushed = true;
+                    if let Some(rc) = decoder.flush_idle(now) {
+                        let ch_us = decoder.channels_us();
+                        PB4_SBUS_FRAMES.fetch_add(1, Ordering::Relaxed);
+                        periph::on_valid_rc_frame(4, rc, ch_us, now_inst, &mut stick_handler);
+                    }
+                    PB4_BYTES_RX.store(decoder.bytes_decoded(), Ordering::Relaxed);
+                }
             }
-            PB4_BYTES_RX.store(decoder.bytes_decoded(), Ordering::Relaxed);
         }
 
         // 统一检查双入口 RC 链路 500 ms 超时 Failsafe

@@ -327,3 +327,6 @@ const fn compute_bit_duties(max_duty: u32) -> (u32, u32) {
     let bit1 = (max_duty * 3) / 4;
     (bit0, bit1)
 }
+
+/// PAC 级紧急停机入口，与 PWM 输出共享全部电机引脚。
+pub unsafe fn emergency_kill_all_outputs() { crate::pwm::emergency_kill_all_outputs(); }

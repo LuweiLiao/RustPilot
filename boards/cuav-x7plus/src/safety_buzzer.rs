@@ -105,6 +105,8 @@ const TONE_FAILSAFE_WARN: &[Note] = &[
 
 /// 全局物理安全开关状态：`true` = 安全锁定（SAFE），`false` = 安全解除（允许解锁起转）
 pub static SAFETY_ENGAGED: AtomicBool = AtomicBool::new(true);
+/// 系统已解锁时，物理安全键不能重新锁定电机。
+pub static SYSTEM_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// `NTF_BUZZ_TYPES` 掩码缓存（默认 `1` = 启用板载蜂鸣器；设为 `0` 时全程静音）
 static BUZZER_TYPES: AtomicU8 = AtomicU8::new(1);
@@ -119,6 +121,11 @@ pub fn is_safety_engaged() -> bool {
 }
 
 /// 编程方式设置安全开关状态（例如依据 `BRD_SAFETYENABLE` 参数或地面站安全命令）
+#[inline]
+pub fn set_system_armed(armed: bool) {
+    SYSTEM_ARMED.store(armed, Ordering::Release);
+}
+
 #[inline]
 pub fn set_safety_engaged(engaged: bool) {
     SAFETY_ENGAGED.store(engaged, Ordering::Release);
@@ -188,8 +195,11 @@ pub async fn safety_switch_task(
                 hold_ticks = hold_ticks.saturating_add(1);
                 if hold_ticks >= SAFETY_HOLD_TICKS {
                     let next_engaged = !is_safety_engaged();
-                    set_safety_engaged(next_engaged);
-                    play_tone(TonePattern::SafetyToggle);
+                    // ArduPilot 安全键只允许在未解锁状态下重新锁定。
+                    if !(SYSTEM_ARMED.load(Ordering::Acquire) && next_engaged) {
+                        set_safety_engaged(next_engaged);
+                        play_tone(TonePattern::SafetyToggle);
+                    }
                     toggled_this_press = true;
                 }
             }

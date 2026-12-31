@@ -230,7 +230,10 @@ impl BlHeli4WaySession {
 
         // 若尚未进入 4-Way，检测 MSP v1 前导 `$M<`；如果正在解析 MSP 帧则持续消费
         let consumed = self.process_msp_byte(b, &mut send_reply).await;
-        consumed || self.msp_mode_seen
+        if !consumed && self.msp_state == MspParseState::Idle {
+            self.msp_mode_seen = false;
+        }
+        consumed
     }
 
     async fn enter_hardware_passthrough(&mut self) -> bool {
@@ -273,11 +276,10 @@ impl BlHeli4WaySession {
         if !self.p1_paused {
             return;
         }
-        for (idx, &mp) in MOTOR_PINS.iter().enumerate() {
-            if self.connected[idx] {
-                bl_exit_bootloader(mp, self.bit_cycles);
-                Timer::after_millis(5).await;
-            }
+        for &mp in MOTOR_PINS.iter() {
+            // 无论连接状态如何都发送 CMD_RUN，清理可能已进入 bootloader 的电调。
+            bl_exit_bootloader(mp, self.bit_cycles);
+            Timer::after_millis(5).await;
             pin_mode_output(mp, false);
         }
         Timer::after_millis(200).await;

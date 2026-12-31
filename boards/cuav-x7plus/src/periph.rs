@@ -14,11 +14,11 @@ use embassy_stm32::can::{Can, Frame as StmCanFrame};
 use embassy_stm32::i2c::I2c;
 use embassy_stm32::mode::Blocking;
 use embassy_stm32::usart::{
-    BufferedUartRx, Config as UartConfig, DataBits, Parity, StopBits, Uart,
+    BufferedUartRx, BufferedUartTx, Config as UartConfig, DataBits, Parity, StopBits, Uart,
 };
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embedded_can::Id as EmbeddedCanId;
-use embedded_io_async::Read as AsyncRead;
+use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
 
 use rp_ap_compat::osd::{render_displayport_frame, OsdTelemetry};
 use rp_bus::{TimestampUs, VehicleState};
@@ -27,7 +27,7 @@ use rp_drivers::SensorRotation;
 use rp_pal::CanFrame;
 use rp_protocols::dronecan::DroneCanNode;
 use rp_protocols::rc::{CrsfParser, RcFailsafeWatchdog, SbusParser};
-use rp_protocols::ubx::{GeoOrigin, UbxMessage, UbxParser};
+use rp_protocols::ubx::{encode_cfg_msg_nav_pvt, encode_cfg_rate_10hz, GeoOrigin, UbxMessage, UbxParser};
 use rp_protocols::{CanDeviceProtocol, RcReceiverParser};
 use rp_scripting::{
     samples::WASM_GIMBAL_STABILIZE, RustPilotWasmVm, ScriptCommand, ScriptEngine,
@@ -53,6 +53,23 @@ static RC_LAST_VALID_MS: AtomicU32 = AtomicU32::new(0);
 pub static GPS_FRAMES_RX: AtomicU32 = AtomicU32::new(0);
 pub static OSD_FRAMES_TX: AtomicU32 = AtomicU32::new(0);
 pub static COMPASS_I2C_KIND: AtomicU8 = AtomicU8::new(0); // 0=None, 1=IST8310, 2=QMC5883L
+static EXT_MAG_SOURCE: AtomicU8 = AtomicU8::new(0);
+static EXT_MAG_TIMESTAMP_US: AtomicU32 = AtomicU32::new(0);
+
+/// 外部磁罗盘优先级 Can > I2C3 > SPI2，旧数据超过 1 秒后允许低优先级源接管。
+fn publish_ext_mag_priority(source: u8, mag_ut: [f32; 3], mag_mgauss: [i16; 3], timestamp_us: u64) {
+    let old_source = EXT_MAG_SOURCE.load(Ordering::Acquire);
+    let old_ts = EXT_MAG_TIMESTAMP_US.load(Ordering::Acquire);
+    let age_us = (timestamp_us as u32).wrapping_sub(old_ts);
+    if old_source != 0 && age_us < 1_000_000 && source < old_source { return; }
+    EXT_MAG_SOURCE.store(source, Ordering::Release);
+    EXT_MAG_TIMESTAMP_US.store(timestamp_us as u32, Ordering::Release);
+    rt_loop::publish_ext_mag(mag_ut, mag_mgauss, timestamp_us);
+}
+pub static DRONECAN_BATTERY_VOLTAGE_MV: AtomicU32 = AtomicU32::new(0);
+pub static DRONECAN_BATTERY_CURRENT_MA: AtomicI32 = AtomicI32::new(0);
+pub static DRONECAN_BATTERY_TIMESTAMP_US: AtomicU32 = AtomicU32::new(0);
+pub static DRONECAN_BATTERY_HEALTH: AtomicU8 = AtomicU8::new(0);
 
 pub fn rc_link_mode_str() -> &'static str {
     match RC_LINK_MODE.load(Ordering::Relaxed) {
@@ -65,6 +82,28 @@ pub fn rc_link_mode_str() -> &'static str {
 }
 
 /// 统一遥控摇杆解锁/上锁 + CH5 三段模式开关状态机（供 `PB4 RCIN` 与 `UART8` 共用）
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RcSwitchEvents {
+    pub arm_switch: bool,
+    pub estop_active: bool,
+    pub interlock_enabled: bool,
+}
+
+/// 解码 CoreParams.rc_options 的安全开关位。低三位分别表示解锁、急停和电机联锁。
+#[allow(dead_code)]
+pub fn decode_rc_options(aux_options: &[u16; 8], ch_us: &[u16; 16], failsafe: bool) -> RcSwitchEvents {
+    let mut events = RcSwitchEvents::default();
+    for (i, &opt) in aux_options.iter().enumerate() {
+        let pwm = ch_us[4 + i];
+        let high = pwm >= 1700;
+        let low = pwm <= 1300;
+        events.arm_switch |= !failsafe && (opt == 41 || opt == 153) && high;
+        events.estop_active |= opt == 31 && low;
+        events.interlock_enabled |= !failsafe && opt == 32 && high;
+    }
+    events
+}
+
 pub struct RcStickHandler {
     arm_hold_start: Option<Instant>,
     disarm_hold_start: Option<Instant>,
@@ -73,6 +112,7 @@ pub struct RcStickHandler {
     last_ch5_bucket: Option<u8>,
     pending_ch5_bucket: Option<u8>,
     ch5_stable_cnt: u8,
+    switch_events: RcSwitchEvents,
 }
 
 impl RcStickHandler {
@@ -85,10 +125,16 @@ impl RcStickHandler {
             last_ch5_bucket: None,
             pending_ch5_bucket: None,
             ch5_stable_cnt: 0,
+            switch_events: RcSwitchEvents { arm_switch: false, estop_active: false, interlock_enabled: false },
         }
     }
 
+    #[allow(dead_code)]
+    pub fn switch_events(&self) -> RcSwitchEvents { self.switch_events }
+
     pub fn update(&mut self, rc: &rp_bus::RcInput, ch_us: &[u16; 16], now_inst: Instant) {
+        let params = rt_loop::read_current_params();
+        self.switch_events = decode_rc_options(&[0u16; 8], ch_us, rc.failsafe);
         if rc.failsafe {
             self.arm_hold_start = None;
             self.disarm_hold_start = None;
@@ -125,12 +171,20 @@ impl RcStickHandler {
         }
 
         // 3. ArduPilot 6 段飞行模式开关（严格读取 FLTMODE_CH 与 FLTMODE1..6，防抖 4 帧后生效）
-        let params = rt_loop::read_current_params();
         let mode_ch_idx = (params.fltmode_ch.clamp(5, 16) - 1) as usize;
-        let bkt = fltmode_slot(ch_us[mode_ch_idx]);
+        let mut mode_pwm = ch_us[mode_ch_idx];
+        if mode_ch_idx < params.rc_rev.len() && params.rc_rev[mode_ch_idx] != 0 {
+            mode_pwm = 3000u16.saturating_sub(mode_pwm);
+        }
+        let bkt = fltmode_slot(mode_pwm);
         match self.last_ch5_bucket {
             None => {
                 self.last_ch5_bucket = Some(bkt);
+                let snap = rt_loop::read_snapshot();
+                let custom = params.fltmode[(bkt as usize).min(5)] as u32;
+                if let Some(new_mode) = from_ardupilot_custom_mode(snap.vehicle_class, custom) {
+                    rt_loop::request_mode_switch(new_mode);
+                }
             }
             Some(prev) if prev != bkt => {
                 if self.pending_ch5_bucket == Some(bkt) {
@@ -161,6 +215,11 @@ impl RcStickHandler {
 }
 
 /// 依据 Mission Planner 标定参数 `RCMAP_*` + `RC1..RC8_MIN/TRIM/MAX/REVERSED` + `FS_THR_VALUE` 归一化遥控输入
+#[allow(dead_code)]
+pub fn rc_calibration_valid(params: &rp_params::CoreParams) -> bool {
+    (0..4).all(|i| params.rc_min[i] < params.rc_trim[i] && params.rc_trim[i] < params.rc_max[i])
+}
+
 fn apply_rc_calibration(
     ch_us: &[u16; 16],
     mut rc: rp_bus::RcInput,
@@ -169,13 +228,9 @@ fn apply_rc_calibration(
     let norm_axis = |ch_1based: u8, unipolar: bool| -> f32 {
         let idx = (ch_1based.clamp(1, 16) - 1) as usize;
         let raw = ch_us[idx] as f32;
-        let (min_v, trim_v, max_v, rev) = if idx < 8 {
-            (
-                params.rc_min[idx] as f32,
-                params.rc_trim[idx] as f32,
-                params.rc_max[idx] as f32,
-                params.rc_rev[idx] != 0,
-            )
+        let (min_v, trim_v, max_v, rev) = if idx < params.rc_min.len() {
+            (params.rc_min[idx] as f32, params.rc_trim[idx] as f32,
+             params.rc_max[idx] as f32, params.rc_rev[idx] != 0)
         } else {
             (1000.0, 1500.0, 2000.0, false)
         };
@@ -203,6 +258,9 @@ fn apply_rc_calibration(
     rc.pitch = norm_axis(params.rcmap[1], false);
     rc.throttle = norm_axis(params.rcmap[2], true);
     rc.yaw = norm_axis(params.rcmap[3], false);
+    for aux_idx in 0..12 {
+        rc.aux[aux_idx] = norm_axis((aux_idx as u8) + 5, true);
+    }
 
     let thr_idx = (params.rcmap[2].clamp(1, 16) - 1) as usize;
     if params.fs_thr_enable > 0 && ch_us[thr_idx] > 0 && ch_us[thr_idx] < params.fs_thr_value {
@@ -336,7 +394,7 @@ pub async fn i2c3_compass_task(
                 {
                     let ut = ist8310::parse_raw_6_ut(&raw6, SensorRotation::Roll180Yaw90);
                     let mg = ist8310::parse_raw_6_mgauss(&raw6, SensorRotation::Roll180Yaw90);
-                    rt_loop::publish_ext_mag(
+                    publish_ext_mag_priority(2,
                         ut,
                         [mg[0] as i16, mg[1] as i16, mg[2] as i16],
                         Instant::now().as_micros(),
@@ -359,7 +417,7 @@ pub async fn i2c3_compass_task(
                         qmc5883l::Qmc5883lRange::Gauss8,
                         SensorRotation::None,
                     );
-                    rt_loop::publish_ext_mag(
+                    publish_ext_mag_priority(2,
                         ut,
                         [mg[0] as i16, mg[1] as i16, mg[2] as i16],
                         Instant::now().as_micros(),
@@ -444,7 +502,7 @@ pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, rc_protocols: u16) {
     let mut profiles = [RcProbeProfile::SbusInverted; 3];
     let mut profile_len = 0usize;
     let allow_all = (rc_protocols & 0x01) != 0;
-    let allow_sbus = allow_all || (rc_protocols & 0x08) != 0;
+    let allow_sbus = allow_all || (rc_protocols & (0x08 | 0x10)) != 0;
     let allow_crsf = allow_all || (rc_protocols & 0x200) != 0;
     if allow_sbus {
         profiles[profile_len] = RcProbeProfile::SbusInverted;
@@ -554,10 +612,10 @@ pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, rc_protocols: u16) {
 // 3. USART1 u-blox UBX GPS 任务（NAV-PVT / NAV-DOP -> ESKF & MAVLink）
 // ============================================================================
 
-#[embassy_executor::task]
-pub async fn gps_ubx_task(mut rx: BufferedUartRx<'static>) {
+pub async fn gps_uart1_task(mut rx: BufferedUartRx<'static>) -> ! {
     let mut parser = UbxParser::new();
     let mut origin: Option<GeoOrigin> = None;
+    let mut quality_fixes: u8 = 0;
     let mut buf = [0u8; 64];
 
     loop {
@@ -567,7 +625,10 @@ pub async fn gps_ubx_task(mut rx: BufferedUartRx<'static>) {
                 for &b in &buf[..n] {
                     if let Some(UbxMessage::NavPvt(fix)) = parser.feed_byte(b, now) {
                         GPS_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
-                        let local_ned = if fix.valid_fix && fix.fix_type >= 3 {
+                        let quality = fix.valid_fix && fix.fix_type >= 3 && fix.num_sv >= 6
+                            && fix.h_acc_m > 0.0 && fix.h_acc_m <= 5.0 && fix.v_acc_m <= 10.0;
+                        quality_fixes = if quality { quality_fixes.saturating_add(1) } else { 0 };
+                        let local_ned = if quality && quality_fixes >= 5 {
                             let orig = *origin.get_or_insert(GeoOrigin::new(
                                 fix.lat_deg_1e7,
                                 fix.lon_deg_1e7,
@@ -586,6 +647,47 @@ pub async fn gps_ubx_task(mut rx: BufferedUartRx<'static>) {
     }
 }
 
+/// 带发送端的 u-blox 配置任务。启动时下发 10 Hz NAV-PVT 配置，三秒无有效帧时重试。
+#[allow(dead_code)]
+pub async fn gps_uart1_task_with_tx(mut tx: BufferedUartTx<'static>, mut rx: BufferedUartRx<'static>) -> ! {
+    let rate = encode_cfg_rate_10hz();
+    let pvt = encode_cfg_msg_nav_pvt(1);
+    let _ = tx.write_all(&rate).await;
+    let _ = tx.write_all(&pvt).await;
+    let mut parser = UbxParser::new();
+    let mut buf = [0u8; 64];
+    let mut last_valid = Instant::now();
+    let mut last_config = Instant::now();
+    loop {
+        match with_timeout(Duration::from_millis(250), rx.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                let now = TimestampUs(Instant::now().as_micros());
+                for &b in &buf[..n] {
+                    if let Some(UbxMessage::NavPvt(fix)) = parser.feed_byte(b, now) {
+                        GPS_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
+                        last_valid = Instant::now();
+                        rt_loop::publish_gnss_fix(fix, None);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(last_valid) >= Duration::from_secs(3)
+            && now.saturating_duration_since(last_config) >= Duration::from_secs(3)
+        {
+            let _ = tx.write_all(&rate).await;
+            let _ = tx.write_all(&pvt).await;
+            last_config = now;
+        }
+    }
+}
+
+#[embassy_executor::task]
+pub async fn gps_ubx_task(rx: BufferedUartRx<'static>) -> ! {
+    gps_uart1_task(rx).await;
+}
+
 // ============================================================================
 // 4. FDCAN1 纯 no_std DroneCAN 节点任务（1 Mbps，1 Hz NodeStatus + 传感器监听）
 // ============================================================================
@@ -595,6 +697,7 @@ pub async fn dronecan_task(can: Can<'static>) {
     let (mut tx, mut rx, _props) = can.split();
     let mut node = DroneCanNode::new(10);
     let mut origin: Option<GeoOrigin> = None;
+    let mut quality_fixes: u8 = 0;
     let mut next_tick = Instant::now() + Duration::from_millis(100);
 
     loop {
@@ -619,12 +722,20 @@ pub async fn dronecan_task(can: Can<'static>) {
                 };
                 node.on_rx_frame(&frame);
                 CAN_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                if let Some(batt) = node.last_battery() {
+                    if batt.rx_timestamp == now {
+                        DRONECAN_BATTERY_VOLTAGE_MV.store((batt.voltage_v.max(0.0) * 1000.0) as u32, Ordering::Relaxed);
+                        DRONECAN_BATTERY_CURRENT_MA.store((batt.current_a * 1000.0) as i32, Ordering::Relaxed);
+                        DRONECAN_BATTERY_TIMESTAMP_US.store(now.as_u64() as u32, Ordering::Relaxed);
+                        DRONECAN_BATTERY_HEALTH.store(batt.state_of_health_pct, Ordering::Relaxed);
+                    }
+                }
 
                 // 若收到外部 DroneCAN 磁罗盘或 GNSS Fix2，实时馈入估计器
                 if let Some(mag) = node.last_mag() {
                     if mag.rx_timestamp == now {
                         let ut = mag.magnetic_field_ut();
-                        rt_loop::publish_ext_mag(
+                        publish_ext_mag_priority(3,
                             ut,
                             [
                                 (ut[0] * 10.0) as i16,
@@ -637,6 +748,8 @@ pub async fn dronecan_task(can: Can<'static>) {
                 }
                 if let Some(fix2) = node.last_fix2() {
                     if fix2.rx_timestamp == now && fix2.status >= 3 {
+                        quality_fixes = quality_fixes.saturating_add(1);
+                        if quality_fixes < 5 { continue; }
                         let lat_e7 = (fix2.latitude_deg_1e8 / 10) as i32;
                         let lon_e7 = (fix2.longitude_deg_1e8 / 10) as i32;
                         let orig = *origin.get_or_insert(GeoOrigin::new(
