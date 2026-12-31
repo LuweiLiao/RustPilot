@@ -43,14 +43,15 @@
 - `llw-pc` 上使用 RustPilot v1.1.0 ARM ELF 和 Renode v1.16.0 复跑 Track B，真实 STM32H743 ELF 通过虚拟 SPI4、TIM5、USART1、USART2 与 UDP 9002 物理服务闭环。
 - Mission Planner 等价 MAVLink 测试读取到 **983 项参数**，其中 248 项核心参数和 735 项扩展目录参数均返回。随后发送 `COMMAND_LONG` 解锁和 `NAV_TAKEOFF(10 m)`，Renode 日志显示 PWM 从 `1000` 进入 `1080`，高度上升到 `10.10 m`，最终稳定在约 `10.08 m`。
 - 最新提交 `2f2e473` 已重新完成同一套 ARM Release + Renode + UDP 9002 闭环，稳定高度为 `10.08..10.14 m`，姿态保持 `0.0°`，PWM 稳定在 `1490..1496 us`。
-- 最新主线 `fc85275` 在同一套 ARM Release + Renode + UDP 9002 流程中再次通过，新增 EKF3/Lua/固定翼着陆代码没有改变 10 米悬停结果。
+- 最新主线 `892ac60` 在同一套 ARM Release + Renode + UDP 9002 流程中再次通过。X7+ 启动清理改为保留 Embassy 执行器任务池，避免在异步 `main` 已经运行后清空自身任务状态。
 - 物理服务与 Renode 在整个测试窗口保持锁步，日志显示 `0` 姿态偏差、PWM 约 `1490..1496 us`，未出现 CRC 或通信断链。
-- 当前 Windows 主机没有检测到 CUAV X7+ 的 USB/SWD 调试器，真机刷写和真实桨上飞行因此保持未执行状态。默认固件和 Renode 固件已经完成交叉编译、Clippy 和 Release 构建验证。
+- `llw-pc` 已检测到 CMSIS-DAP，SWD 写入带 ArduPilot 固件描述符的应用镜像并通过 OpenOCD `verify_image`。读回的 2 MiB Flash 中，bootloader 前 128 KiB 与刷写前备份完全一致，应用区 604672 字节逐字节一致。硬复位后枚举为 `1209:5740 Generic CUAV-X7Plus`。
+- 物理板 USB/MAVLink 读回收到 983 项参数、31 帧 `ATTITUDE_TARGET`（四元数范数 1.0）、`DO_DIGICAM_CONTROL` 的 `COMMAND_ACK=ACCEPTED`，以及 IMU、双气压计、磁罗盘、FRAM、EKF3 对齐和 `PreArm: RC not found` 状态文本。没有执行装桨或飞行试验。
 - MAVLink v2 尾零截断已经在这些新消息的解码器中补齐，缺省尾字段会恢复为零。
 
 ## 验证结果
 
-- 工作空间单测全部通过，当前测试总数为 191 项。
+- 工作空间单测全部通过，共 204 项。
 - 工作空间 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - CUAV X7+ 默认固件 `cargo check`、`cargo build --release` 通过。
 - CUAV X7+ `renode-sim` 固件 `cargo check`、`cargo clippy -D warnings`、`cargo build --release --features renode-sim` 通过。
@@ -60,13 +61,13 @@
 
 这些项目不能因为参数名或 MAVLink 消息已经存在就算完成，仍需继续写入真实控制和设备逻辑。
 
-- EKF3 的完整 24 态风速、机体磁场、多 lane 观测亲和性和光流/VIO/空速融合。
+- EKF3 已有 24 状态扩展和 multi-lane 框架，X7+ 的 P2 默认仍保留原 15 状态 ESKF 热路径。光流、VIO、双天线航向和完整观测亲和性还没有接入实机闭环。
 - Terrain 数据下载、地形跟随、避障数据库和 BendyRuler/Dijkstra 避障。
-- 相机触发、云台挂载、测距仪、ADSB、OpenDroneID、精确着陆和绞盘等设备链路。
+- 相机触发、云台挂载、测距仪、ADSB、精确着陆等基础链路已经接入，OpenDroneID、绞盘和完整设备驱动仍未覆盖。
 - DroneCAN 全量服务，包括节点动态分配、参数服务、GNSS/ESC/电池/执行器的全部标准数据类型。
-- 固定翼自动起飞、自动着陆、Soaring、AutoTune 真机流程，直升机 autorotation 和完整 CCPM 保护逻辑。
+- 固定翼自动着陆状态机已经实现并有单元测试，固定翼 HIL、Soaring、AutoTune 真机流程，直升机 autorotation 和完整 CCPM 保护逻辑仍未覆盖。
 - Rover/Boat 的完整导航、航向控制、船体动力学和速度传感器融合。
-- 真实硬件上的扩展参数掉电保存和扩展参数元数据分型。当前扩展参数在真机重启后恢复元数据默认值，核心参数仍按现有 FRAM 逻辑保存。
-- ArduPilot Lua API 的逐项兼容。RustPilot 继续使用受限的 Rust/Wasm 沙箱，需要按 API 清单逐项补齐桥接。
+- 真实硬件上的扩展参数掉电保存已经使用 FRAM A/B 紧凑日志接入，参数元数据仍需要继续分型和扩展。
+- Lua 常用风格 API 已接入受限 Rust/Wasm 沙箱，尚未做到 ArduPilot Lua API 的逐项语义兼容。
 
 因此，v1.1 是“功能继续向 ArduPilot 靠拢”的可验证代码增量，不把尚未实现的设备和控制功能写成已经完成。
