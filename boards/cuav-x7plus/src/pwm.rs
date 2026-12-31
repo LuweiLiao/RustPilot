@@ -303,7 +303,9 @@ pub unsafe fn emergency_kill_all_outputs() {
     for i in 0..8 {
         let st = pac::DMA1.st(i);
         st.cr().modify(|w| w.0 &= !1);
-        while st.cr().read().en() {}
+        for _ in 0..1024 {
+            if !st.cr().read().en() { break; }
+        }
     }
     pac::TIM5.dier().write(|w| w.0 = 0);
     pac::TIM5.ccr(0).write(|w| *w = 0);
@@ -320,7 +322,7 @@ pub unsafe fn emergency_kill_all_outputs() {
     for i in 0..4 { pac::TIM1.ccr(i).write(|w| w.0 = 0); }
     pac::TIM1.bdtr().modify(|w| w.0 &= !(1 << 15));
     pac::TIM1.cr1().modify(|w| w.0 &= !1);
-    for (port, pin) in [(pac::GPIOH,10usize),(pac::GPIOH,11),(pac::GPIOH,12),(pac::GPIOI,0),(pac::GPIOD,12),(pac::GPIOD,13),(pac::GPIOD,14),(pac::GPIOD,15)] {
+    for (port, pin) in [(pac::GPIOH,10usize),(pac::GPIOH,11),(pac::GPIOH,12),(pac::GPIOI,0),(pac::GPIOD,12),(pac::GPIOD,13),(pac::GPIOD,14),(pac::GPIOD,15),(pac::GPIOE,9),(pac::GPIOE,11),(pac::GPIOA,10),(pac::GPIOE,14)] {
         port.bsrr().write(|w| w.set_br(pin, true));
         port.otyper().modify(|w| w.set_ot(pin, pac::gpio::vals::Ot::PUSH_PULL));
         port.moder().modify(|w| w.set_moder(pin, pac::gpio::vals::Moder::OUTPUT));

@@ -14,11 +14,11 @@ use embassy_stm32::can::{Can, Frame as StmCanFrame};
 use embassy_stm32::i2c::I2c;
 use embassy_stm32::mode::Blocking;
 use embassy_stm32::usart::{
-    BufferedUartRx, Config as UartConfig, DataBits, Parity, StopBits, Uart,
+    BufferedUartRx, BufferedUartTx, Config as UartConfig, DataBits, Parity, StopBits, Uart,
 };
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embedded_can::Id as EmbeddedCanId;
-use embedded_io_async::Read as AsyncRead;
+use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
 
 use rp_ap_compat::osd::{render_displayport_frame, OsdTelemetry};
 use rp_bus::{TimestampUs, VehicleState};
@@ -27,7 +27,7 @@ use rp_drivers::SensorRotation;
 use rp_pal::CanFrame;
 use rp_protocols::dronecan::DroneCanNode;
 use rp_protocols::rc::{CrsfParser, RcFailsafeWatchdog, SbusParser};
-use rp_protocols::ubx::{GeoOrigin, UbxMessage, UbxParser};
+use rp_protocols::ubx::{encode_cfg_msg_nav_pvt, encode_cfg_rate_10hz, GeoOrigin, UbxMessage, UbxParser};
 use rp_protocols::{CanDeviceProtocol, RcReceiverParser};
 use rp_scripting::{
     samples::WASM_GIMBAL_STABILIZE, RustPilotWasmVm, ScriptCommand, ScriptEngine,
@@ -59,8 +59,9 @@ static EXT_MAG_TIMESTAMP_US: AtomicU32 = AtomicU32::new(0);
 /// 外部磁罗盘优先级 Can > I2C3 > SPI2，旧数据超过 1 秒后允许低优先级源接管。
 fn publish_ext_mag_priority(source: u8, mag_ut: [f32; 3], mag_mgauss: [i16; 3], timestamp_us: u64) {
     let old_source = EXT_MAG_SOURCE.load(Ordering::Acquire);
-    let old_ts = EXT_MAG_TIMESTAMP_US.load(Ordering::Acquire) as u64;
-    if old_source != 0 && timestamp_us.saturating_sub(old_ts) < 1_000_000 && source < old_source { return; }
+    let old_ts = EXT_MAG_TIMESTAMP_US.load(Ordering::Acquire);
+    let age_us = (timestamp_us as u32).wrapping_sub(old_ts);
+    if old_source != 0 && age_us < 1_000_000 && source < old_source { return; }
     EXT_MAG_SOURCE.store(source, Ordering::Release);
     EXT_MAG_TIMESTAMP_US.store(timestamp_us as u32, Ordering::Release);
     rt_loop::publish_ext_mag(mag_ut, mag_mgauss, timestamp_us);
@@ -89,15 +90,18 @@ pub struct RcSwitchEvents {
 }
 
 /// 解码 CoreParams.rc_options 的安全开关位。低三位分别表示解锁、急停和电机联锁。
-pub fn decode_rc_options(params: &rp_params::CoreParams, ch_us: &[u16; 16], failsafe: bool) -> RcSwitchEvents {
-    let value = ch_us[4];
-    let high = value >= 1700;
-    let low = value <= 1300;
-    RcSwitchEvents {
-        arm_switch: !failsafe && (params.rc_options & 41) != 0 && high,
-        estop_active: (params.rc_options & 31) != 0 && low,
-        interlock_enabled: !failsafe && (params.rc_options & 32) != 0 && high,
+#[allow(dead_code)]
+pub fn decode_rc_options(aux_options: &[u16; 8], ch_us: &[u16; 16], failsafe: bool) -> RcSwitchEvents {
+    let mut events = RcSwitchEvents::default();
+    for (i, &opt) in aux_options.iter().enumerate() {
+        let pwm = ch_us[4 + i];
+        let high = pwm >= 1700;
+        let low = pwm <= 1300;
+        events.arm_switch |= !failsafe && (opt == 41 || opt == 153) && high;
+        events.estop_active |= opt == 31 && low;
+        events.interlock_enabled |= !failsafe && opt == 32 && high;
     }
+    events
 }
 
 pub struct RcStickHandler {
@@ -125,11 +129,12 @@ impl RcStickHandler {
         }
     }
 
+    #[allow(dead_code)]
     pub fn switch_events(&self) -> RcSwitchEvents { self.switch_events }
 
     pub fn update(&mut self, rc: &rp_bus::RcInput, ch_us: &[u16; 16], now_inst: Instant) {
         let params = rt_loop::read_current_params();
-        self.switch_events = decode_rc_options(&params, ch_us, rc.failsafe);
+        self.switch_events = decode_rc_options(&[0u16; 8], ch_us, rc.failsafe);
         if rc.failsafe {
             self.arm_hold_start = None;
             self.disarm_hold_start = None;
@@ -210,6 +215,7 @@ impl RcStickHandler {
 }
 
 /// 依据 Mission Planner 标定参数 `RCMAP_*` + `RC1..RC8_MIN/TRIM/MAX/REVERSED` + `FS_THR_VALUE` 归一化遥控输入
+#[allow(dead_code)]
 pub fn rc_calibration_valid(params: &rp_params::CoreParams) -> bool {
     (0..4).all(|i| params.rc_min[i] < params.rc_trim[i] && params.rc_trim[i] < params.rc_max[i])
 }
@@ -222,13 +228,12 @@ fn apply_rc_calibration(
     let norm_axis = |ch_1based: u8, unipolar: bool| -> f32 {
         let idx = (ch_1based.clamp(1, 16) - 1) as usize;
         let raw = ch_us[idx] as f32;
-        let cal_idx = idx.min(params.rc_min.len() - 1);
-        let (min_v, trim_v, max_v, rev) = (
-            params.rc_min[cal_idx] as f32,
-            params.rc_trim[cal_idx] as f32,
-            params.rc_max[cal_idx] as f32,
-            params.rc_rev[cal_idx] != 0,
-        );
+        let (min_v, trim_v, max_v, rev) = if idx < params.rc_min.len() {
+            (params.rc_min[idx] as f32, params.rc_trim[idx] as f32,
+             params.rc_max[idx] as f32, params.rc_rev[idx] != 0)
+        } else {
+            (1000.0, 1500.0, 2000.0, false)
+        };
         let span_full = (max_v - min_v).max(100.0);
         if unipolar {
             let mut v = ((raw - min_v) / span_full).clamp(0.0, 1.0);
@@ -638,6 +643,42 @@ pub async fn gps_uart1_task(mut rx: BufferedUartRx<'static>) -> ! {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// 带发送端的 u-blox 配置任务。启动时下发 10 Hz NAV-PVT 配置，三秒无有效帧时重试。
+#[allow(dead_code)]
+pub async fn gps_uart1_task_with_tx(mut tx: BufferedUartTx<'static>, mut rx: BufferedUartRx<'static>) -> ! {
+    let rate = encode_cfg_rate_10hz();
+    let pvt = encode_cfg_msg_nav_pvt(1);
+    let _ = tx.write_all(&rate).await;
+    let _ = tx.write_all(&pvt).await;
+    let mut parser = UbxParser::new();
+    let mut buf = [0u8; 64];
+    let mut last_valid = Instant::now();
+    let mut last_config = Instant::now();
+    loop {
+        match with_timeout(Duration::from_millis(250), rx.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                let now = TimestampUs(Instant::now().as_micros());
+                for &b in &buf[..n] {
+                    if let Some(UbxMessage::NavPvt(fix)) = parser.feed_byte(b, now) {
+                        GPS_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
+                        last_valid = Instant::now();
+                        rt_loop::publish_gnss_fix(fix, None);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(last_valid) >= Duration::from_secs(3)
+            && now.saturating_duration_since(last_config) >= Duration::from_secs(3)
+        {
+            let _ = tx.write_all(&rate).await;
+            let _ = tx.write_all(&pvt).await;
+            last_config = now;
         }
     }
 }

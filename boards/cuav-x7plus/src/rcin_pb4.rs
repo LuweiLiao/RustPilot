@@ -126,6 +126,7 @@ pub async fn rcin_pb4_task(
     let mut stick_handler = RcStickHandler::new();
     let mut read_idx: usize = 0;
     let mut prev_cap: Option<u16> = None;
+    let mut idle_flushed = true;
 
 
     loop {
@@ -166,7 +167,21 @@ pub async fn rcin_pb4_task(
 
             PB4_EDGES_RX.fetch_add(edges_batch, Ordering::Relaxed);
             PB4_BYTES_RX.store(decoder.bytes_decoded(), Ordering::Relaxed);
-
+            idle_flushed = false;
+        } else if !idle_flushed {
+            // 使用 TIM3 自身的 1 MHz 计数器，避免 Thread-Mode 调度时间参与判帧。
+            if let Some(prev) = prev_cap {
+                let now_cap = pac::TIM3.cnt().read().cnt();
+                if now_cap.wrapping_sub(prev) >= 2000 {
+                    idle_flushed = true;
+                    if let Some(rc) = decoder.flush_idle(now) {
+                        let ch_us = decoder.channels_us();
+                        PB4_SBUS_FRAMES.fetch_add(1, Ordering::Relaxed);
+                        periph::on_valid_rc_frame(4, rc, ch_us, now_inst, &mut stick_handler);
+                    }
+                    PB4_BYTES_RX.store(decoder.bytes_decoded(), Ordering::Relaxed);
+                }
+            }
         }
 
         // 统一检查双入口 RC 链路 500 ms 超时 Failsafe
