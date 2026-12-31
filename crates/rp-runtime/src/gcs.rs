@@ -6,21 +6,26 @@
 //! This module contains only protocol decisions.  Hardware access is supplied by
 //! [`GcsHost`], which keeps the router usable by boards and by the simulator.
 
-use crate::{CalCommand, GuidedAttitudeCommand, PowerReadings, RtControlInput, RtSnapshot};
+use crate::state::{
+    CalCommand, GcsMissionState, GuidedAttitudeCommand, LogDownloadJob, MissionSyncCmd,
+    PowerReadings, RtControlInput, RtSnapshot, TonePattern,
+};
 use rp_ap_compat::mavlink_ardupilot::{
     encode_gps_global_origin, encode_log_entry, encode_timesync, LogEntryMsg,
-    MAV_CMD_DO_SEND_BANNER, MAV_CMD_SET_MESSAGE_INTERVAL, MSG_ID_PROTOCOL_VERSION,
+    MAV_CMD_DO_SEND_BANNER, MAV_CMD_SET_MESSAGE_INTERVAL, MSG_ID_ATTITUDE_TARGET,
+    MSG_ID_GPS_GLOBAL_ORIGIN, MSG_ID_HOME_POSITION, MSG_ID_PROTOCOL_VERSION, MSG_ID_SENSOR_OFFSETS,
 };
 use rp_ap_compat::telemetry::{
-    emit_ardupilot_banner, emit_autopilot_version, emit_param_by_combined_index,
-    emit_protocol_version,
+    emit_ardupilot_banner, emit_attitude_target, emit_autopilot_version, emit_home_position,
+    emit_param_by_combined_index, emit_protocol_version, emit_sensor_offsets,
 };
 use rp_ap_compat::{
     mavlink_common::CommonInbound, mavlink_ext::*, mavlink_gcs::*, mavlink_services::ServiceInbound,
 };
 use rp_estimator::AccelFace;
 use rp_flight_core::{
-    MissionItem, MissionStore, MotorTestRejectReason, MotorTestRequest, MotorTestThrottleType,
+    LandingTargetObservation, MissionItem, MotorTestRejectReason, MotorTestRequest,
+    MotorTestThrottleType, TrafficTarget,
 };
 use rp_math::{BodyFrd, Quat, WorldNed};
 use rp_params::{CoreParams, ExtendedParams};
@@ -48,70 +53,6 @@ pub const AM32_EEPROM_LEN: usize = 192;
 pub enum MavLinkSink {
     Usb,
     Telem1,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum TonePattern {
-    Accepted,
-    Rejected,
-    Calibration,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct LandingTargetObservation {
-    pub timestamp_us: u64,
-    pub x_body_m: f32,
-    pub y_body_m: f32,
-    pub distance_m: f32,
-    pub size_rad: f32,
-    pub valid: bool,
-}
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct TrafficTarget {
-    pub icao: u32,
-    pub lat_e7: i32,
-    pub lon_e7: i32,
-    pub altitude_m: f32,
-    pub heading_rad: f32,
-    pub horizontal_speed_mps: f32,
-    pub vertical_speed_mps: f32,
-    pub age_s: f32,
-    pub valid: bool,
-}
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct GuidedAttitudeInput {
-    pub quaternion_wxyz: [f32; 4],
-    pub thrust: f32,
-    pub rate_only: bool,
-}
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum MissionSyncCmd {
-    Clear,
-    SetItem(MissionItem),
-}
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct LogDownloadJob {
-    pub active: bool,
-    pub id: u16,
-    pub next_ofs: u32,
-    pub end_ofs: u32,
-}
-#[derive(Debug)]
-pub struct GcsMissionState {
-    pub store: MissionStore<64>,
-    pub upload_active: bool,
-    pub upload_expected: u16,
-    pub upload_next_seq: u16,
-}
-impl GcsMissionState {
-    pub fn new() -> Self {
-        Self {
-            store: MissionStore::new(),
-            upload_active: false,
-            upload_expected: 0,
-            upload_next_seq: 0,
-        }
-    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -185,11 +126,21 @@ fn mission_ack<H: GcsHost>(
     sink: MavLinkSink,
     seq: &mut u8,
     target: u8,
+    target_component: u8,
     ty: u8,
     result: u8,
 ) {
     let mut b = [0u8; 280];
-    if let Some(n) = encode_mission_ack(h.sys_id(), 1, *seq, target, 1, result, ty, &mut b) {
+    if let Some(n) = encode_mission_ack(
+        h.sys_id(),
+        1,
+        *seq,
+        target,
+        target_component,
+        result,
+        ty,
+        &mut b,
+    ) {
         h.send_reply(sink, &b[..n]);
         *seq = seq.wrapping_add(1);
     }
@@ -326,12 +277,10 @@ pub async fn handle_gcs_frame<H: GcsHost>(
                     })
                 })
             };
-            if let Some(i) = idx {
+            if let Some(i) = idx.filter(|i| *i < CoreParams::param_count() + ext.count()) {
                 if emit_param_by_combined_index(h.sys_id(), seq, &core, &ext, i, |x| {
                     h.send_reply(sink, x)
-                }) {
-                    h.schedule_param_echo(sink, i);
-                }
+                }) {}
             }
         }
         GcsInboundFrame::ParamSet {
@@ -350,20 +299,25 @@ pub async fn handle_gcs_frame<H: GcsHost>(
             }
         }
         GcsInboundFrame::RcChannelsOverride(o) => {
-            let mut c = [u16::MAX; 18];
-            c[..8].copy_from_slice(&o.chan_raw);
-            h.apply_rc_override(c)
+            if o.chan_raw[..4].iter().any(|&v| (800..=2200).contains(&v)) {
+                let mut c = [u16::MAX; 18];
+                c[..8].copy_from_slice(&o.chan_raw);
+                h.apply_rc_override(c)
+            }
         }
         GcsInboundFrame::SetMode(m) => {
             if m.target_system == 0 || m.target_system == h.sys_id() {
-                h.request_mode_switch(match m.custom_mode as u8 {
-                    4 => FlightMode::Guided,
-                    5 => FlightMode::Loiter,
-                    6 => FlightMode::Rtl,
-                    9 => FlightMode::Land,
-                    _ => FlightMode::Stabilize,
-                });
-                h.log_mode_change(m.custom_mode as u8, m.base_mode).await;
+                let snap = h.read_snapshot();
+                if let Some(mode) =
+                    rp_vehicles::from_ardupilot_custom_mode(snap.vehicle_class, m.custom_mode)
+                {
+                    h.request_mode_switch(mode);
+                    h.log_mode_change(
+                        rp_vehicles::to_ardupilot_custom_mode(snap.vehicle_class, mode) as u8,
+                        1,
+                    )
+                    .await;
+                }
             }
         }
         GcsInboundFrame::CommandLong(c) => command_long(h, c, raw, seq, sink).await,
@@ -426,35 +380,63 @@ pub async fn handle_gcs_frame<H: GcsHost>(
                     sink,
                     seq,
                     m.src_sys_id,
+                    m.src_comp_id,
                     m.mission_type,
-                    MAV_MISSION_ERROR,
+                    MAV_MISSION_NO_SPACE,
                 );
             } else {
                 h.with_mission_state(|s| {
                     s.store.clear();
-                    s.upload_active = true;
+                    s.store.set_expected_count(m.count);
+                    s.upload_active = m.count > 0;
                     s.upload_expected = m.count;
                     s.upload_next_seq = 0;
                 })
                 .await;
                 h.push_mission_sync(MissionSyncCmd::Clear);
-                let mut b = [0u8; 280];
-                if let Some(n) = encode_mission_request_int(
-                    h.sys_id(),
-                    1,
-                    *seq,
-                    0,
-                    m.src_sys_id,
-                    m.src_comp_id,
-                    m.mission_type,
-                    &mut b,
-                ) {
-                    h.send_reply(sink, &b[..n]);
-                    *seq = seq.wrapping_add(1);
+                if m.count == 0 {
+                    mission_ack(
+                        h,
+                        sink,
+                        seq,
+                        m.src_sys_id,
+                        m.src_comp_id,
+                        m.mission_type,
+                        MAV_MISSION_ACCEPTED,
+                    );
+                } else {
+                    let mut b = [0u8; 280];
+                    if let Some(n) = encode_mission_request_int(
+                        h.sys_id(),
+                        1,
+                        *seq,
+                        0,
+                        m.src_sys_id,
+                        m.src_comp_id,
+                        m.mission_type,
+                        &mut b,
+                    ) {
+                        h.send_reply(sink, &b[..n]);
+                        *seq = seq.wrapping_add(1);
+                    }
                 }
             }
         }
         GcsInboundFrame::MissionItemInt(i) => {
+            let valid = h
+                .with_mission_state(|s| s.upload_active && i.seq == s.upload_next_seq && i.seq < 64)
+                .await;
+            if !valid {
+                mission_ack(
+                    h,
+                    sink,
+                    seq,
+                    i.src_sys_id,
+                    i.src_comp_id,
+                    i.mission_type,
+                    MAV_MISSION_INVALID_SEQUENCE,
+                );
+            }
             let accepted = h
                 .with_mission_state(|s| {
                     if s.upload_active && i.seq == s.upload_next_seq && i.seq < 64 {
@@ -491,6 +473,7 @@ pub async fn handle_gcs_frame<H: GcsHost>(
                         sink,
                         seq,
                         i.src_sys_id,
+                        i.src_comp_id,
                         i.mission_type,
                         MAV_MISSION_ACCEPTED,
                     );
@@ -512,9 +495,24 @@ pub async fn handle_gcs_frame<H: GcsHost>(
                 }
             }
         }
-        GcsInboundFrame::MissionClearAll(_) => {
-            h.with_mission_state(|s| *s = GcsMissionState::new()).await;
-            h.push_mission_sync(MissionSyncCmd::Clear);
+        GcsInboundFrame::MissionClearAll(c) => {
+            if c.mission_type == MAV_MISSION_TYPE_MISSION {
+                h.with_mission_state(|s| {
+                    s.store.clear();
+                    s.upload_active = false;
+                })
+                .await;
+                h.push_mission_sync(MissionSyncCmd::Clear);
+            }
+            mission_ack(
+                h,
+                sink,
+                seq,
+                c.src_sys_id,
+                c.src_comp_id,
+                c.mission_type,
+                MAV_MISSION_ACCEPTED,
+            );
         }
         GcsInboundFrame::CommandAck { command, .. } if command == MAV_CMD_ACCELCAL_VEHICLE_POS => {
             if let Some(face) = AccelFace::from_mavlink_pos(h.take_pending_accel_face()) {
@@ -675,7 +673,7 @@ async fn command_long<H: GcsHost>(
                 if !arm && s.armed && !s.on_ground && !force {
                     MAV_RESULT_DENIED
                 } else if arm && (ci.rc.failsafe || h.is_safety_engaged() || s.prearm_mask != 0) {
-                    h.play_tone(TonePattern::Rejected);
+                    h.play_tone(TonePattern::CalFail);
                     MAV_RESULT_DENIED
                 } else {
                     h.set_arm_request(arm);
@@ -703,6 +701,49 @@ async fn command_long<H: GcsHost>(
                     MSG_ID_PROTOCOL_VERSION => {
                         emit_protocol_version(h.sys_id(), seq, |x| h.send_reply(sink, x))
                     }
+                    MSG_ID_HOME_POSITION | MSG_ID_GPS_GLOBAL_ORIGIN => {
+                        let s = h.read_snapshot().to_telemetry_input(
+                            &h.read_power(),
+                            h.usb_connected(),
+                            h.rc_rssi(),
+                            h.cpu_load_permille(),
+                            h.free_mem_bytes(),
+                        );
+                        emit_home_position(h.sys_id(), seq, &s, |x| h.send_reply(sink, x));
+                    }
+                    MSG_ID_SENSOR_OFFSETS => {
+                        let s = h.read_snapshot().to_telemetry_input(
+                            &h.read_power(),
+                            h.usb_connected(),
+                            h.rc_rssi(),
+                            h.cpu_load_permille(),
+                            h.free_mem_bytes(),
+                        );
+                        emit_sensor_offsets(h.sys_id(), seq, &s, &h.read_current_params(), |x| {
+                            h.send_reply(sink, x)
+                        });
+                    }
+                    MSG_ID_ATTITUDE_TARGET => {
+                        let s = h.read_snapshot().to_telemetry_input(
+                            &h.read_power(),
+                            h.usb_connected(),
+                            h.rc_rssi(),
+                            h.cpu_load_permille(),
+                            h.free_mem_bytes(),
+                        );
+                        emit_attitude_target(
+                            h.sys_id(),
+                            seq,
+                            (h.now_us() / 1000) as u32,
+                            &s,
+                            |x| h.send_reply(sink, x),
+                        );
+                    }
+                    MSG_ID_STATUSTEXT => {
+                        let p = h.get_core_params().await;
+                        let b = h.board_info();
+                        emit_ardupilot_banner(&b, &p, h.sys_id(), seq, |x| h.send_reply(sink, x));
+                    }
                     _ => {}
                 }
                 MAV_RESULT_ACCEPTED
@@ -722,6 +763,7 @@ async fn command_long<H: GcsHost>(
                 MAV_CMD_DO_DIGICAM_CONTROL => {
                     if params[0] >= 0.5 {
                         h.trigger_camera();
+                        h.broadcast_statustext(6, "Camera trigger");
                     }
                     MAV_RESULT_ACCEPTED
                 }
@@ -732,13 +774,17 @@ async fn command_long<H: GcsHost>(
                     } else {
                         0
                     };
-                    if h.read_snapshot().armed
+                    let s = h.read_snapshot();
+                    if s.armed
+                        || s.motor_test_active
+                        || s.dshot_rate_khz == 0
                         || h.is_safety_engaged()
                         || m == 0
                         || (m & !0x0f) != 0
                     {
                         MAV_RESULT_DENIED
                     } else if h.request_am32_direction(m, params[1] >= 0.5) {
+                        h.broadcast_statustext(6, "AM32 direction command queued");
                         MAV_RESULT_ACCEPTED
                     } else {
                         MAV_RESULT_DENIED
@@ -746,13 +792,16 @@ async fn command_long<H: GcsHost>(
                 }
                 MAV_CMD_AM32_READ_PARAMS => {
                     let m = libm::roundf(params[0].max(0.0)) as u8;
-                    if h.read_snapshot().armed
+                    let s = h.read_snapshot();
+                    if s.armed
+                        || s.motor_test_active
                         || h.is_safety_engaged()
                         || m == 0
                         || (m & !0x0f) != 0
                     {
                         MAV_RESULT_DENIED
                     } else if h.request_am32_read_params(m) {
+                        h.broadcast_statustext(6, "AM32 EEPROM read queued");
                         MAV_RESULT_ACCEPTED
                     } else {
                         MAV_RESULT_DENIED
@@ -761,21 +810,25 @@ async fn command_long<H: GcsHost>(
                 MAV_CMD_AM32_WRITE_PARAM => {
                     let m = libm::roundf(params[0].max(0.0)) as u8;
                     let off = libm::roundf(params[1]) as u8;
-                    let val = if params[2] >= 0.0 && params[2] <= 255.0 {
+                    let val = if params[2].is_finite() && params[2] >= 0.0 && params[2] <= 255.0 {
                         Some(libm::roundf(params[2]) as u8)
                     } else {
                         None
                     };
-                    if h.read_snapshot().armed
+                    let s = h.read_snapshot();
+                    if s.armed
+                        || s.motor_test_active
                         || h.is_safety_engaged()
                         || m == 0
                         || (m & !0x0f) != 0
                         || off < 5
                         || off >= AM32_EEPROM_LEN as u8
-                        || val.is_none()
+                        || !params[2].is_finite()
+                        || params[2] > 255.0
                     {
                         MAV_RESULT_DENIED
                     } else if h.request_am32_write_param(m, off, val) {
+                        h.broadcast_statustext(6, "AM32 EEPROM write queued");
                         MAV_RESULT_ACCEPTED
                     } else {
                         MAV_RESULT_DENIED
@@ -793,6 +846,18 @@ async fn command_long<H: GcsHost>(
                         )
                     };
                     h.request_set_home(lat, lon, alt);
+                    let mut hs = s;
+                    hs.home_lat_e7 = lat;
+                    hs.home_lon_e7 = lon;
+                    hs.home_alt_mm = (alt * 1000.0) as i32;
+                    let ti = hs.to_telemetry_input(
+                        &h.read_power(),
+                        h.usb_connected(),
+                        h.rc_rssi(),
+                        h.cpu_load_permille(),
+                        h.free_mem_bytes(),
+                    );
+                    emit_home_position(h.sys_id(), seq, &ti, |x| h.send_reply(sink, x));
                     MAV_RESULT_ACCEPTED
                 }
                 MAV_CMD_DO_SET_SERVO => {
@@ -815,10 +880,12 @@ async fn command_long<H: GcsHost>(
                     0 => MAV_RESULT_ACCEPTED,
                     1 => {
                         h.save_params_to_nv().await;
+                        h.broadcast_statustext(6, "Parameters saved to FRAM");
                         MAV_RESULT_ACCEPTED
                     }
                     2 => {
                         h.reset_params_to_defaults().await;
+                        h.broadcast_statustext(4, "Parameters reset to defaults");
                         MAV_RESULT_ACCEPTED
                     }
                     _ => MAV_RESULT_UNSUPPORTED,
@@ -834,12 +901,17 @@ async fn command_long<H: GcsHost>(
                 MAV_CMD_NAV_TAKEOFF => {
                     let s = h.read_snapshot();
                     if !s.armed {
+                        h.broadcast_statustext(3, "PreArm: Vehicle not armed");
                         MAV_RESULT_DENIED
                     } else {
                         h.request_guided_target_ned([
                             s.pos_ned[0],
                             s.pos_ned[1],
-                            -params[6].max(1.0),
+                            -if params[6].is_finite() && params[6] > 0.5 {
+                                params[6].clamp(1.0, 200.0)
+                            } else {
+                                10.0
+                            },
                         ]);
                         h.request_mode_switch(FlightMode::Guided);
                         MAV_RESULT_ACCEPTED
@@ -850,8 +922,17 @@ async fn command_long<H: GcsHost>(
                     MAV_RESULT_ACCEPTED
                 }
                 MAV_CMD_DO_SET_MODE => {
-                    h.log_mode_change(params[1].max(0.0) as u8, 2).await;
-                    MAV_RESULT_ACCEPTED
+                    let s = h.read_snapshot();
+                    let custom = params[1].max(0.0) as u32;
+                    if let Some(mode) =
+                        rp_vehicles::from_ardupilot_custom_mode(s.vehicle_class, custom)
+                    {
+                        h.request_mode_switch(mode);
+                        h.log_mode_change(custom as u8, 2).await;
+                        MAV_RESULT_ACCEPTED
+                    } else {
+                        MAV_RESULT_DENIED
+                    }
                 }
                 _ => MAV_RESULT_UNSUPPORTED,
             },
