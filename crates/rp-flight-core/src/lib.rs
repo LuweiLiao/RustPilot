@@ -133,8 +133,8 @@ impl PreArmFlags {
     }
 }
 
-/// Type-State 受保护执行器输出构建器
-#[derive(Copy, Clone, Debug)]
+/// Type-State 受保护执行器输出构建器（严格线性所有权，禁止 `Copy`/`Clone` 防止上锁后伪造 Armed 令牌）
+#[derive(Debug)]
 pub struct SafetyOutputStage<State> {
     _state: PhantomData<State>,
 }
