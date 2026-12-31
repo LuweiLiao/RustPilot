@@ -15,7 +15,7 @@
 //!   * `SDMMC1` 纯 Rust FAT32 黑匣子 + 可写 MAVFTP `/APM/SCRIPTS/MAIN.WASM` 热重载 + `PB4` DMA SBUS + `USART2` TELEM1
 //!
 //! 模块划分：[`bringup`] 上电流程，[`rt_loop`] 实时控制与估计，[`periph`] 外设任务，
-//! [`mavlink_tasks`] 地面站链路与后台任务，[`board_state`] 共享状态与 GCS 适配。
+//! [`mavlink_tasks`] 地面站链路与后台任务，[`board_state`] 共享状态，[`gcs_host`] GCS 适配。
 
 // 部分协议常量与计数器由协议完整性要求保留，目前没有读取方。
 #[allow(dead_code)]
@@ -24,6 +24,7 @@ mod board_state;
 mod bringup;
 #[cfg(not(feature = "renode-sim"))]
 mod esc_4way_task;
+mod gcs_host;
 mod mavlink_tasks;
 mod periph;
 #[cfg(feature = "renode-sim")]

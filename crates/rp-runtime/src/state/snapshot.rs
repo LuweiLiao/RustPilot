@@ -89,6 +89,10 @@ pub struct RtSnapshot {
     pub on_ground: bool,
     pub boot_gyro_cal_done: bool,
     pub p2_loop_count: u32,
+    /// 当前姿态四元数（机体到 NED，`[w, x, y, z]`）。
+    pub attitude_wxyz: [f32; 4],
+    /// 遥控链路质量，取自 `RcInput::link_quality`。
+    pub rc_rssi: u8,
 }
 impl Default for RtSnapshot {
     fn default() -> Self {
@@ -175,6 +179,8 @@ impl Default for RtSnapshot {
             on_ground: true,
             boot_gyro_cal_done: false,
             p2_loop_count: 0,
+            attitude_wxyz: [1.0, 0.0, 0.0, 0.0],
+            rc_rssi: 0,
         }
     }
 }

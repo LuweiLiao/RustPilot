@@ -21,6 +21,8 @@ pub const P1_DT_S: f32 = 0.000_25;
 pub const P2_DECIM_DIV: u8 = 8;
 #[cfg(not(feature = "renode-sim"))]
 pub const P2_DT_S: f32 = 0.002;
+#[cfg(not(feature = "renode-sim"))]
+pub const P2_FREQ_HZ: u32 = 500;
 
 #[cfg(feature = "renode-sim")]
 pub const P1_PERIOD_US: u64 = 5_000;
@@ -33,6 +35,8 @@ pub const P1_DT_S: f32 = 0.005;
 pub const P2_DECIM_DIV: u8 = 2;
 #[cfg(feature = "renode-sim")]
 pub const P2_DT_S: f32 = 0.010;
+#[cfg(feature = "renode-sim")]
+pub const P2_FREQ_HZ: u32 = 100;
 
 pub const PRIO_TIME_AND_DMA: Priority = Priority::P0;
 pub const PRIO_P1_FAST_LOOP: Priority = Priority::P1;

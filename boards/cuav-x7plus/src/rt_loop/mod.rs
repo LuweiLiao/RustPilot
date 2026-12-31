@@ -52,8 +52,9 @@ pub use requests::{
     request_am32_direction, request_calibration, request_guided_attitude,
     request_guided_target_ned, request_landing_target, request_mode_switch,
     request_obstacle_sector, request_set_home, set_usb_connected_hint, try_recv_status_event,
+    validate_and_start_motor_test,
 };
 #[cfg(not(feature = "renode-sim"))]
 pub use sensors_spi::RtSensors;
-pub use shared::{reset_runtime_slots, to_runtime_power};
+pub use shared::{reset_runtime_slots, to_hal_tone, to_runtime_power};
 pub use snapshot::{read_snapshot, RtSnapshot};

@@ -115,6 +115,8 @@ impl SlowLoopKernel {
             on_ground: pkt.on_ground,
             boot_gyro_cal_done: pkt.boot_gyro_cal_done,
             p2_loop_count: self.p2_count,
+            attitude_wxyz: state.att_b2n.wxyz,
+            rc_rssi: i.ctrl.rc.link_quality,
         }
     }
 

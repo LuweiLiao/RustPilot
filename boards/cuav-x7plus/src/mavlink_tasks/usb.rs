@@ -12,6 +12,8 @@ use rp_ap_compat::telemetry::{self, TelemetryLinkKind};
 
 use super::announce::UsbAnnouncer;
 use super::framing::MavFrameAssembler;
+use super::log_download::fill_log_data;
+use super::tx_batch::TxBatch;
 use super::{echo_pending_param, reboot_if_requested};
 use crate::board_state::*;
 use crate::rt_loop;
@@ -66,6 +68,7 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
     let mut next_tick = Instant::now() + Duration::from_millis(50); // 20 Hz 基准
     let mut tick_idx: u32 = 0;
     let mut announcer = UsbAnnouncer::default();
+    let mut batch = TxBatch::new();
 
     loop {
         // 优先零延迟排空全部 COMMAND_ACK / STATUSTEXT / AUTOPILOT_VERSION / MISSION / MAVFTP 回复帧
@@ -117,6 +120,7 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
 
         let snap_in = build_telemetry_input(&snap, true);
         let board_info = build_telemetry_board_info();
+        batch.clear();
         telemetry::emit_periodic_telemetry(
             TelemetryLinkKind::PrimaryUsb,
             tick_idx,
@@ -126,16 +130,29 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
             &snap_in,
             &params_now,
             &board_info,
-            |f| push_reply_slice(MavLinkSink::Usb, f),
+            |f| batch.push(f),
         );
+        if write_usb_frame(tx, batch.as_bytes()).await.is_err() {
+            return;
+        }
+
+        batch.clear();
+        fill_log_data(sys_id, seq, &mut batch).await;
+        if write_usb_frame(tx, batch.as_bytes()).await.is_err() {
+            return;
+        }
 
         if PENDING_PARAM_DUMP.swap(false, Ordering::Relaxed) {
             let core = *SHARED_PARAMS.lock().await;
             let ext = *SHARED_EXT_PARAMS.lock().await;
             for idx in 0..rp_params::CoreParams::param_count() + ext.count() {
+                batch.clear();
                 telemetry::emit_param_by_combined_index(sys_id, seq, &core, &ext, idx, |f| {
-                    push_reply_slice(MavLinkSink::Usb, f)
+                    batch.push(f)
                 });
+                if write_usb_frame(tx, batch.as_bytes()).await.is_err() {
+                    return;
+                }
             }
         }
         echo_pending_param(&PENDING_PARAM_IDX, MavLinkSink::Usb, sys_id, seq).await;

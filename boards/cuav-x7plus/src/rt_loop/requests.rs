@@ -75,8 +75,7 @@ pub async fn recv_cal_event() -> CalEvent {
     CAL_EVENT_CH.receive().await
 }
 
-/// 尚未接线：`X7GcsHost::start_motor_test` 目前直接返回成功，没有调用这里。
-#[allow(dead_code)]
+/// 先用一次性控制器校验解锁/安全开关/参数范围，通过后才交给 P1 执行。
 pub fn validate_and_start_motor_test(req: MotorTestRequest) -> Result<(), MotorTestRejectReason> {
     let snap = read_snapshot();
     let safety = safety_buzzer::is_safety_engaged();
@@ -127,8 +126,7 @@ pub fn set_usb_connected_hint(connected: bool) {
     USB_CONNECTED_HINT.store(connected, Ordering::Relaxed);
 }
 
-/// 尚未接线：目前没有生产者，`diag_uart_task` 因此一直空等。
-#[allow(dead_code)]
+/// 队列满时丢弃并计数，绝不阻塞 P2。
 #[inline]
 pub fn try_push_diag(rec: DiagRecord) -> bool {
     if DIAG_CHANNEL.try_send(rec).is_ok() {

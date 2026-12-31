@@ -3,11 +3,12 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_stm32::usart::{BufferedUartRx, Config as UartConfig, DataBits, Parity, StopBits};
-use embassy_stm32::{peripherals, Peri};
+use embassy_stm32::{pac, peripherals, Peri};
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embedded_io_async::Read as AsyncRead;
-use rp_bus::TimestampUs;
-use rp_protocols::rc::{CrsfParser, RcFailsafeWatchdog, SbusParser};
+use rp_bus::{RcInput, TimestampUs};
+use rp_hal_stm32::rcin_tim3_dma::{RcinTim3DmaCapture, PB4_BYTES_RX, PB4_SBUS_FRAMES};
+use rp_protocols::rc::{CrsfParser, RcFailsafeWatchdog, SbusParser, SoftSerialSbusDecoder};
 use rp_protocols::RcReceiverParser;
 use rp_runtime::rc::{apply_rc_calibration, decode_rc_options, RcSwitchEvents};
 
@@ -27,7 +28,6 @@ pub fn rc_link_mode_str() -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 pub fn mark_rc_valid_now() {
     RC_LAST_VALID_MS.store(
         (Instant::now().as_millis() as u32).max(1),
@@ -268,17 +268,67 @@ pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, rc_protocols: u16) {
     }
 }
 
-/// `PB4 RCIN`（TIM3 捕获 + DMA2）。注意：目前只取空边沿缓冲（驱动内部计数），
-/// 尚未做 SBUS 解码，这一路不会产生遥控帧。
+/// PB4 解出一帧后的处理：计数、过看门狗，再走与 UART8 相同的入口。
+fn on_pb4_frame(
+    mut rc: RcInput,
+    ch_us: [u16; 16],
+    now_inst: Instant,
+    watchdog: &mut RcFailsafeWatchdog,
+    stick_handler: &mut RcStickHandler,
+) {
+    PB4_SBUS_FRAMES.fetch_add(1, Ordering::Relaxed);
+    watchdog.feed(&rc);
+    let _ = watchdog.apply(&mut rc, TimestampUs(now_inst.as_micros()));
+    on_valid_rc_frame(4, rc, ch_us, now_inst, stick_handler);
+}
+
+/// `PB4 RCIN`（TIM3 双边沿捕获 + DMA2 环形缓冲，零中断）软件串口 SBUS 解码，每 2 ms 批处理。
+/// [`SoftSerialSbusDecoder`] 自行识别正相/反相并内含 `SbusParser`。
 #[embassy_executor::task]
 pub async fn rcin_pb4_sbus_task(
     pb4: Peri<'static, peripherals::PB4>,
     tim3: Peri<'static, peripherals::TIM3>,
     dma: Peri<'static, peripherals::DMA2_CH0>,
 ) -> ! {
-    let mut c = rp_hal_stm32::rcin_tim3_dma::RcinTim3DmaCapture::init(pb4, tim3, dma);
+    let mut capture = RcinTim3DmaCapture::init(pb4, tim3, dma);
+    let mut decoder = SoftSerialSbusDecoder::new();
+    let mut watchdog = RcFailsafeWatchdog::new(500_000);
+    let mut stick_handler = RcStickHandler::new();
+    let mut prev_cap: Option<u16> = None;
+    let mut idle_flushed = true;
+
     loop {
-        c.poll_edges(|_, _| {});
-        Timer::after_millis(1).await;
+        Timer::after_millis(2).await;
+        let now_inst = Instant::now();
+        let now = TimestampUs(now_inst.as_micros());
+        let mut got_edges = false;
+
+        // `idle_before` 由硬件时间戳间隔（>= 3 ms）或缓冲溢出给出，不受 Thread-Mode 调度影响。
+        capture.poll_edges(|cap, idle_before| {
+            got_edges = true;
+            let dt_us = prev_cap.map_or(0, |prev| u32::from(cap.wrapping_sub(prev)));
+            prev_cap = Some(cap);
+            if let Some(rc) = decoder.feed_pulse_us(dt_us, idle_before, now) {
+                let ch_us = decoder.channels_us();
+                on_pb4_frame(rc, ch_us, now_inst, &mut watchdog, &mut stick_handler);
+            }
+        });
+
+        if got_edges {
+            idle_flushed = false;
+            PB4_BYTES_RX.store(decoder.bytes_decoded(), Ordering::Relaxed);
+        } else if let Some(prev) = prev_cap.filter(|_| !idle_flushed) {
+            // 帧尾最后一个字节之后没有边沿：按 TIM3 自身的 1 MHz 计数判定静默后冲刷。
+            if pac::TIM3.cnt().read().cnt().wrapping_sub(prev) >= 2000 {
+                idle_flushed = true;
+                if let Some(rc) = decoder.flush_idle(now) {
+                    let ch_us = decoder.channels_us();
+                    on_pb4_frame(rc, ch_us, now_inst, &mut watchdog, &mut stick_handler);
+                }
+                PB4_BYTES_RX.store(decoder.bytes_decoded(), Ordering::Relaxed);
+            }
+        }
+
+        check_shared_rc_failsafe(now_inst);
     }
 }

@@ -4,8 +4,10 @@ mod announce;
 mod cal;
 mod console;
 mod framing;
+mod log_download;
 mod storage_led;
 mod telem1;
+mod tx_batch;
 mod usb;
 
 use core::sync::atomic::{AtomicU16, Ordering};
