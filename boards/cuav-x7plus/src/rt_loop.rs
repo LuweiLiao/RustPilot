@@ -32,7 +32,7 @@ use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
 use embassy_stm32::mode::{Async, Blocking};
 use embassy_stm32::spi::mode::Master;
-use embassy_stm32::spi::{Config as SpiConfig, Spi};
+use embassy_stm32::spi::{Config as SpiConfig, Mode as SpiMode, Phase, Polarity, Spi};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::usart::Uart;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -1436,9 +1436,16 @@ pub async fn p1_fast_control_task(
                 dtcm.notch.set_harmonic_mask(new_params.ins_hntch_hmncs as u32);
                 dtcm.notch.set_freq_bounds(45.0, P1_FREQ_HZ * 0.45);
             }
-            if (new_params.atc_rat_rll_fltd - params.atc_rat_rll_fltd).abs() > 0.1 {
-                dtcm.pid.set_d_lpf_hz(new_params.atc_rat_rll_fltd);
-            }
+            dtcm.pid.set_rate_imax([
+                new_params.atc_rat_rll_imax,
+                new_params.atc_rat_pit_imax,
+                new_params.atc_rat_yaw_imax,
+            ]);
+            dtcm.pid.set_d_lpf_hz_axes([
+                new_params.atc_rat_rll_fltd,
+                new_params.atc_rat_pit_fltd,
+                new_params.atc_rat_yaw_flte,
+            ]);
             cal_data = cal_data_from_params(&new_params);
             dtcm.per_imu_cal = PerImuCalibration::new(cal_data);
             params = new_params;
@@ -1650,7 +1657,12 @@ pub async fn p1_fast_control_task(
             if let Some(cs_rm) = sensors.cs_rm3100.as_mut() {
                 axi.spi1_mag_tx[0] = rm3100::REG_STATUS | 0x80;
                 axi.spi1_mag_tx[1] = 0;
+                let spi_mode3 = SpiMode {
+                    polarity: Polarity::IdleHigh,
+                    phase: Phase::CaptureOnSecondTransition,
+                };
                 let mut spi1_slow_cfg = SpiConfig::default();
+                spi1_slow_cfg.mode = spi_mode3;
                 spi1_slow_cfg.frequency = Hertz(1_000_000);
                 let _ = sensors.spi1.set_config(&spi1_slow_cfg);
                 cs_rm.set_low();
@@ -1660,6 +1672,7 @@ pub async fn p1_fast_control_task(
                     .await;
                 cs_rm.set_high();
                 let mut spi1_fast_cfg = SpiConfig::default();
+                spi1_fast_cfg.mode = spi_mode3;
                 spi1_fast_cfg.frequency = Hertz(8_000_000);
                 let _ = sensors.spi1.set_config(&spi1_fast_cfg);
                 if (axi.spi1_mag_rx[1] & rm3100::STATUS_DRDY_BIT) != 0 {
@@ -2412,13 +2425,14 @@ pub async fn p2_eskf_fusion_task(
                     pwr.to_battery_status(params.batt_low_volt, params.batt_low_volt + 3.6);
             }
             let now_us = Instant::now().as_micros();
-            let can_ts = crate::periph::DRONECAN_BATTERY_TIMESTAMP_US.load(Ordering::Acquire) as u64;
+            let can_ts_u32 = crate::periph::DRONECAN_BATTERY_TIMESTAMP_US.load(Ordering::Acquire);
             let can_mv = crate::periph::DRONECAN_BATTERY_VOLTAGE_MV.load(Ordering::Acquire);
-            if !pwr.batt_healthy && can_mv >= 3000 && now_us.saturating_sub(can_ts) < 2_000_000 {
+            let can_age_us = (now_us as u32).wrapping_sub(can_ts_u32);
+            if !pwr.batt_healthy && can_ts_u32 != 0 && can_mv >= 3000 && can_age_us < 2_000_000 {
                 ctrl_in.battery.voltage_v = can_mv as f32 * 0.001;
                 ctrl_in.battery.current_a = crate::periph::DRONECAN_BATTERY_CURRENT_MA.load(Ordering::Acquire) as f32 * 0.001;
                 ctrl_in.battery.healthy = true;
-                ctrl_in.battery.timestamp = TimestampUs(can_ts);
+                ctrl_in.battery.timestamp = TimestampUs(now_us);
             }
         }
         let raw_fs_decision = dtcm.failsafe.evaluate(P2_DT_S, FailsafeInputs {

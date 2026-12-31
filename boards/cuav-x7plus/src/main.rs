@@ -1488,8 +1488,7 @@ async fn telem1_mavlink_task(
                         terrain_alt_variance: snap.ekf_variances[4],
                         flags: if snap.imu_healthy { EKF_ATTITUDE } else { 0 }
                             | if snap.ekf_baro_ok { EKF_POS_VERT_ABS | EKF_VELOCITY_VERT } else { 0 }
-                            | if snap.ekf_gnss_ok { EKF_POS_HORIZ_ABS | EKF_VELOCITY_HORIZ } else { 0 }
-                            | if snap.ekf_mag_ok { EKF_POS_HORIZ_ABS } else { 0 },
+                            | if snap.ekf_gnss_ok { EKF_POS_HORIZ_ABS | EKF_VELOCITY_HORIZ } else { 0 },
                     };
                     if let Some(n) = encode_ekf_status_report(sys_id, 1, seq, &ekf_rep, &mut pkt) {
                         seq = seq.wrapping_add(1);
@@ -4233,7 +4232,7 @@ async fn main(spawner: Spawner) {
     };
     let mut spi1_cfg = SpiConfig::default();
     spi1_cfg.mode = spi_mode3;
-    spi1_cfg.frequency = Hertz(8_000_000);
+    spi1_cfg.frequency = Hertz(1_000_000);
     let mut spi46_cfg = SpiConfig::default();
     spi46_cfg.mode = spi_mode3;
     spi46_cfg.frequency = Hertz(8_000_000);
@@ -4385,6 +4384,8 @@ async fn main(spawner: Spawner) {
                 Timer::after_millis(cmd.delay_ms as u64).await;
             }
         }
+        // RM3100 初始化后将 SPI1 提速至 8 MHz 供 4 kHz ICM-20689 使用，P1 读 RM3100 时再动态降回 1 MHz
+        let _ = spi1.set_config(&spi46_cfg);
         (Some(cs_rm3100), None)
     } else {
         let _ = spi1.set_config(&spi46_cfg);
