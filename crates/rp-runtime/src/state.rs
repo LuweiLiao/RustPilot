@@ -477,86 +477,281 @@ pub const fn tone_notes(p: TonePattern) -> &'static [ToneNote] {
         ],
     }
 }
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoardHwSummary {
-    pub board_id: [u8; 16],
-    pub hw_version: u8,
+    pub uid_words: (u32, u32, u32),
+    pub icm42688_ok: bool,
+    pub icm20689_1_ok: bool,
+    pub icm20689_2_ok: bool,
+    pub baro1_ok: bool,
+    pub baro2_ok: bool,
+    pub rm3100_spi1_ok: bool,
+    pub rm3100_spi2_ok: bool,
+    pub i2c_mag_kind: u8,
+    pub fram_ok: bool,
 }
-#[derive(Copy, Clone, Debug, Default)]
+
+impl BoardHwSummary {
+    pub const fn to_telemetry_board_info(
+        self,
+        fw_banner: &'static str,
+        platform_banner: &'static str,
+        board_name: &'static str,
+        sd_card_ok: bool,
+        renode_sim: bool,
+    ) -> rp_ap_compat::telemetry::TelemetryBoardInfo {
+        rp_ap_compat::telemetry::TelemetryBoardInfo {
+            fw_banner,
+            platform_banner,
+            board_name,
+            uid_words: self.uid_words,
+            icm42688_ok: self.icm42688_ok,
+            icm20689_1_ok: self.icm20689_1_ok,
+            icm20689_2_ok: self.icm20689_2_ok,
+            baro1_ok: self.baro1_ok,
+            baro2_ok: self.baro2_ok,
+            rm3100_spi1_ok: self.rm3100_spi1_ok,
+            rm3100_spi2_ok: self.rm3100_spi2_ok,
+            i2c_mag_kind: self.i2c_mag_kind,
+            fram_ok: self.fram_ok,
+            sd_card_ok,
+            renode_sim,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogDownloadJob {
     pub active: bool,
-    pub offset: u32,
-    pub length: u32,
+    pub id: u16,
+    pub next_ofs: u32,
+    pub end_ofs: u32,
 }
+
 #[derive(Clone, Debug)]
 pub struct GcsMissionState {
     pub store: MissionStore<64>,
-    pub seq: u16,
+    pub upload_active: bool,
+    pub upload_expected: u16,
+    pub upload_next_seq: u16,
 }
-pub const PREARM_BIT_ATTITUDE: u8 = 1;
-pub const PREARM_BIT_BATTERY: u8 = 2;
-pub const PREARM_BIT_RC_FAILSAFE: u8 = 4;
-pub const PREARM_BIT_THROTTLE: u8 = 8;
-pub const PREARM_BIT_SAFETY: u8 = 16;
-pub const PREARM_BIT_ESTOP: u8 = 32;
-pub fn prearm_reason_text(mask: u8) -> &'static str {
-    if mask & PREARM_BIT_ATTITUDE != 0 {
-        "ATTITUDE"
-    } else if mask & PREARM_BIT_BATTERY != 0 {
-        "BATTERY"
-    } else if mask & PREARM_BIT_RC_FAILSAFE != 0 {
-        "RC FAILSAFE"
-    } else if mask & PREARM_BIT_THROTTLE != 0 {
-        "THROTTLE"
-    } else if mask & PREARM_BIT_SAFETY != 0 {
-        "SAFETY"
-    } else if mask & PREARM_BIT_ESTOP != 0 {
-        "ESTOP"
-    } else {
-        "OK"
+
+impl GcsMissionState {
+    pub fn new() -> Self {
+        Self {
+            store: MissionStore::new(),
+            upload_active: false,
+            upload_expected: 0,
+            upload_next_seq: 0,
+        }
     }
 }
-pub fn flight_mode_short_name(m: FlightMode) -> &'static str {
-    match m {
-        FlightMode::Stabilize => "STABILIZE",
+
+impl Default for GcsMissionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub const PREARM_BIT_ATTITUDE: u8 = 1 << 0;
+pub const PREARM_BIT_BATTERY: u8 = 1 << 1;
+pub const PREARM_BIT_RC_FAILSAFE: u8 = 1 << 2;
+pub const PREARM_BIT_THROTTLE: u8 = 1 << 3;
+pub const PREARM_BIT_SAFETY: u8 = 1 << 4;
+pub const PREARM_BIT_ESTOP: u8 = 1 << 5;
+
+pub const fn prearm_reason_text(mask: u8) -> &'static str {
+    if (mask & PREARM_BIT_SAFETY) != 0 {
+        "PreArm: Hardware safety switch"
+    } else if (mask & PREARM_BIT_ESTOP) != 0 {
+        "PreArm: Emergency stop active"
+    } else if (mask & PREARM_BIT_ATTITUDE) != 0 {
+        "PreArm: AHRS not healthy"
+    } else if (mask & PREARM_BIT_RC_FAILSAFE) != 0 {
+        "PreArm: RC not found"
+    } else if (mask & PREARM_BIT_THROTTLE) != 0 {
+        "PreArm: Throttle not low"
+    } else if (mask & PREARM_BIT_BATTERY) != 0 {
+        "PreArm: Battery 1 below minimum arming voltage"
+    } else {
+        "PreArm: Check failed"
+    }
+}
+
+pub const fn flight_mode_short_name(mode: FlightMode) -> &'static str {
+    match mode {
+        FlightMode::Manual => "MANUAL",
         FlightMode::Acro => "ACRO",
+        FlightMode::Stabilize => "STABILIZE",
         FlightMode::AltHold => "ALTHOLD",
         FlightMode::Loiter => "LOITER",
+        FlightMode::Guided => "GUIDED",
         FlightMode::Auto => "AUTO",
         FlightMode::Rtl => "RTL",
         FlightMode::Land => "LAND",
-        FlightMode::Manual => "MANUAL",
-        _ => "MODE",
+        FlightMode::Fbwa => "FBWA",
+        FlightMode::Cruise => "CRUISE",
+        FlightMode::QStabilize => "QSTAB",
+        FlightMode::QHover => "QHOVER",
+        FlightMode::QLoiter => "QLOITER",
+        FlightMode::QRtl => "QRTL",
+        FlightMode::Circle => "CIRCLE",
+        FlightMode::Drift => "DRIFT",
+        FlightMode::Sport => "SPORT",
+        FlightMode::AutoTune => "AUTOTUNE",
+        FlightMode::PosHold => "POSHOLD",
+        FlightMode::Brake => "BRAKE",
+        FlightMode::Throw => "THROW",
+        FlightMode::GuidedNoGps => "GUIDED_NOGPS",
+        FlightMode::SmartRtl => "SMART_RTL",
+        FlightMode::FlowHold => "FLOWHOLD",
+        FlightMode::Follow => "FOLLOW",
+        FlightMode::ZigZag => "ZIGZAG",
+        FlightMode::SystemId => "SYSTEMID",
+        FlightMode::Autorotate => "AUTOROTATE",
+        FlightMode::Turtle => "TURTLE",
     }
 }
-pub fn mode_change_banner(m: FlightMode) -> &'static str {
-    flight_mode_short_name(m)
-}
-pub fn frame_class_banner(c: u8) -> &'static str {
-    match c {
-        0 => "QUAD",
-        1 => "HEX",
-        2 => "OCTA",
-        _ => "FRAME",
+
+pub const fn mode_change_banner(mode: FlightMode) -> &'static str {
+    match mode {
+        FlightMode::Manual => "Flight mode: MANUAL",
+        FlightMode::Acro => "Flight mode: ACRO",
+        FlightMode::Stabilize => "Flight mode: STABILIZE",
+        FlightMode::AltHold => "Flight mode: ALTHOLD",
+        FlightMode::Loiter => "Flight mode: LOITER",
+        FlightMode::Guided => "Flight mode: GUIDED",
+        FlightMode::Auto => "Flight mode: AUTO",
+        FlightMode::Rtl => "Flight mode: RTL",
+        FlightMode::Land => "Flight mode: LAND",
+        FlightMode::Fbwa => "Flight mode: FBWA",
+        FlightMode::Cruise => "Flight mode: CRUISE",
+        FlightMode::QStabilize => "Flight mode: QSTABILIZE",
+        FlightMode::QHover => "Flight mode: QHOVER",
+        FlightMode::QLoiter => "Flight mode: QLOITER",
+        FlightMode::QRtl => "Flight mode: QRTL",
+        FlightMode::Circle => "Flight mode: CIRCLE",
+        FlightMode::Drift => "Flight mode: DRIFT",
+        FlightMode::Sport => "Flight mode: SPORT",
+        FlightMode::AutoTune => "Flight mode: AUTOTUNE",
+        FlightMode::PosHold => "Flight mode: POSHOLD",
+        FlightMode::Brake => "Flight mode: BRAKE",
+        FlightMode::Throw => "Flight mode: THROW",
+        FlightMode::GuidedNoGps => "Flight mode: GUIDED_NOGPS",
+        FlightMode::SmartRtl => "Flight mode: SMART_RTL",
+        FlightMode::FlowHold => "Flight mode: FLOWHOLD",
+        FlightMode::Follow => "Flight mode: FOLLOW",
+        FlightMode::ZigZag => "Flight mode: ZIGZAG",
+        FlightMode::SystemId => "Flight mode: SYSTEMID",
+        FlightMode::Autorotate => "Flight mode: AUTOROTATE",
+        FlightMode::Turtle => "Flight mode: TURTLE",
     }
 }
-pub fn face_prompt_text(f: AccelFace) -> &'static str {
-    match f {
-        AccelFace::Level => "LEVEL",
-        AccelFace::Left => "LEFT",
-        AccelFace::Right => "RIGHT",
-        AccelFace::NoseDown => "NOSE DOWN",
-        AccelFace::NoseUp => "NOSE UP",
-        AccelFace::Back => "BACK",
+
+pub const fn frame_class_banner(frame_class: u8) -> &'static str {
+    rp_ap_compat::telemetry::frame_class_banner(frame_class)
+}
+
+pub const fn face_prompt_text(face: AccelFace) -> &'static str {
+    match face {
+        AccelFace::Level => "Place vehicle LEVEL and press any key",
+        AccelFace::Left => "Place vehicle on its LEFT side and press any key",
+        AccelFace::Right => "Place vehicle on its RIGHT side and press any key",
+        AccelFace::NoseDown => "Place vehicle NOSE DOWN and press any key",
+        AccelFace::NoseUp => "Place vehicle NOSE UP and press any key",
+        AccelFace::Back => "Place vehicle on its BACK and press any key",
     }
 }
-pub fn heartbeat_sys_state(armed: bool, failsafe: bool) -> u8 {
-    if failsafe {
-        5
-    } else if armed {
-        4
-    } else {
-        3
+
+pub const fn heartbeat_sys_state(armed: bool, prearm_ok: bool, cal_active: bool) -> u8 {
+    rp_ap_compat::telemetry::heartbeat_sys_state(armed, prearm_ok, cal_active)
+}
+
+impl RtSnapshot {
+    pub fn to_telemetry_input(
+        &self,
+        power: &PowerReadings,
+        usb_connected: bool,
+        rc_rssi: u8,
+        cpu_load_permille: u16,
+        free_mem_bytes: u32,
+    ) -> rp_ap_compat::telemetry::TelemetrySnapshotInput {
+        let mut pwm16 = [1000u16; 16];
+        pwm16[..8].copy_from_slice(&self.pwm_us);
+        rp_ap_compat::telemetry::TelemetrySnapshotInput {
+            timestamp_us: self.timestamp_us,
+            roll_rad: self.roll_rad,
+            pitch_rad: self.pitch_rad,
+            yaw_rad: self.yaw_rad,
+            alt_m: self.alt_m,
+            pos_ned: self.pos_ned,
+            vel_ned: self.vel_ned,
+            pressure_pa: self.pressure_pa,
+            baro_temp_c: self.baro_temp_c,
+            baro2_pressure_pa: self.baro2_ok.then_some(self.baro2_pressure_pa),
+            baro2_temp_c: self.baro2_temp_c,
+            gyro_rad_s: self.gyro_rad_s,
+            accel_mps2: self.accel_mps2,
+            temp_c: self.temp_c,
+            imu2_gyro_rad_s: self.imu2_gyro_rad_s,
+            imu2_accel_mps2: self.imu2_accel_mps2,
+            imu2_ok: self.imu2_ok,
+            imu3_gyro_rad_s: self.imu3_gyro_rad_s,
+            imu3_accel_mps2: self.imu3_accel_mps2,
+            imu3_ok: self.imu3_ok,
+            mag_mgauss: self.mag_mgauss,
+            mag_ok: self.mag_ok,
+            pwm_us: pwm16,
+            rc_channels_us: self.rc_channels_us,
+            rc_rssi,
+            rc_failsafe: self.rc_failsafe,
+            armed: self.armed,
+            safety_engaged: self.safety_engaged,
+            prearm_mask: self.prearm_mask,
+            cal_active: self.cal_active,
+            imu_healthy: self.imu_healthy,
+            attitude_healthy: self.attitude_healthy,
+            position_healthy: self.position_healthy,
+            baro_ok: self.baro_ok,
+            ekf_ok: self.ekf_ok,
+            vehicle_class: self.vehicle_class,
+            mode: self.mode,
+            batt_voltage_v: self.batt_voltage_v,
+            batt_current_a: self.batt_current_a,
+            batt_remaining_pct: if self.batt_healthy {
+                self.batt_remaining_pct as i8
+            } else {
+                -1
+            },
+            batt_healthy: self.batt_healthy,
+            vdd_5v_v: power.vdd_5v_v,
+            vservo_v: power.vservo_v,
+            usb_connected,
+            gps_fix_type: self.gps_fix_type,
+            gps_sats: self.gps_sats,
+            gps_lat_e7: self.gps_lat_e7,
+            gps_lon_e7: self.gps_lon_e7,
+            gps_alt_mm: self.gps_alt_mm,
+            gps_eph: (self.gps_eph * 100.0).clamp(0.0, u16::MAX as f32) as u16,
+            gps_epv: (self.gps_epv * 100.0).clamp(0.0, u16::MAX as f32) as u16,
+            gps_vel_cms: self.gps_vel_cms.max(0) as u16,
+            gps_cog_cdeg: self.gps_cog_cdeg,
+            gps_has_origin: self.gps_has_origin,
+            home_lat_e7: self.home_lat_e7,
+            home_lon_e7: self.home_lon_e7,
+            home_alt_mm: self.home_alt_mm,
+            home_valid: self.home_valid,
+            target_att_q: self.target_att_q,
+            target_rates_rad_s: self.target_rates_rad_s,
+            target_thrust: self.target_thrust,
+            ekf_variances: self.ekf_variances,
+            ekf_flags: self.ekf_flags,
+            vibe_mps2: self.vibe_mps2,
+            vibe_clips: [self.vibe_clips, 0, 0],
+            cpu_load_permille,
+            free_mem_bytes,
+            throttle_pct: self.throttle_pct as u16,
+        }
     }
 }
 pub fn cal_data_from_params(p: &CoreParams) -> SensorCalibrationData {
