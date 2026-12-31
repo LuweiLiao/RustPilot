@@ -208,6 +208,12 @@ impl BlHeli4WaySession {
         F: FnMut(&[u8]),
     {
         if self.fourway_active {
+            // 若上位机异常断开后直接重新发起 MSP (`$M<`) 握手，在帧边界自动切回 MSP 解析避免锁死
+            if self.fw_state == FourWayParseState::Idle && b == b'$' {
+                self.fourway_active = false;
+                self.msp_state = MspParseState::Idle;
+                return self.process_msp_byte(b, &mut send_reply).await || self.msp_mode_seen;
+            }
             self.process_fourway_byte(b, &mut send_reply).await;
             return true;
         }
@@ -590,10 +596,11 @@ impl BlHeli4WaySession {
 
                 let mp = MOTOR_PINS[idx];
                 let mut boot_info: Option<[u8; 8]> = None;
-                for attempt in 0..6u8 {
+                // 覆盖电调已武装 (0.5 s) 与未武装刚上电 (2.0 s) 两种超时重启窗口
+                for attempt in 0..16u8 {
                     if attempt > 0 {
                         pin_mode_output(mp, true);
-                        Timer::after_millis(120).await;
+                        Timer::after_millis(150).await;
                     }
                     if let Ok(info) = bl_connect(mp, self.bit_cycles) {
                         boot_info = Some(info);
