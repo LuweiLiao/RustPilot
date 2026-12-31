@@ -413,34 +413,48 @@ fn bl_set_address(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
     n == 1 && ack[0] == BR_SUCCESS
 }
 
+fn bl_read_flash_slice(
+    mp: MotorPin,
+    addr: u16,
+    out: &mut [u8],
+    bit_cycles: u32,
+) -> Result<(), (&'static str, usize, u8)> {
+    let len = out.len();
+    if len == 0 || len > AM32_EEPROM_LEN {
+        return Err(("bad_len", len, 0));
+    }
+    if !bl_set_address(mp, addr, bit_cycles) {
+        return Err(("set_addr", 0, 0));
+    }
+    let cmd = [CMD_READ_FLASH_SIL, len as u8];
+    let mut raw = [0u8; AM32_EEPROM_LEN + 3];
+    let want = len + 3;
+    let n = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &cmd, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut raw[..want], 80, bit_cycles)
+    });
+    if n != want {
+        return Err(("rx_len", n, raw[0]));
+    }
+    if raw[len + 2] != BR_SUCCESS {
+        return Err(("rx_ack", n, raw[len + 2]));
+    }
+    let expected_crc = blheli_crc16(&raw[..len]);
+    let actual_crc = u16::from_le_bytes([raw[len], raw[len + 1]]);
+    if expected_crc != actual_crc {
+        return Err(("rx_crc", n, raw[0]));
+    }
+    out.copy_from_slice(&raw[..len]);
+    Ok(())
+}
+
 fn bl_read_flash(
     mp: MotorPin,
     addr: u16,
     out: &mut [u8; AM32_EEPROM_LEN],
     bit_cycles: u32,
 ) -> Result<(), (&'static str, usize, u8)> {
-    if !bl_set_address(mp, addr, bit_cycles) {
-        return Err(("set_addr", 0, 0));
-    }
-    let cmd = [CMD_READ_FLASH_SIL, AM32_EEPROM_LEN as u8];
-    let mut raw = [0u8; AM32_EEPROM_LEN + 3];
-    let n = cortex_m::interrupt::free(|_| {
-        sw_tx_with_crc_noirq(mp, &cmd, bit_cycles);
-        sw_rx_bytes_noirq(mp, &mut raw, 80, bit_cycles)
-    });
-    if n != raw.len() {
-        return Err(("rx_len", n, raw[0]));
-    }
-    if raw[AM32_EEPROM_LEN + 2] != BR_SUCCESS {
-        return Err(("rx_ack", n, raw[AM32_EEPROM_LEN + 2]));
-    }
-    let expected_crc = blheli_crc16(&raw[..AM32_EEPROM_LEN]);
-    let actual_crc = u16::from_le_bytes([raw[AM32_EEPROM_LEN], raw[AM32_EEPROM_LEN + 1]]);
-    if expected_crc != actual_crc {
-        return Err(("rx_crc", n, raw[0]));
-    }
-    out.copy_from_slice(&raw[..AM32_EEPROM_LEN]);
-    Ok(())
+    bl_read_flash_slice(mp, addr, out, bit_cycles)
 }
 
 fn bl_write_flash(
@@ -522,9 +536,9 @@ fn read_verified_eeprom(
     let candidates: &[u16] = match boot_info[4] {
         0x1F => &[0x7C00],
         0x35 => &[0xF800, 0x7C00],
-        0x2B => &[0x7E00, 0xFC00, 0xF800],
-        0x47 => &[0xF800, 0x7C00, 0x7E00, 0xFC00],
-        _ => &[0xF800, 0x7C00, 0x7E00, 0xFC00],
+        0x2B => &[0x7E00, 0xFC00],
+        0x47 => &[0x7C00, 0xF800],
+        _ => &[0x7C00, 0xF800],
     };
     let mut eeprom = [0u8; AM32_EEPROM_LEN];
     let mut last_diag: (&'static str, u16, usize, [u8; 6]) = ("none", 0, 0, [0; 6]);
@@ -694,23 +708,34 @@ where
         let (eeprom_addr, mut eeprom) = match read_verified_eeprom(mp, &info, bit_cycles) {
             Ok(v) => v,
             Err(_) => {
-                // 逐个打印常见 EEPROM / 固件地址的原始读回字节，精确定位芯片布局
-                let probe_addrs: [u16; 6] = [0xF800, 0x7C00, 0x7E00, 0xF000, 0x7800, 0x1000];
-                let mut tmp = [0u8; AM32_EEPROM_LEN];
+                // 使用 32 字节短包快扫关键地址（单次仅 ~18 ms，避免触发电调看门狗），精确定位 EEPROM 布局
+                let probe_addrs: [u16; 6] = [0x7C00, 0xF800, 0x7E00, 0xF400, 0x0FE0, 0x1000];
+                let mut tmp = [0u8; 32];
                 for &pa in &probe_addrs {
                     let mut line: String<64> = String::new();
-                    match bl_read_flash(mp, pa, &mut tmp, bit_cycles) {
+                    match bl_read_flash_slice(mp, pa, &mut tmp, bit_cycles) {
                         Ok(()) => {
                             let _ = write!(
                                 line,
-                                "AM32 M{} @{:04x}: {:02x}{:02x}{:02x}{:02x}{:02x}{:02x} d={:02x}{:02x}",
-                                m_num, pa, tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5], tmp[17], tmp[18]
+                                "M{}@{:04x}:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x} {:02x}{:02x}{:02x}{:02x}",
+                                m_num,
+                                pa,
+                                tmp[0],
+                                tmp[1],
+                                tmp[2],
+                                tmp[3],
+                                tmp[4],
+                                tmp[5],
+                                tmp[16],
+                                tmp[17],
+                                tmp[18],
+                                tmp[19]
                             );
                         }
                         Err((tag, n, b0)) => {
                             let _ = write!(
                                 line,
-                                "AM32 M{} @{:04x}: err({} n={} {:02x})",
+                                "M{}@{:04x}:err({} n={} {:02x})",
                                 m_num, pa, tag, n, b0
                             );
                         }
