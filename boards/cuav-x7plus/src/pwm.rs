@@ -295,6 +295,39 @@ impl<'d> X7PwmOutputs<'d> {
     }
 }
 
+/// 紧急硬件停机。该函数只访问 PAC 寄存器，不分配、不等待，也不使用锁或异步运行时。
+/// 调用方应在进入 panic/HardFault 后先屏蔽中断。
+pub unsafe fn emergency_kill_all_outputs() {
+    use embassy_stm32::pac;
+    // 先停 DMA 和定时器 DMA 请求，避免 DMA 在 GPIO 改为低电平后再次写回 CCR。
+    for i in 0..8 {
+        let st = pac::DMA1.st(i);
+        st.cr().modify(|w| w.0 &= !1);
+        while st.cr().read().en() {}
+    }
+    pac::TIM5.dier().write(|w| w.0 = 0);
+    pac::TIM5.ccr(0).write(|w| *w = 0);
+    pac::TIM5.ccr(1).write(|w| *w = 0);
+    pac::TIM5.ccr(2).write(|w| *w = 0);
+    pac::TIM5.ccr(3).write(|w| *w = 0);
+    pac::TIM5.ccer().write(|w| w.0 = 0);
+    pac::TIM5.cr1().modify(|w| w.0 &= !1);
+    pac::TIM4.dier().write(|w| w.0 = 0);
+    for i in 0..4 { pac::TIM4.ccr(i).write(|w| w.0 = 0); }
+    pac::TIM4.ccer().write(|w| w.0 = 0);
+    pac::TIM4.cr1().modify(|w| w.0 &= !1);
+    pac::TIM1.dier().write(|w| w.0 = 0);
+    for i in 0..4 { pac::TIM1.ccr(i).write(|w| w.0 = 0); }
+    pac::TIM1.bdtr().modify(|w| w.0 &= !(1 << 15));
+    pac::TIM1.cr1().modify(|w| w.0 &= !1);
+    for (port, pin) in [(pac::GPIOH,10usize),(pac::GPIOH,11),(pac::GPIOH,12),(pac::GPIOI,0),(pac::GPIOD,12),(pac::GPIOD,13),(pac::GPIOD,14),(pac::GPIOD,15)] {
+        port.bsrr().write(|w| w.set_br(pin, true));
+        port.otyper().modify(|w| w.set_ot(pin, pac::gpio::vals::Ot::PUSH_PULL));
+        port.moder().modify(|w| w.set_moder(pin, pac::gpio::vals::Moder::OUTPUT));
+    }
+    cortex_m::asm::dsb();
+}
+
 /// 将微秒脉宽按四舍五入精准换算为定时器 CCR 计数值（无浮点、无溢出、保证 `<= max_duty`）
 #[inline]
 fn pulse_us_to_duty(pulse_us: u16, freq_hz: u32, max_duty: u32) -> u32 {
