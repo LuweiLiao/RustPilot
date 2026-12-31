@@ -308,13 +308,7 @@ pub fn df_encode_baro(
 }
 
 /// 编码一条 `MAG`（格式 `Qhhh`，磁场 mGauss，总长 3 + 8 + 6 = 17 字节）
-pub fn df_encode_mag(
-    time_us: u64,
-    mag_x: i16,
-    mag_y: i16,
-    mag_z: i16,
-    out: &mut [u8; DF_LEN_MAG],
-) {
+pub fn df_encode_mag(time_us: u64, mag_x: i16, mag_y: i16, mag_z: i16, out: &mut [u8; DF_LEN_MAG]) {
     out[0] = DF_HEAD1;
     out[1] = DF_HEAD2;
     out[2] = DF_MSG_MAG;
@@ -437,8 +431,7 @@ mod tests {
             assert!(
                 !seen[spec.msg_type as usize],
                 "duplicate DF msg_type {} for {}",
-                spec.msg_type,
-                spec.name
+                spec.msg_type, spec.name
             );
             seen[spec.msg_type as usize] = true;
             assert_eq!(
@@ -511,8 +504,14 @@ mod tests {
         assert_eq!(u64::from_le_bytes(gps[3..11].try_into().unwrap()), 500_000);
         assert_eq!((gps[11], gps[12], gps[13]), (3, 15, 3));
         assert!((f32::from_le_bytes(gps[14..18].try_into().unwrap()) - 0.85).abs() < 1e-6);
-        assert_eq!(i32::from_le_bytes(gps[18..22].try_into().unwrap()), 312_304_160);
-        assert_eq!(i32::from_le_bytes(gps[22..26].try_into().unwrap()), 1_214_737_010);
+        assert_eq!(
+            i32::from_le_bytes(gps[18..22].try_into().unwrap()),
+            312_304_160
+        );
+        assert_eq!(
+            i32::from_le_bytes(gps[22..26].try_into().unwrap()),
+            1_214_737_010
+        );
         assert_eq!(i32::from_le_bytes(gps[26..30].try_into().unwrap()), 45_600);
         assert!((f32::from_le_bytes(gps[30..34].try_into().unwrap()) - 6.25).abs() < 1e-6);
         assert!((f32::from_le_bytes(gps[34..38].try_into().unwrap()) - (-0.4)).abs() < 1e-6);

@@ -598,12 +598,7 @@ pub fn encode_home_position(
     )
 }
 
-pub fn encode_protocol_version(
-    sys_id: u8,
-    comp_id: u8,
-    seq: u8,
-    out: &mut [u8],
-) -> Option<usize> {
+pub fn encode_protocol_version(sys_id: u8, comp_id: u8, seq: u8, out: &mut [u8]) -> Option<usize> {
     let mut payload = [0u8; 22];
     payload[0..2].copy_from_slice(&200u16.to_le_bytes());
     payload[2..4].copy_from_slice(&100u16.to_le_bytes());
@@ -646,7 +641,10 @@ pub struct RcChannelsOverride {
 }
 
 /// 统一校验 MAVLink v2 (`0xFD`) 或 MAVLink v1 (`0xFE`) 单帧并返回 `(src_sys, src_comp, msg_id, payload)`
-pub fn unpack_mavlink_v1_or_v2(frame: &[u8], expected_crc_extra: u8) -> Option<(u8, u8, u32, &[u8])> {
+pub fn unpack_mavlink_v1_or_v2(
+    frame: &[u8],
+    expected_crc_extra: u8,
+) -> Option<(u8, u8, u32, &[u8])> {
     if frame.is_empty() {
         return None;
     }
@@ -930,8 +928,7 @@ pub struct LogRequestList {
 }
 
 pub fn decode_log_request_list(frame: &[u8]) -> Option<LogRequestList> {
-    let (sys, comp, msg_id, payload) =
-        unpack_mavlink_v1_or_v2(frame, CRC_EXTRA_LOG_REQUEST_LIST)?;
+    let (sys, comp, msg_id, payload) = unpack_mavlink_v1_or_v2(frame, CRC_EXTRA_LOG_REQUEST_LIST)?;
     if msg_id != MSG_ID_LOG_REQUEST_LIST {
         return None;
     }
@@ -993,8 +990,7 @@ pub struct LogRequestData {
 }
 
 pub fn decode_log_request_data(frame: &[u8]) -> Option<LogRequestData> {
-    let (sys, comp, msg_id, payload) =
-        unpack_mavlink_v1_or_v2(frame, CRC_EXTRA_LOG_REQUEST_DATA)?;
+    let (sys, comp, msg_id, payload) = unpack_mavlink_v1_or_v2(frame, CRC_EXTRA_LOG_REQUEST_DATA)?;
     if msg_id != MSG_ID_LOG_REQUEST_DATA {
         return None;
     }
@@ -1071,7 +1067,10 @@ mod tests {
             CRC_EXTRA_SYSTEM_TIME,
             compute_crc_extra(
                 "SYSTEM_TIME",
-                &[("uint64_t", "time_unix_usec", 0), ("uint32_t", "time_boot_ms", 0)]
+                &[
+                    ("uint64_t", "time_unix_usec", 0),
+                    ("uint32_t", "time_boot_ms", 0)
+                ]
             )
         );
         assert_eq!(
@@ -1208,7 +1207,10 @@ mod tests {
         );
         assert_eq!(
             CRC_EXTRA_MEMINFO,
-            compute_crc_extra("MEMINFO", &[("uint16_t", "brkval", 0), ("uint16_t", "freemem", 0)])
+            compute_crc_extra(
+                "MEMINFO",
+                &[("uint16_t", "brkval", 0), ("uint16_t", "freemem", 0)]
+            )
         );
         assert_eq!(
             CRC_EXTRA_AHRS,
@@ -1227,7 +1229,10 @@ mod tests {
         );
         assert_eq!(
             CRC_EXTRA_HWSTATUS,
-            compute_crc_extra("HWSTATUS", &[("uint16_t", "Vcc", 0), ("uint8_t", "I2Cerr", 0)])
+            compute_crc_extra(
+                "HWSTATUS",
+                &[("uint16_t", "Vcc", 0), ("uint8_t", "I2Cerr", 0)]
+            )
         );
         assert_eq!(
             CRC_EXTRA_AHRS2,
@@ -1386,14 +1391,20 @@ mod tests {
             CRC_EXTRA_LOG_ERASE,
             compute_crc_extra(
                 "LOG_ERASE",
-                &[("uint8_t", "target_system", 0), ("uint8_t", "target_component", 0)]
+                &[
+                    ("uint8_t", "target_system", 0),
+                    ("uint8_t", "target_component", 0)
+                ]
             )
         );
         assert_eq!(
             CRC_EXTRA_LOG_REQUEST_END,
             compute_crc_extra(
                 "LOG_REQUEST_END",
-                &[("uint8_t", "target_system", 0), ("uint8_t", "target_component", 0)]
+                &[
+                    ("uint8_t", "target_system", 0),
+                    ("uint8_t", "target_component", 0)
+                ]
             )
         );
         assert_eq!(

@@ -861,11 +861,17 @@ mod tests {
                     _ => Ok(None),
                 },
                 "/LOGS" => match index {
-                    0 => Ok(Some(DirEntry::file("00000001.BIN", self.log_data.len() as u32))),
+                    0 => Ok(Some(DirEntry::file(
+                        "00000001.BIN",
+                        self.log_data.len() as u32,
+                    ))),
                     _ => Ok(None),
                 },
                 "/SYS" => match index {
-                    0 => Ok(Some(DirEntry::file("BOARD.TXT", self.board_txt.len() as u32))),
+                    0 => Ok(Some(DirEntry::file(
+                        "BOARD.TXT",
+                        self.board_txt.len() as u32,
+                    ))),
                     _ => Ok(None),
                 },
                 _ => Err(FtpError::FileNotFound),
@@ -910,14 +916,20 @@ mod tests {
         let mut srv: MavFtpServer<4> = MavFtpServer::new();
 
         // 1. ListDirectory("/")
-        let r = srv.handle_packet(&fs, &FtpPacket::request(10, 0, FTP_OP_LIST_DIRECTORY, 0, b"/"));
+        let r = srv.handle_packet(
+            &fs,
+            &FtpPacket::request(10, 0, FTP_OP_LIST_DIRECTORY, 0, b"/"),
+        );
         assert_eq!(r.opcode, FTP_OP_ACK);
         assert_eq!(r.req_opcode, FTP_OP_LIST_DIRECTORY);
         assert_eq!(r.seq_number, 11);
         assert_eq!(r.data_slice(), b"DLOGS\0DSYS\0");
 
         // offset=2 -> EOF
-        let r = srv.handle_packet(&fs, &FtpPacket::request(11, 0, FTP_OP_LIST_DIRECTORY, 2, b"/"));
+        let r = srv.handle_packet(
+            &fs,
+            &FtpPacket::request(11, 0, FTP_OP_LIST_DIRECTORY, 2, b"/"),
+        );
         assert_eq!(r.opcode, FTP_OP_NAK);
         assert_eq!(r.data_slice(), &[FtpError::Eof as u8]);
 
@@ -1010,7 +1022,10 @@ mod tests {
             &FtpPacket::request(61, 1, FTP_OP_OPEN_FILE_RO, 0, b"/LOGS/00000001.BIN"),
         );
         assert_eq!(srv.active_session_count(), 2);
-        let r = srv.handle_packet(&fs, &FtpPacket::request(62, 0, FTP_OP_RESET_SESSIONS, 0, &[]));
+        let r = srv.handle_packet(
+            &fs,
+            &FtpPacket::request(62, 0, FTP_OP_RESET_SESSIONS, 0, &[]),
+        );
         assert_eq!(r.opcode, FTP_OP_ACK);
         assert_eq!(srv.active_session_count(), 0);
     }
@@ -1158,7 +1173,9 @@ mod tests {
                 return Err(FtpError::InvalidSession);
             }
             let off = offset as usize;
-            let end = off.checked_add(data.len()).ok_or(FtpError::InvalidDataSize)?;
+            let end = off
+                .checked_add(data.len())
+                .ok_or(FtpError::InvalidDataSize)?;
             if end > self.buf.len() {
                 return Err(FtpError::InvalidDataSize);
             }

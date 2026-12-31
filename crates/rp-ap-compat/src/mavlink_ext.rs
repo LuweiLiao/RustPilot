@@ -765,8 +765,8 @@ mod tests {
         assert_eq!(u16::from_le_bytes([buf[14], buf[15]]), 1100);
         assert_eq!(u16::from_le_bytes([buf[28], buf[29]]), 1800);
 
-        let n = encode_statustext(1, 1, 12, MAV_SEVERITY_INFO, "RustPilot: Ready", &mut buf)
-            .unwrap();
+        let n =
+            encode_statustext(1, 1, 12, MAV_SEVERITY_INFO, "RustPilot: Ready", &mut buf).unwrap();
         assert_valid_frame(&buf[..n], MSG_ID_STATUSTEXT, CRC_EXTRA_STATUSTEXT);
         assert_eq!(buf[10], MAV_SEVERITY_INFO);
         assert_eq!(&buf[11..27], b"RustPilot: Ready");
@@ -1028,7 +1028,10 @@ mod tests {
         );
         assert_eq!(
             CRC_EXTRA_COMMAND_ACK,
-            compute_crc_extra("COMMAND_ACK", &[("uint16_t", "command", 0), ("uint8_t", "result", 0)])
+            compute_crc_extra(
+                "COMMAND_ACK",
+                &[("uint16_t", "command", 0), ("uint8_t", "result", 0)]
+            )
         );
         assert_eq!(
             CRC_EXTRA_FILE_TRANSFER_PROTOCOL,
@@ -1044,7 +1047,10 @@ mod tests {
         );
         assert_eq!(
             CRC_EXTRA_STATUSTEXT,
-            compute_crc_extra("STATUSTEXT", &[("uint8_t", "severity", 0), ("char", "text", 50)])
+            compute_crc_extra(
+                "STATUSTEXT",
+                &[("uint8_t", "severity", 0), ("char", "text", 50)]
+            )
         );
     }
 }

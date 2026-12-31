@@ -17,14 +17,13 @@
 use crate::mavlink_ardupilot::{
     decode_log_request_data, decode_log_request_list, decode_rc_channels_override,
     decode_request_data_stream, decode_set_gps_global_origin, decode_timesync,
-    unpack_mavlink_v1_or_v2, LogRequestData, LogRequestList, RcChannelsOverride,
-    RequestDataStream, SetGpsGlobalOrigin, TimesyncMsg, CRC_EXTRA_LOG_ERASE,
-    CRC_EXTRA_LOG_REQUEST_DATA, CRC_EXTRA_LOG_REQUEST_END, CRC_EXTRA_LOG_REQUEST_LIST,
-    CRC_EXTRA_RC_CHANNELS_OVERRIDE, CRC_EXTRA_REQUEST_DATA_STREAM,
-    CRC_EXTRA_SET_GPS_GLOBAL_ORIGIN, CRC_EXTRA_TIMESYNC, MAVLINK_V1_STX, MSG_ID_LOG_ERASE,
-    MSG_ID_LOG_REQUEST_DATA, MSG_ID_LOG_REQUEST_END, MSG_ID_LOG_REQUEST_LIST,
-    MSG_ID_RC_CHANNELS_OVERRIDE, MSG_ID_REQUEST_DATA_STREAM, MSG_ID_SET_GPS_GLOBAL_ORIGIN,
-    MSG_ID_TIMESYNC,
+    unpack_mavlink_v1_or_v2, LogRequestData, LogRequestList, RcChannelsOverride, RequestDataStream,
+    SetGpsGlobalOrigin, TimesyncMsg, CRC_EXTRA_LOG_ERASE, CRC_EXTRA_LOG_REQUEST_DATA,
+    CRC_EXTRA_LOG_REQUEST_END, CRC_EXTRA_LOG_REQUEST_LIST, CRC_EXTRA_RC_CHANNELS_OVERRIDE,
+    CRC_EXTRA_REQUEST_DATA_STREAM, CRC_EXTRA_SET_GPS_GLOBAL_ORIGIN, CRC_EXTRA_TIMESYNC,
+    MAVLINK_V1_STX, MSG_ID_LOG_ERASE, MSG_ID_LOG_REQUEST_DATA, MSG_ID_LOG_REQUEST_END,
+    MSG_ID_LOG_REQUEST_LIST, MSG_ID_RC_CHANNELS_OVERRIDE, MSG_ID_REQUEST_DATA_STREAM,
+    MSG_ID_SET_GPS_GLOBAL_ORIGIN, MSG_ID_TIMESYNC,
 };
 use crate::mavlink_ext::{
     decode_mavlink_v2_frame, CommandLong, FileTransferProtocol, InboundMavFrame,
@@ -215,10 +214,7 @@ impl AutopilotVersion {
         product_id: u16,
         uid: u64,
     ) -> Self {
-        let sw = ((major as u32) << 24)
-            | ((minor as u32) << 16)
-            | ((patch as u32) << 8)
-            | 255; // FIRMWARE_VERSION_TYPE_OFFICIAL
+        let sw = ((major as u32) << 24) | ((minor as u32) << 16) | ((patch as u32) << 8) | 255; // FIRMWARE_VERSION_TYPE_OFFICIAL
         Self {
             capabilities: RUSTPILOT_CAPABILITIES,
             flight_sw_version: sw,
@@ -295,11 +291,8 @@ pub fn encode_autopilot_version(
 
 /// 解码 `AUTOPILOT_VERSION`（用于环回测试与诊断）
 pub fn decode_autopilot_version(frame: &[u8]) -> Option<AutopilotVersion> {
-    let (_, _, payload) = validate_frame(
-        frame,
-        MSG_ID_AUTOPILOT_VERSION,
-        CRC_EXTRA_AUTOPILOT_VERSION,
-    )?;
+    let (_, _, payload) =
+        validate_frame(frame, MSG_ID_AUTOPILOT_VERSION, CRC_EXTRA_AUTOPILOT_VERSION)?;
     let mut full = [0u8; 78];
     let cpy = payload.len().min(78);
     full[..cpy].copy_from_slice(&payload[..cpy]);
@@ -658,11 +651,8 @@ pub fn encode_ekf_status_report(
 
 /// 解码 `EKF_STATUS_REPORT`
 pub fn decode_ekf_status_report(frame: &[u8]) -> Option<EkfStatusReport> {
-    let (_, _, payload) = validate_frame(
-        frame,
-        MSG_ID_EKF_STATUS_REPORT,
-        CRC_EXTRA_EKF_STATUS_REPORT,
-    )?;
+    let (_, _, payload) =
+        validate_frame(frame, MSG_ID_EKF_STATUS_REPORT, CRC_EXTRA_EKF_STATUS_REPORT)?;
     let mut full = [0u8; 22];
     let cpy = payload.len().min(22);
     full[..cpy].copy_from_slice(&payload[..cpy]);
@@ -1003,11 +993,8 @@ fn decode_mission_clear_all_payload(
 
 /// 解码 `MISSION_CLEAR_ALL`（msg_id = 45, CRC_EXTRA = 232）
 pub fn decode_mission_clear_all(frame: &[u8]) -> Option<MissionClearAll> {
-    let (src_sys, src_comp, payload) = validate_frame(
-        frame,
-        MSG_ID_MISSION_CLEAR_ALL,
-        CRC_EXTRA_MISSION_CLEAR_ALL,
-    )?;
+    let (src_sys, src_comp, payload) =
+        validate_frame(frame, MSG_ID_MISSION_CLEAR_ALL, CRC_EXTRA_MISSION_CLEAR_ALL)?;
     Some(decode_mission_clear_all_payload(src_sys, src_comp, payload))
 }
 
@@ -1171,11 +1158,8 @@ fn decode_mission_item_int_payload(
 
 /// 解码 `MISSION_ITEM_INT`（msg_id = 73, CRC_EXTRA = 38）
 pub fn decode_mission_item_int(frame: &[u8]) -> Option<MissionItemInt> {
-    let (src_sys, src_comp, payload) = validate_frame(
-        frame,
-        MSG_ID_MISSION_ITEM_INT,
-        CRC_EXTRA_MISSION_ITEM_INT,
-    )?;
+    let (src_sys, src_comp, payload) =
+        validate_frame(frame, MSG_ID_MISSION_ITEM_INT, CRC_EXTRA_MISSION_ITEM_INT)?;
     Some(decode_mission_item_int_payload(src_sys, src_comp, payload))
 }
 
@@ -1474,12 +1458,8 @@ pub fn decode_gcs_mavlink_v2(frame: &[u8]) -> Option<GcsInboundFrame> {
             let mut params = [0.0f32; 7];
             for (i, slot) in params.iter_mut().enumerate() {
                 let off = i * 4;
-                *slot = f32::from_le_bytes([
-                    full[off],
-                    full[off + 1],
-                    full[off + 2],
-                    full[off + 3],
-                ]);
+                *slot =
+                    f32::from_le_bytes([full[off], full[off + 1], full[off + 2], full[off + 3]]);
             }
             Some(GcsInboundFrame::CommandLong(CommandLong {
                 src_sys_id,
@@ -2166,7 +2146,11 @@ mod tests {
         let mut ver = AutopilotVersion::rustpilot(4, 5, 1, 0x3162, 0x004B, 0x1122_3344_5566_7788);
         ver.uid2[17] = 0xAA;
         let n = encode_autopilot_version(1, 1, 0, &ver, &mut buf).unwrap();
-        assert_valid_frame(&buf[..n], MSG_ID_AUTOPILOT_VERSION, CRC_EXTRA_AUTOPILOT_VERSION);
+        assert_valid_frame(
+            &buf[..n],
+            MSG_ID_AUTOPILOT_VERSION,
+            CRC_EXTRA_AUTOPILOT_VERSION,
+        );
         assert_eq!(buf[1], 78);
         assert_eq!(decode_autopilot_version(&buf[..n]).unwrap(), ver);
 
@@ -2301,8 +2285,8 @@ mod tests {
         );
 
         // 2. PARAM_REQUEST_READ (20) by name (with MAVLink v2 zero trimming)
-        let n = encode_param_request_read(255, 190, 2, 1, 1, -1, "ATC_RAT_RLL_P", &mut buf)
-            .unwrap();
+        let n =
+            encode_param_request_read(255, 190, 2, 1, 1, -1, "ATC_RAT_RLL_P", &mut buf).unwrap();
         assert_valid_frame(
             &buf[..n],
             MSG_ID_PARAM_REQUEST_READ,
@@ -2336,9 +2320,8 @@ mod tests {
         }
 
         // 3. MISSION_REQUEST_LIST (43)
-        let n =
-            encode_mission_request_list(255, 190, 3, 1, 1, MAV_MISSION_TYPE_MISSION, &mut buf)
-                .unwrap();
+        let n = encode_mission_request_list(255, 190, 3, 1, 1, MAV_MISSION_TYPE_MISSION, &mut buf)
+            .unwrap();
         assert_valid_frame(
             &buf[..n],
             MSG_ID_MISSION_REQUEST_LIST,
@@ -2357,8 +2340,8 @@ mod tests {
         );
 
         // 4. MISSION_COUNT (44)
-        let n = encode_mission_count(255, 190, 4, 8, 1, 1, MAV_MISSION_TYPE_FENCE, &mut buf)
-            .unwrap();
+        let n =
+            encode_mission_count(255, 190, 4, 8, 1, 1, MAV_MISSION_TYPE_FENCE, &mut buf).unwrap();
         assert_valid_frame(&buf[..n], MSG_ID_MISSION_COUNT, CRC_EXTRA_MISSION_COUNT);
         assert_eq!(buf[1], 5);
         assert_eq!(
@@ -2374,8 +2357,9 @@ mod tests {
         );
 
         // 5. MISSION_REQUEST_INT (51)
-        let n = encode_mission_request_int(255, 190, 5, 3, 1, 1, MAV_MISSION_TYPE_MISSION, &mut buf)
-            .unwrap();
+        let n =
+            encode_mission_request_int(255, 190, 5, 3, 1, 1, MAV_MISSION_TYPE_MISSION, &mut buf)
+                .unwrap();
         assert_valid_frame(
             &buf[..n],
             MSG_ID_MISSION_REQUEST_INT,
@@ -2707,7 +2691,15 @@ mod tests {
         // 3. MAV_CMD_ACCELCAL_VEHICLE_POS (42429)
         let cmd = decode_cmd(
             MAV_CMD_ACCELCAL_VEHICLE_POS,
-            [ACCELCAL_VEHICLE_POS_NOSEDOWN as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [
+                ACCELCAL_VEHICLE_POS_NOSEDOWN as f32,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
             &mut buf,
         );
         assert_eq!(

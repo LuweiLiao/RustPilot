@@ -335,7 +335,9 @@ impl<'a> OsdCanvas<'a> {
         att.push_signed_int(round_i32(pitch));
         att.push_str(" R");
         att.push_signed_int(round_i32(roll));
-        let att_row = center_row.saturating_add(3).min(self.rows.saturating_sub(4));
+        let att_row = center_row
+            .saturating_add(3)
+            .min(self.rows.saturating_sub(4));
         let att_col = center_col.saturating_sub((att.len as u8) / 2);
         self.write_string(att_row, att_col, DP_ATTR_NORMAL, att.as_str());
 
@@ -565,7 +567,20 @@ mod tests {
         let n = encode_dp_write_string(2, 5, DP_ATTR_NORMAL, "OK", &mut buf).unwrap();
         assert_eq!(
             &buf[..n],
-            &[b'$', b'M', b'<', 6, 182, 3, 2, 5, 0, b'O', b'K', expected_crc]
+            &[
+                b'$',
+                b'M',
+                b'<',
+                6,
+                182,
+                3,
+                2,
+                5,
+                0,
+                b'O',
+                b'K',
+                expected_crc
+            ]
         );
     }
 
