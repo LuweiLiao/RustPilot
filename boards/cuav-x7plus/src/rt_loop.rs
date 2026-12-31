@@ -752,6 +752,7 @@ struct Am32DirectionJob {
     motor_mask: u8,
     command: u16,
     frames_left: u8,
+    wait_ticks: u8,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1889,6 +1890,7 @@ pub async fn p1_fast_control_task(
                             AM32_CMD_SET_NORMAL_DIRECTION
                         },
                         frames_left: 6,
+                        wait_ticks: 0,
                     });
                 } else {
                     push_status_event(4, "AM32 direction rejected: DShot/safety gate");
@@ -1916,13 +1918,22 @@ pub async fn p1_fast_control_task(
         };
         let mut am32_config_active = false;
         if let Some(mut job) = am32_job {
-            if output
+            if job.wait_ticks > 0 {
+                // AM32 需要命令帧之间留出约 1 ms，期间继续发送 DShot 停止帧。
+                let _ = output
+                    .apply_am32_command(job.motor_mask, DSHOT_CMD_MOTOR_STOP)
+                    .await;
+                job.wait_ticks -= 1;
+                am32_config_active = true;
+                am32_job = Some(job);
+            } else if output
                 .apply_am32_command(job.motor_mask, job.command)
                 .await
             {
                 am32_config_active = true;
                 if job.frames_left > 1 {
                     job.frames_left -= 1;
+                    job.wait_ticks = 3;
                     am32_job = Some(job);
                 } else if job.command == AM32_CMD_SAVE_SETTINGS {
                     am32_job = None;
@@ -1930,6 +1941,7 @@ pub async fn p1_fast_control_task(
                 } else {
                     job.command = AM32_CMD_SAVE_SETTINGS;
                     job.frames_left = 6;
+                    job.wait_ticks = 3;
                     am32_job = Some(job);
                 }
             } else {
