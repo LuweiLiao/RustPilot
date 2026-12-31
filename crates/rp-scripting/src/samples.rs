@@ -38,6 +38,7 @@
 ///   )
 /// )
 /// ```
+#[rustfmt::skip]
 pub const WASM_BATT_RTL_GUARD: &[u8] = &[
     // Magic "\0asm" + Version 1
     0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
@@ -123,6 +124,7 @@ pub const WASM_BATT_RTL_GUARD: &[u8] = &[
 ///   )
 /// )
 /// ```
+#[rustfmt::skip]
 pub const WASM_GIMBAL_STABILIZE: &[u8] = &[
     // Magic "\0asm" + Version 1
     0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
@@ -185,6 +187,7 @@ pub const WASM_GIMBAL_STABILIZE: &[u8] = &[
 ///   )
 /// )
 /// ```
+#[rustfmt::skip]
 pub const WASM_INFINITE_LOOP: &[u8] = &[
     // Magic "\0asm" + Version 1
     0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
