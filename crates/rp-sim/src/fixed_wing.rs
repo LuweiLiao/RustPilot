@@ -130,14 +130,15 @@ impl FixedWingLandingJointSim {
         } else {
             setpoint.forward_thrust * 4.0 - 1.2
         };
-        self.airspeed_mps +=
-            ((airspeed_target - self.airspeed_mps) * 0.8 + throttle_accel) * dt_s;
+        self.airspeed_mps += ((airspeed_target - self.airspeed_mps) * 0.8 + throttle_accel) * dt_s;
         self.airspeed_mps = self.airspeed_mps.max(0.0);
 
         // 进近阶段保持约 2 m/s 下沉，拉平后逐步降低下沉率，滑跑阶段落地减速。
         let sink_mps = match landing.phase {
             FixedWingLandingPhase::Approach => 1.2,
-            FixedWingLandingPhase::Flare => 0.45 + 0.9 * (1.0 - landing.elapsed_s / 3.0).clamp(0.0, 1.0),
+            FixedWingLandingPhase::Flare => {
+                0.45 + 0.9 * (1.0 - landing.elapsed_s / 3.0).clamp(0.0, 1.0)
+            }
             FixedWingLandingPhase::Rollout => 0.5,
             // 控制器已经完成滑跑状态切换后，物理模型仍把最后一小段高度落到轮胎接地。
             FixedWingLandingPhase::Complete if !self.touchdown => 1.0,
@@ -232,8 +233,15 @@ mod tests {
             sim.state.pos_ned.x(),
             sim.mode_mgr.fixed_wing_landing.phase
         );
-        assert_eq!(sim.mode_mgr.fixed_wing_landing.phase, FixedWingLandingPhase::Complete);
-        assert!(sim.airspeed_mps < 10.0, "rollout speed remained too high: {}", sim.airspeed_mps);
+        assert_eq!(
+            sim.mode_mgr.fixed_wing_landing.phase,
+            FixedWingLandingPhase::Complete
+        );
+        assert!(
+            sim.airspeed_mps < 10.0,
+            "rollout speed remained too high: {}",
+            sim.airspeed_mps
+        );
         assert!(sim.state.pos_ned.x() > -60.0 && sim.state.pos_ned.x() < 80.0);
     }
 }
