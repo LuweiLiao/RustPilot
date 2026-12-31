@@ -4,6 +4,7 @@
 //! - 仅允许在**未解锁（`!armed`）且安全开关已解除（`!safety_engaged`）**状态下启动与运行；
 //! - 任意时刻检测到紧急停机、解锁尝试或安全开关重新接通，立即中止并归零至安全怠速/中立脉宽；
 //! - 逐台顺序步进测试时，仅当前被测电机输出目标 PWM，其余所有电机强制锁定 `1000 us`、舵机保持中立 `1500 us`；
+//! - 扩展的 `MOTOR_TEST_ORDER_ALL = 3` 只允许同时测试 M1..M4，且油门最高 5%，用于装桨前后的低速方向确认；
 //! - 单台超时范围严格限定 `(0.0, 30.0]` 秒，全部序列结束后自动退出。
 
 /// MAVLink `MAV_CMD_DO_MOTOR_TEST` 指令编号
@@ -23,6 +24,8 @@ pub const MOTOR_TEST_MAX_TIMEOUT_S: f32 = 30.0;
 pub const MOTOR_TEST_ORDER_DEFAULT: u8 = 0;
 pub const MOTOR_TEST_ORDER_SEQUENCE: u8 = 1;
 pub const MOTOR_TEST_ORDER_BOARD: u8 = 2;
+/// RustPilot 安全扩展，四路主电机同时低速测试。
+pub const MOTOR_TEST_ORDER_ALL: u8 = 3;
 
 /// `DO_MOTOR_TEST` 油门输入类型（对应 MAVLink `MOTOR_TEST_THROTTLE_TYPE`）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -94,6 +97,7 @@ pub struct MotorTestController {
     throttle_type: MotorTestThrottleType,
     target_pwm_us: u16,
     test_order: u8,
+    all_motors: bool,
     is_servo: [bool; 16],
     servo_neutral_us: u16,
     /// 序列测试映射表：1-based 逻辑电机序号 -> 1-based 输出通道（默认恒等映射 1..=16）
@@ -112,6 +116,7 @@ impl MotorTestController {
             throttle_type: MotorTestThrottleType::Percent,
             target_pwm_us: MOTOR_TEST_MIN_PWM_US,
             test_order: MOTOR_TEST_ORDER_DEFAULT,
+            all_motors: false,
             is_servo: [false; 16],
             servo_neutral_us: MOTOR_TEST_SERVO_NEUTRAL_US,
             motor_order_map: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
@@ -175,6 +180,20 @@ impl MotorTestController {
         } else {
             req.motor_count
         };
+        let all_motors = req.test_order == MOTOR_TEST_ORDER_ALL;
+        if all_motors {
+            if req.motor_seq_1based != 1 || total_steps != 4 {
+                return Err(MotorTestRejectReason::InvalidMotorCount);
+            }
+            let safe = match req.throttle_type {
+                MotorTestThrottleType::Percent => req.throttle_val <= 5.0,
+                MotorTestThrottleType::PwmUs => req.throttle_val <= 1050.0,
+                MotorTestThrottleType::Pilot => req.throttle_val <= 0.05,
+            };
+            if !safe {
+                return Err(MotorTestRejectReason::UnsafeThrottle);
+            }
+        }
         let end_seq = (req.motor_seq_1based as u16) - 1 + (total_steps as u16);
         if total_steps > MAX_MOTOR_CHANNELS || end_seq > (MAX_MOTOR_CHANNELS as u16) {
             return Err(MotorTestRejectReason::InvalidMotorCount);
@@ -194,11 +213,12 @@ impl MotorTestController {
         self.start_us = now_us;
         self.per_motor_duration_us = duration_us;
         self.start_seq_1based = req.motor_seq_1based;
-        self.total_steps = total_steps;
+        self.total_steps = if all_motors { 1 } else { total_steps };
         self.current_step = 0;
         self.throttle_type = req.throttle_type;
         self.target_pwm_us = target_pwm_us;
         self.test_order = req.test_order;
+        self.all_motors = all_motors;
 
         Ok(())
     }
@@ -209,6 +229,7 @@ impl MotorTestController {
         self.current_step = 0;
         self.total_steps = 0;
         self.target_pwm_us = MOTOR_TEST_MIN_PWM_US;
+        self.all_motors = false;
     }
 
     /// 当前是否处于电机测试激活状态。
@@ -257,17 +278,21 @@ impl MotorTestController {
         }
 
         self.current_step = step as u8;
-        let Some(active_ch_1based) = self.active_motor_1based() else {
-            self.stop();
-            self.write_safe_idle(out_pwm_us);
-            return false;
-        };
-        let active_idx = (active_ch_1based - 1) as usize;
-
         self.write_safe_idle(out_pwm_us);
-        out_pwm_us[active_idx] = self
+        let target = self
             .target_pwm_us
             .clamp(MOTOR_TEST_MIN_PWM_US, MOTOR_TEST_MAX_PWM_US);
+        if self.all_motors {
+            out_pwm_us[..4].fill(target);
+        } else {
+            let Some(active_ch_1based) = self.active_motor_1based() else {
+                self.stop();
+                self.write_safe_idle(out_pwm_us);
+                return false;
+            };
+            let active_idx = (active_ch_1based - 1) as usize;
+            out_pwm_us[active_idx] = target;
+        }
         true
     }
 
@@ -531,6 +556,41 @@ mod tests {
             let expected = if is_servo[ch] { 1500 } else { 1000 };
             assert_eq!(val, expected);
         }
+    }
+
+    #[test]
+    fn all_motor_mode_drives_only_m1_to_m4_at_low_throttle() {
+        let mut ctrl = MotorTestController::new();
+        let req = MotorTestRequest {
+            motor_seq_1based: 1,
+            throttle_type: MotorTestThrottleType::Percent,
+            throttle_val: 5.0,
+            timeout_s: 2.0,
+            motor_count: 4,
+            test_order: MOTOR_TEST_ORDER_ALL,
+        };
+        ctrl.start(req, false, false, 0).unwrap();
+        let mut pwm = [0u16; 16];
+        assert!(ctrl.update(10, false, false, &mut pwm));
+        assert_eq!(&pwm[..4], &[1050; 4]);
+        assert!(pwm[4..].iter().all(|&v| v == MOTOR_TEST_MIN_PWM_US));
+    }
+
+    #[test]
+    fn all_motor_mode_rejects_more_than_five_percent() {
+        let mut ctrl = MotorTestController::new();
+        let req = MotorTestRequest {
+            motor_seq_1based: 1,
+            throttle_type: MotorTestThrottleType::Percent,
+            throttle_val: 5.1,
+            timeout_s: 2.0,
+            motor_count: 4,
+            test_order: MOTOR_TEST_ORDER_ALL,
+        };
+        assert_eq!(
+            ctrl.start(req, false, false, 0),
+            Err(MotorTestRejectReason::UnsafeThrottle)
+        );
     }
 
     #[test]
