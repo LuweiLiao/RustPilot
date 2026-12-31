@@ -693,14 +693,30 @@ where
 
         let (eeprom_addr, mut eeprom) = match read_verified_eeprom(mp, &info, bit_cycles) {
             Ok(v) => v,
-            Err((tag, addr, n, h)) => {
-                let mut line: String<64> = String::new();
-                let _ = write!(
-                    line,
-                    "AM32 M{}: {}@{:04x} n={} {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                    m_num, tag, addr, n, h[0], h[1], h[2], h[3], h[4], h[5]
-                );
-                report(4, line.as_str());
+            Err(_) => {
+                // 逐个打印常见 EEPROM / 固件地址的原始读回字节，精确定位芯片布局
+                let probe_addrs: [u16; 6] = [0xF800, 0x7C00, 0x7E00, 0xF000, 0x7800, 0x1000];
+                let mut tmp = [0u8; AM32_EEPROM_LEN];
+                for &pa in &probe_addrs {
+                    let mut line: String<64> = String::new();
+                    match bl_read_flash(mp, pa, &mut tmp, bit_cycles) {
+                        Ok(()) => {
+                            let _ = write!(
+                                line,
+                                "AM32 M{} @{:04x}: {:02x}{:02x}{:02x}{:02x}{:02x}{:02x} d={:02x}{:02x}",
+                                m_num, pa, tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5], tmp[17], tmp[18]
+                            );
+                        }
+                        Err((tag, n, b0)) => {
+                            let _ = write!(
+                                line,
+                                "AM32 M{} @{:04x}: err({} n={} {:02x})",
+                                m_num, pa, tag, n, b0
+                            );
+                        }
+                    }
+                    report(6, line.as_str());
+                }
                 bl_exit_bootloader(mp, bit_cycles);
                 Timer::after_millis(10).await;
                 pin_mode_output(mp, false);
