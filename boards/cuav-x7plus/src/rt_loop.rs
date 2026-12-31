@@ -1,7 +1,4 @@
-#![cfg_attr(
-    feature = "renode-sim",
-    allow(dead_code, unused_imports, unused_variables)
-)]
+#![allow(dead_code, unused_imports, unused_variables, unused_assignments)]
 
 //! CUAV X7+ 双速率硬抢占实时控制与估计引擎（v0.5 High-Rate Dual-Loop）：
 //!
@@ -79,6 +76,21 @@ use crate::dshot_dma::{
 use crate::power_adc;
 use crate::pwm::{X7AuxPwm, X7PwmOutputs};
 use crate::safety_buzzer::{self, TonePattern as BuzzerTonePattern};
+
+pub fn to_runtime_power(p: rp_hal_stm32::power_adc::PowerReadings) -> rp_runtime::state::PowerReadings {
+    rp_runtime::state::PowerReadings { batt_voltage_v: p.batt_voltage_v, batt_current_a: p.batt_current_a, vdd_5v_v: p.vdd_5v_v, vdd_3v3_v: p.vdd_3v3_v, vservo_v: p.vservo_v, batt_healthy: p.batt_healthy, timestamp_us: p.timestamp_us }
+}
+pub fn to_hal_tone(t: rp_runtime::state::TonePattern) -> rp_hal_stm32::safety_buzzer::TonePattern {
+    match t {
+        rp_runtime::state::TonePattern::Startup => rp_hal_stm32::safety_buzzer::TonePattern::Startup,
+        rp_runtime::state::TonePattern::Arming => rp_hal_stm32::safety_buzzer::TonePattern::Arming,
+        rp_runtime::state::TonePattern::Disarm => rp_hal_stm32::safety_buzzer::TonePattern::Disarm,
+        rp_runtime::state::TonePattern::CalSuccess => rp_hal_stm32::safety_buzzer::TonePattern::CalSuccess,
+        rp_runtime::state::TonePattern::CalFail => rp_hal_stm32::safety_buzzer::TonePattern::CalFail,
+        rp_runtime::state::TonePattern::SafetyToggle => rp_hal_stm32::safety_buzzer::TonePattern::SafetyToggle,
+        rp_runtime::state::TonePattern::FailsafeWarn => rp_hal_stm32::safety_buzzer::TonePattern::FailsafeWarn,
+    }
+}
 
 // ============================================================================
 // 双速率实时调度常量与 NVIC 中断优先级表
@@ -182,24 +194,11 @@ pub fn start_rt_executors() -> (SendSpawner, SendSpawner) {
 // ============================================================================
 
 struct P1DtcmState {
-    voter: MultiImuVoter,
-    imu_front: ImuFrontend,
-    notch: HarmonicNotchBank<3>,
-    pid: CascadedPidController,
-    allocator: DynamicAllocator,
-    motor_test: MotorTestController,
-    gyro_cal: GyroCalibrator,
-    accel_cal: AccelCalibrator,
-    boot_gyro_cal: BootGyroCalibrator,
-    per_imu_cal: PerImuCalibration,
-    boot_gyro_cal_done: bool,
+    kernel: rp_runtime::flight_kernel::FastLoopKernel,
 }
 
 struct P2DtcmState {
-    eskf: Eskf3Core,
-    fft_tracker: FftPeakTracker,
-    mode_mgr: FlightModeManager,
-    failsafe: AdvancedFailsafeArbiter,
+    slow: rp_runtime::flight_kernel::SlowLoopKernel,
 }
 
 #[repr(C, align(4))]
@@ -448,77 +447,13 @@ pub struct RtSensors {
     pub baro_ok: bool,
 }
 
-/// P1 (4 kHz) → P2 (500 Hz) 每 8 拍累积惯导数据包
-#[derive(Copy, Clone, Debug)]
-struct ImuDecimPacket {
-    timestamp_us: u64,
-    avg_gyro: [f32; 3],
-    avg_accel: [f32; 3],
-    imu2_gyro: [f32; 3],
-    imu2_accel: [f32; 3],
-    imu3_gyro: [f32; 3],
-    imu3_accel: [f32; 3],
-    fft_sample_x: f32,
-    dt_s: f32,
-    imu_healthy: bool,
-    active_imu: u8,
-    healthy_mask: u8,
-    temp_c: f32,
-    vibe_rms: [f32; 3],
-    clip_count: u32,
-    baro_raw: Option<(u32, u32)>,
-    spi1_mag_raw: Option<([f32; 3], [f32; 3])>,
-    armed: bool,
-    safety_engaged: bool,
-    motor_test_active: bool,
-    cal_active: bool,
-    dshot_rate_khz: u16,
-    pwm_us: [u16; 8],
-    p1_loop_count: u32,
-    p1_max_jitter_us: u32,
-    p1_max_cpu_us: u32,
-    p1_max_wall_us: u32,
-    boot_gyro_cal_done: bool,
-    on_ground: bool,
-}
-
-/// P2 (500 Hz Sparse ESKF + 导航) → P1 (4 kHz 内环) 无锁锚点与目标指令
-#[derive(Copy, Clone, Debug)]
-struct EskfToP1Anchor {
-    seq: u32,
-    att_b2n: Quat<BodyFrd, WorldNed>,
-    gyro_bias: Vec3<BodyFrd, RadPerSec>,
-    pos_ned: Vec3<WorldNed, Meters>,
-    vel_ned: Vec3<WorldNed, Mps>,
-    attitude_healthy: bool,
-    position_healthy: bool,
-    setpoint: AttitudeRateSetpoint,
-    failsafe_action: FailsafeAction,
-    notch_target_hz: f32,
-    baro_ok: bool,
-    mag_ok: bool,
-    mode: FlightMode,
-}
-
-impl EskfToP1Anchor {
-    const fn initial() -> Self {
-        Self {
-            seq: 0,
-            att_b2n: Quat::identity(),
-            gyro_bias: Vec3::zero(),
-            pos_ned: Vec3::zero(),
-            vel_ned: Vec3::zero(),
-            attitude_healthy: false,
-            position_healthy: false,
-            setpoint: AttitudeRateSetpoint::zero(),
-            failsafe_action: FailsafeAction::None,
-            notch_target_hz: 80.0,
-            baro_ok: false,
-            mag_ok: false,
-            mode: FlightMode::Stabilize,
-        }
-    }
-}
+pub use rp_runtime::state::{
+    prearm_reason_text, face_prompt_text, Am32DirectionJob, Am32DirectionRequest, BlackboxSample,
+    CalCommand, CalEvent, DiagRecord, EskfToP1Anchor, ExtMagSample, GnssSnapshot,
+    GuidedAttitudeCommand, ImuDecimPacket, MissionSyncCmd, MotorTestCmd, PREARM_BIT_ATTITUDE,
+    PREARM_BIT_BATTERY, PREARM_BIT_ESTOP, PREARM_BIT_RC_FAILSAFE, PREARM_BIT_SAFETY,
+    PREARM_BIT_THROTTLE, RtControlInput,
+};
 
 #[derive(Copy, Clone, Debug)]
 pub struct RtSnapshot {
@@ -682,146 +617,6 @@ impl Default for RtSnapshot {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-pub struct RtControlInput {
-    pub rc: RcInput,
-    pub rc_channels_us: [u16; 16],
-    pub battery: BatteryStatus,
-    pub arm_request: bool,
-    pub emergency_stop: bool,
-}
-
-impl Default for RtControlInput {
-    fn default() -> Self {
-        Self {
-            rc: RcInput {
-                timestamp: TimestampUs(0),
-                roll: 0.0,
-                pitch: 0.0,
-                yaw: 0.0,
-                throttle: 0.0,
-                aux: [0.0; 12],
-                failsafe: true,
-                link_quality: 0,
-            },
-            rc_channels_us: [
-                1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500,
-                1500, 1500,
-            ],
-            battery: BatteryStatus {
-                timestamp: TimestampUs(0),
-                voltage_v: 24.0,
-                current_a: 0.0,
-                remaining_pct: 100,
-                healthy: false,
-            },
-            arm_request: false,
-            emergency_stop: false,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default)]
-pub struct ExtMagSample {
-    pub mag_ut: [f32; 3],
-    pub mag_mgauss: [i16; 3],
-    pub timestamp_us: u64,
-}
-
-#[derive(Copy, Clone, Debug, Default)]
-pub struct GnssSnapshot {
-    pub fix: GnssFix,
-    pub local_ned: Option<[f32; 3]>,
-}
-
-#[derive(Copy, Clone, Debug)]
-pub enum MissionSyncCmd {
-    Clear,
-    SetItem(MissionItem),
-}
-
-#[derive(Copy, Clone, Debug)]
-pub enum CalCommand {
-    Gyro,
-    AccelStart,
-    AccelFace(AccelFace),
-    AccelSimple,
-    BaroZero,
-    Cancel,
-}
-
-#[derive(Copy, Clone, Debug)]
-pub enum CalEvent {
-    GyroDone([f32; 3]),
-    AccelFacePrompt(AccelFace),
-    AccelSolveFaces([[f32; 3]; 6]),
-    AccelSimpleDone(AccelCalResult),
-    StatusMsg(&'static str),
-    Failed(&'static str),
-}
-
-#[derive(Copy, Clone, Debug)]
-pub enum MotorTestCmd {
-    Start(MotorTestRequest),
-    #[allow(dead_code)]
-    Stop,
-}
-
-#[derive(Copy, Clone, Debug)]
-pub struct Am32DirectionRequest {
-    pub motor_mask: u8,
-    pub reversed: bool,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct Am32DirectionJob {
-    motor_mask: u8,
-    command: u16,
-    frames_left: u8,
-    wait_ticks: u8,
-}
-
-#[derive(Copy, Clone, Debug)]
-pub struct BlackboxSample {
-    pub time_us: u64,
-    pub roll_deg: f32,
-    pub pitch_deg: f32,
-    pub yaw_deg: f32,
-    pub vel_ned: [f32; 3],
-    pub gyro: [f32; 3],
-    pub accel: [f32; 3],
-    pub vibe_mps2: [f32; 3],
-    pub clip_count: u32,
-    pub alt_m: f32,
-    pub pressure_pa: f32,
-    pub baro_temp_cdeg: i16,
-    pub mag_mgauss: [i16; 3],
-    pub active_imu: u8,
-    pub pwm_us: [u16; 16],
-}
-
-#[derive(Copy, Clone, Debug)]
-#[allow(dead_code)]
-pub struct DiagRecord {
-    pub uptime_s: u32,
-    pub p1_loops: u32,
-    pub p2_loops: u32,
-    pub roll_deg: f32,
-    pub pitch_deg: f32,
-    pub yaw_deg: f32,
-    pub alt_m: f32,
-    pub pressure_hpa: f32,
-    pub temp_c: f32,
-    pub active_imu: u8,
-    pub imu_mask: u8,
-    pub p1_jit_us: u32,
-    pub p1_cpu_us: u32,
-    pub p1_wall_us: u32,
-    pub p2_exec_us: u32,
-    pub armed: bool,
-    pub usb_connected: bool,
-}
-
 static RT_SNAPSHOT: CriticalSectionMutex<Cell<RtSnapshot>> =
     CriticalSectionMutex::new(Cell::new(RtSnapshot {
         timestamp_us: 0,
@@ -966,13 +761,6 @@ static BARO_ZERO_REQ: AtomicBool = AtomicBool::new(false);
 static MODE_CMD_SIGNAL: Signal<CriticalSectionRawMutex, FlightMode> = Signal::new();
 static HOME_CMD_SIGNAL: Signal<CriticalSectionRawMutex, (i32, i32, f32)> = Signal::new();
 static GUIDED_TARGET_SIGNAL: Signal<CriticalSectionRawMutex, [f32; 3]> = Signal::new();
-
-#[derive(Copy, Clone, Debug)]
-pub struct GuidedAttitudeCommand {
-    pub target_att: Quat<BodyFrd, WorldNed>,
-    pub collective_thrust: f32,
-    pub attitude_mode: AttitudeControlMode,
-}
 
 static GUIDED_ATTITUDE_SIGNAL: Signal<CriticalSectionRawMutex, GuidedAttitudeCommand> =
     Signal::new();
@@ -1179,30 +967,6 @@ pub fn try_recv_status_event() -> Option<(u8, &'static str)> {
     STATUS_EVENT_CH.try_receive().ok()
 }
 
-pub const PREARM_BIT_ATTITUDE: u8 = 1 << 0;
-pub const PREARM_BIT_BATTERY: u8 = 1 << 1;
-pub const PREARM_BIT_RC_FAILSAFE: u8 = 1 << 2;
-pub const PREARM_BIT_THROTTLE: u8 = 1 << 3;
-pub const PREARM_BIT_SAFETY: u8 = 1 << 4;
-pub const PREARM_BIT_ESTOP: u8 = 1 << 5;
-
-pub fn prearm_reason_text(mask: u8) -> &'static str {
-    if (mask & PREARM_BIT_SAFETY) != 0 {
-        "PreArm: Hardware safety switch"
-    } else if (mask & PREARM_BIT_ESTOP) != 0 {
-        "PreArm: Emergency stop active"
-    } else if (mask & PREARM_BIT_ATTITUDE) != 0 {
-        "PreArm: AHRS not healthy"
-    } else if (mask & PREARM_BIT_RC_FAILSAFE) != 0 {
-        "PreArm: RC not found"
-    } else if (mask & PREARM_BIT_THROTTLE) != 0 {
-        "PreArm: Throttle not low"
-    } else if (mask & PREARM_BIT_BATTERY) != 0 {
-        "PreArm: Battery 1 below minimum arming voltage"
-    } else {
-        "PreArm: Check failed"
-    }
-}
 
 #[inline]
 pub fn request_calibration(cmd: CalCommand) {
@@ -1321,22 +1085,12 @@ pub async fn p1_fast_control_task(
     notch_init.set_freq_bounds(45.0, P1_FREQ_HZ * 0.45);
 
     let dtcm = init_p1_dtcm(P1DtcmState {
-        voter: MultiImuVoter::new(VoterConfig::default()),
-        imu_front: ImuFrontend::new(P1_FREQ_HZ, params.gyro_lpf_hz, 20.0),
-        notch: notch_init,
-        pid: CascadedPidController::new().with_d_lpf_hz(params.atc_rat_rll_fltd),
-        allocator: allocator_init,
-        motor_test: MotorTestController::new().with_servo_channels(servo_mask_init),
-        gyro_cal: GyroCalibrator::new(),
-        accel_cal: AccelCalibrator::new().with_samples_per_face(256),
-        boot_gyro_cal: BootGyroCalibrator::new(),
-        per_imu_cal: PerImuCalibration::new(cal_data),
-        boot_gyro_cal_done: cfg!(feature = "renode-sim"),
+        kernel: rp_runtime::flight_kernel::FastLoopKernel::new(&params, P1_FREQ_HZ, P2_DECIM_DIV, cfg!(feature = "renode-sim")),
     });
-    dtcm.pid.set_rate_imax([params.atc_rat_rll_imax, params.atc_rat_pit_imax, params.atc_rat_yaw_imax]);
-    dtcm.pid.set_d_lpf_hz_axes([params.atc_rat_rll_fltd, params.atc_rat_pit_fltd, params.atc_rat_yaw_flte]);
-    if !dtcm.boot_gyro_cal_done {
-        dtcm.boot_gyro_cal.start_boot_cal(P1_FREQ_HZ as u32);
+    dtcm.kernel.pid.set_rate_imax([params.atc_rat_rll_imax, params.atc_rat_pit_imax, params.atc_rat_yaw_imax]);
+    dtcm.kernel.pid.set_d_lpf_hz_axes([params.atc_rat_rll_fltd, params.atc_rat_pit_fltd, params.atc_rat_yaw_flte]);
+    if !dtcm.kernel.boot_gyro_cal_done {
+        dtcm.kernel.boot_gyro_cal.start_boot_cal(P1_FREQ_HZ as u32);
     }
     let (axi, sram4) = init_spi_dma_buffers();
 
@@ -1414,40 +1168,40 @@ pub async fn p1_fast_control_task(
         // 1. 零等待拉取参数热更新
         if let Some(new_params) = P1_PARAM_SIGNAL.try_take() {
             if (new_params.gyro_lpf_hz - params.gyro_lpf_hz).abs() > 0.1 {
-                dtcm.imu_front = ImuFrontend::new(P1_FREQ_HZ, new_params.gyro_lpf_hz, 20.0);
+                dtcm.kernel.imu_front = ImuFrontend::new(P1_FREQ_HZ, new_params.gyro_lpf_hz, 20.0);
             }
             if new_params.frame_class != params.frame_class {
-                dtcm.allocator = DynamicAllocator::from_frame_class(new_params.frame_class);
-                dtcm.motor_test
-                    .set_servo_channels(dtcm.allocator.bipolar_servo_mask());
+                dtcm.kernel.allocator = DynamicAllocator::from_frame_class(new_params.frame_class);
+                dtcm.kernel.motor_test
+                    .set_servo_channels(dtcm.kernel.allocator.bipolar_servo_mask());
             }
             if (new_params.ins_hntch_freq_hz - params.ins_hntch_freq_hz).abs() > 0.5
                 || (new_params.ins_hntch_bw_hz - params.ins_hntch_bw_hz).abs() > 0.5
                 || (new_params.ins_hntch_att_db - params.ins_hntch_att_db).abs() > 0.5
                 || new_params.ins_hntch_hmncs != params.ins_hntch_hmncs
             {
-                dtcm.notch = HarmonicNotchBank::new(
+                dtcm.kernel.notch = HarmonicNotchBank::new(
                     P1_FREQ_HZ,
                     new_params.ins_hntch_freq_hz,
                     new_params.ins_hntch_bw_hz,
                     new_params.ins_hntch_att_db,
                 );
-                dtcm.notch.set_freq_smoothing(0.15);
-                dtcm.notch.set_harmonic_mask(new_params.ins_hntch_hmncs as u32);
-                dtcm.notch.set_freq_bounds(45.0, P1_FREQ_HZ * 0.45);
+                dtcm.kernel.notch.set_freq_smoothing(0.15);
+                dtcm.kernel.notch.set_harmonic_mask(new_params.ins_hntch_hmncs as u32);
+                dtcm.kernel.notch.set_freq_bounds(45.0, P1_FREQ_HZ * 0.45);
             }
-            dtcm.pid.set_rate_imax([
+            dtcm.kernel.pid.set_rate_imax([
                 new_params.atc_rat_rll_imax,
                 new_params.atc_rat_pit_imax,
                 new_params.atc_rat_yaw_imax,
             ]);
-            dtcm.pid.set_d_lpf_hz_axes([
+            dtcm.kernel.pid.set_d_lpf_hz_axes([
                 new_params.atc_rat_rll_fltd,
                 new_params.atc_rat_pit_fltd,
                 new_params.atc_rat_yaw_flte,
             ]);
             cal_data = cal_data_from_params(&new_params);
-            dtcm.per_imu_cal = PerImuCalibration::new(cal_data);
+            dtcm.kernel.per_imu_cal = PerImuCalibration::new(cal_data);
             params = new_params;
         }
 
@@ -1459,19 +1213,19 @@ pub async fn p1_fast_control_task(
             } else {
                 match cal_cmd {
                     CalCommand::Gyro => {
-                        dtcm.gyro_cal.start(2000, 0.08);
+                        dtcm.kernel.gyro_cal.start(2000, 0.08);
                         let _ = CAL_EVENT_CH
                             .try_send(CalEvent::StatusMsg("Gyro cal started: keep vehicle still"));
                     }
                     CalCommand::AccelStart => {
-                        dtcm.accel_cal.start();
+                        dtcm.kernel.accel_cal.start();
                         accel_capturing_face = None;
                         accel_simple_active = false;
                         let _ = CAL_EVENT_CH.try_send(CalEvent::AccelFacePrompt(AccelFace::Level));
                     }
                     CalCommand::AccelFace(face) => {
-                        if !dtcm.accel_cal.is_active() {
-                            dtcm.accel_cal.start();
+                        if !dtcm.kernel.accel_cal.is_active() {
+                            dtcm.kernel.accel_cal.start();
                         }
                         accel_capturing_face = Some(face);
                     }
@@ -1487,8 +1241,8 @@ pub async fn p1_fast_control_task(
                         let _ = CAL_EVENT_CH.try_send(CalEvent::StatusMsg("Baro ground zeroed"));
                     }
                     CalCommand::Cancel => {
-                        dtcm.gyro_cal.cancel();
-                        dtcm.accel_cal.cancel();
+                        dtcm.kernel.gyro_cal.cancel();
+                        dtcm.kernel.accel_cal.cancel();
                         accel_capturing_face = None;
                         accel_simple_active = false;
                         let _ = CAL_EVENT_CH.try_send(CalEvent::StatusMsg("Calibration cancelled"));
@@ -1718,9 +1472,9 @@ pub async fn p1_fast_control_task(
             }
             boot_gyros[0] = gyro;
             boot_accels[0] = accel;
-            let gyro = dtcm.per_imu_cal.apply_gyro(0, gyro);
-            let accel = dtcm.per_imu_cal.apply_accel(0, accel);
-            dtcm.voter.push_sample(ImuSample {
+            let gyro = dtcm.kernel.per_imu_cal.apply_gyro(0, gyro);
+            let accel = dtcm.kernel.per_imu_cal.apply_accel(0, accel);
+            dtcm.kernel.voter.push_sample(ImuSample {
                 imu_id: 0,
                 sample_time: now_ts,
                 gyro: Vec3::<BodyFrd, RadPerSec>::new(gyro[0], gyro[1], gyro[2]),
@@ -1735,11 +1489,11 @@ pub async fn p1_fast_control_task(
                 icm20689::parse_burst_14(raw14, SensorRotation::Pitch180Yaw270);
             boot_gyros[1] = gyro;
             boot_accels[1] = accel;
-            let gyro = dtcm.per_imu_cal.apply_gyro(1, gyro);
-            let accel = dtcm.per_imu_cal.apply_accel(1, accel);
+            let gyro = dtcm.kernel.per_imu_cal.apply_gyro(1, gyro);
+            let accel = dtcm.kernel.per_imu_cal.apply_accel(1, accel);
             last_imu2_gyro = gyro;
             last_imu2_accel = accel;
-            dtcm.voter.push_sample(ImuSample {
+            dtcm.kernel.voter.push_sample(ImuSample {
                 imu_id: 1,
                 sample_time: now_ts,
                 gyro: Vec3::<BodyFrd, RadPerSec>::new(gyro[0], gyro[1], gyro[2]),
@@ -1754,11 +1508,11 @@ pub async fn p1_fast_control_task(
                 icm20689::parse_burst_14(raw14, SensorRotation::Pitch180Yaw270);
             boot_gyros[2] = gyro;
             boot_accels[2] = accel;
-            let gyro = dtcm.per_imu_cal.apply_gyro(2, gyro);
-            let accel = dtcm.per_imu_cal.apply_accel(2, accel);
+            let gyro = dtcm.kernel.per_imu_cal.apply_gyro(2, gyro);
+            let accel = dtcm.kernel.per_imu_cal.apply_accel(2, accel);
             last_imu3_gyro = gyro;
             last_imu3_accel = accel;
-            dtcm.voter.push_sample(ImuSample {
+            dtcm.kernel.voter.push_sample(ImuSample {
                 imu_id: 2,
                 sample_time: now_ts,
                 gyro: Vec3::<BodyFrd, RadPerSec>::new(gyro[0], gyro[1], gyro[2]),
@@ -1768,53 +1522,53 @@ pub async fn p1_fast_control_task(
             });
         }
 
-        if !dtcm.boot_gyro_cal_done {
+        if !dtcm.kernel.boot_gyro_cal_done {
             if cfg!(feature = "renode-sim") {
-                dtcm.boot_gyro_cal_done = true;
+                dtcm.kernel.boot_gyro_cal_done = true;
             } else if let BootGyroCalState::Done(biases) =
-                dtcm.boot_gyro_cal.push_samples(boot_gyros, boot_accels)
+                dtcm.kernel.boot_gyro_cal.push_samples(boot_gyros, boot_accels)
             {
                 for (idx, bias) in biases.into_iter().enumerate() {
-                    if let Some(cal) = dtcm.per_imu_cal.get_mut(idx) {
+                    if let Some(cal) = dtcm.kernel.per_imu_cal.get_mut(idx) {
                         cal.gyro_offset_rad_s = bias;
                     }
                 }
-                dtcm.boot_gyro_cal_done = true;
+                dtcm.kernel.boot_gyro_cal_done = true;
                 push_status_event(6, "Boot gyro calibration complete");
             }
         }
 
-        let mut voted = dtcm.voter.vote(now_ts);
+        let mut voted = dtcm.kernel.voter.vote(now_ts);
         let cal_g = voted.sample.gyro.raw;
         let cal_a = voted.sample.accel.raw;
         let manual_gyro = if ok4 { boot_gyros[0] } else { cal_g };
         let manual_accel = if ok4 { boot_accels[0] } else { cal_a };
 
         // 4. 在线标定原始样本捕获（仅未补偿原始值）
-        if dtcm.gyro_cal.is_active() {
-            if let GyroCalStatus::Done(bias) = dtcm.gyro_cal.push_sample(manual_gyro, manual_accel) {
+        if dtcm.kernel.gyro_cal.is_active() {
+            if let GyroCalStatus::Done(bias) = dtcm.kernel.gyro_cal.push_sample(manual_gyro, manual_accel) {
                 cal_data.gyro_offset_rad_s = bias;
-                dtcm.per_imu_cal = PerImuCalibration::new(cal_data);
+                dtcm.kernel.per_imu_cal = PerImuCalibration::new(cal_data);
                 let _ = CAL_EVENT_CH.try_send(CalEvent::GyroDone(bias));
             }
         }
         if let Some(face) = accel_capturing_face {
-            if dtcm.accel_cal.capture_face_sample(face, manual_accel) {
+            if dtcm.kernel.accel_cal.capture_face_sample(face, manual_accel) {
                 accel_capturing_face = None;
-                if dtcm.accel_cal.all_faces_captured() {
+                if dtcm.kernel.accel_cal.all_faces_captured() {
                     let mut faces = [[0.0f32; 3]; 6];
                     for (idx, slot) in faces.iter_mut().enumerate() {
                         if let Some(f) = AccelFace::from_index(idx as u8) {
-                            if let Some(avg) = dtcm.accel_cal.face_average(f) {
+                            if let Some(avg) = dtcm.kernel.accel_cal.face_average(f) {
                                 *slot = avg;
                             }
                         }
                     }
-                    dtcm.accel_cal.cancel();
+                    dtcm.kernel.accel_cal.cancel();
                     let _ = CAL_EVENT_CH.try_send(CalEvent::AccelSolveFaces(faces));
                 } else if let Some(next_face) = (0u8..6)
                     .filter_map(AccelFace::from_index)
-                    .find(|&f| !dtcm.accel_cal.is_face_captured(f))
+                    .find(|&f| !dtcm.kernel.accel_cal.is_face_captured(f))
                 {
                     let _ = CAL_EVENT_CH.try_send(CalEvent::AccelFacePrompt(next_face));
                 }
@@ -1838,7 +1592,7 @@ pub async fn p1_fast_control_task(
                     rms_error_mps2: 0.0,
                 };
                 cal_data.apply_accel_result(res);
-                dtcm.per_imu_cal = PerImuCalibration::new(cal_data);
+                dtcm.kernel.per_imu_cal = PerImuCalibration::new(cal_data);
                 accel_simple_active = false;
                 let _ = CAL_EVENT_CH.try_send(CalEvent::AccelSimpleDone(res));
             }
@@ -1847,7 +1601,7 @@ pub async fn p1_fast_control_task(
         // 5. 前向标定补偿 + 4 kHz 动态谐波陷波 + 4 kHz 前端二阶低通滤波
         voted.sample.accel = Vec3::<BodyFrd, Mps2>::new(cal_a[0], cal_a[1], cal_a[2]);
         if params.harmonic_notch_enable {
-            let notched = dtcm.notch.apply(cal_g);
+            let notched = dtcm.kernel.notch.apply(cal_g);
             voted.sample.gyro = Vec3::<BodyFrd, RadPerSec>::new(notched[0], notched[1], notched[2]);
         } else {
             voted.sample.gyro = Vec3::<BodyFrd, RadPerSec>::new(cal_g[0], cal_g[1], cal_g[2]);
@@ -1861,7 +1615,7 @@ pub async fn p1_fast_control_task(
             vibe_var[i] += 0.005 * (diff * diff - vibe_var[i]);
         }
 
-        let filt = dtcm.imu_front.process(&voted.sample, P1_DT_S);
+        let filt = dtcm.kernel.imu_front.process(&voted.sample, P1_DT_S);
 
         // 6. 与 P2 (500 Hz Sparse ESKF) 锚点同步 + 拍间 4 kHz 零相位滞后捷联外推
         let anchor = ESKF_TO_P1.lock(|c| c.get());
@@ -1871,9 +1625,9 @@ pub async fn p1_fast_control_task(
             fast_att = anchor.att_b2n;
             fast_gyro_bias = anchor.gyro_bias;
             if params.harmonic_notch_enable
-                && (anchor.notch_target_hz - dtcm.notch.center_hz()).abs() > 2.0
+                && (anchor.notch_target_hz - dtcm.kernel.notch.center_hz()).abs() > 2.0
             {
-                dtcm.notch.update_center_freq(anchor.notch_target_hz);
+                dtcm.kernel.notch.update_center_freq(anchor.notch_target_hz);
             }
         }
         let omega = filt.gyro - fast_gyro_bias;
@@ -1909,7 +1663,7 @@ pub async fn p1_fast_control_task(
                 on_ground = false;
             }
         }
-        let bipolar_mask = dtcm.allocator.bipolar_servo_mask();
+        let bipolar_mask = dtcm.kernel.allocator.bipolar_servo_mask();
         let (next_stage, act_cmd) = match arm_stage {
             ArmStage::Disarmed(stage) => {
                 if ctrl_in.arm_request {
@@ -1930,7 +1684,7 @@ pub async fn p1_fast_control_task(
                         let checks = PreArmChecks {
                             safety_switch_disengaged: !safety_engaged,
                             emergency_stop: ctrl_in.emergency_stop,
-                            gyro_calibrated: dtcm.boot_gyro_cal_done,
+                            gyro_calibrated: dtcm.kernel.boot_gyro_cal_done,
                             accel_calibrated: cfg!(feature = "renode-sim") || params.ins_accoffs_x.abs() > 1e-6 || params.ins_accoffs_y.abs() > 1e-6 || params.ins_accoffs_z.abs() > 1e-6,
                             imu_healthy: voted.healthy_mask != 0,
                             imu_agreeing: voted.healthy_mask.count_ones() >= 2 || cfg!(feature = "renode-sim"),
@@ -1948,8 +1702,8 @@ pub async fn p1_fast_control_task(
                         };
                         match stage.try_arm_checked(&fast_state, &ctrl_in.battery, &ctrl_in.rc, &params, &checks) {
                             Ok(armed_stage) => {
-                                dtcm.motor_test.stop();
-                                dtcm.pid.reset();
+                                dtcm.kernel.motor_test.stop();
+                                dtcm.kernel.pid.reset();
                                 prev_sat = AllocationStatus::default();
                                 safety_buzzer::play_tone(BuzzerTonePattern::Arming);
                                 safety_buzzer::set_system_armed(true);
@@ -1986,14 +1740,14 @@ pub async fn p1_fast_control_task(
                     set_arm_request(false);
                     safety_buzzer::set_system_armed(false);
                     on_ground = true;
-                    dtcm.pid.reset();
+                    dtcm.kernel.pid.reset();
                     prev_sat = AllocationStatus::default();
                     safety_buzzer::play_tone(BuzzerTonePattern::Disarm);
                     push_status_event(6, "Disarming motors");
                     let cmd = disarmed.safe_disarmed_frame(now_ts);
                     (ArmStage::Disarmed(disarmed), cmd)
                 } else {
-                    let wrench = dtcm.pid.update_with_ground_state(
+                    let wrench = dtcm.kernel.pid.update_with_ground_state(
                         P1_DT_S,
                         &last_anchor.setpoint,
                         &fast_state,
@@ -2003,12 +1757,12 @@ pub async fn p1_fast_control_task(
                         on_ground,
                     );
                     let mut norm_out = [0.0f32; 16];
-                    prev_sat = dtcm.allocator.allocate(
+                    prev_sat = dtcm.kernel.allocator.allocate(
                         &wrench,
                         &ActuatorFeedback::default(),
                         &mut norm_out,
                     );
-                    let mc_motors = dtcm.allocator.multicopter_motor_count();
+                    let mc_motors = dtcm.kernel.allocator.multicopter_motor_count();
                     if mc_motors > 0 {
                         rp_control::apply_multicopter_idle_scaling_with_ground_state(
                             mc_motors,
@@ -2030,17 +1784,17 @@ pub async fn p1_fast_control_task(
             match mcmd {
                 MotorTestCmd::Start(req) => {
                     let _ =
-                        dtcm.motor_test
+                        dtcm.kernel.motor_test
                             .start(req, act_cmd.armed, safety_engaged, tick_start_us);
                 }
-                MotorTestCmd::Stop => dtcm.motor_test.stop(),
+                MotorTestCmd::Stop => dtcm.kernel.motor_test.stop(),
             }
         }
 
         if am32_job.is_none() {
             if let Some(req) = AM32_DIRECTION_SIGNAL.try_take() {
                 if !act_cmd.armed && !safety_engaged && dshot_rate_khz > 0 {
-                    dtcm.motor_test.stop();
+                    dtcm.kernel.motor_test.stop();
                     am32_job = Some(Am32DirectionJob {
                         motor_mask: req.motor_mask,
                         command: if req.reversed {
@@ -2057,7 +1811,7 @@ pub async fn p1_fast_control_task(
             }
         }
         let mtest_active = !act_cmd.armed
-            && dtcm.motor_test.update(
+            && dtcm.kernel.motor_test.update(
                 tick_start_us,
                 act_cmd.armed,
                 safety_engaged,
@@ -2164,8 +1918,8 @@ pub async fn p1_fast_control_task(
                 armed: act_cmd.armed,
                 safety_engaged,
                 motor_test_active: mtest_active,
-                cal_active: dtcm.gyro_cal.is_active()
-                    || dtcm.accel_cal.is_active()
+                cal_active: dtcm.kernel.gyro_cal.is_active()
+                    || dtcm.kernel.accel_cal.is_active()
                     || accel_simple_active,
                 dshot_rate_khz,
                 pwm_us: applied_pwm,
@@ -2173,7 +1927,7 @@ pub async fn p1_fast_control_task(
                 p1_max_jitter_us: win_max_jitter_us,
                 p1_max_cpu_us: win_max_cpu_us,
                 p1_max_wall_us: win_max_wall_us,
-                boot_gyro_cal_done: dtcm.boot_gyro_cal_done,
+                boot_gyro_cal_done: dtcm.kernel.boot_gyro_cal_done,
                 on_ground,
             };
             sum_gyro = [0.0; 3];
@@ -2217,13 +1971,10 @@ pub async fn p2_eskf_fusion_task(
     // P2 EKF3 + FFT + 导航/围栏/任务全部驻留 480 MHz 零等待 DTCM (0x2000_0000)
     let fft_hi_hz = (P2_FREQ_HZ * 0.44).min(220.0);
     let dtcm = init_p2_dtcm(P2DtcmState {
-        eskf: ekf3,
-        fft_tracker: FftPeakTracker::new(P2_FREQ_HZ, 20.0, fft_hi_hz),
-        mode_mgr: mode_mgr_init,
-        failsafe: AdvancedFailsafeArbiter::default(),
+        slow: rp_runtime::flight_kernel::SlowLoopKernel::new(&params, P2_DT_S),
     });
-    dtcm.mode_mgr.apply_params(&params);
-    dtcm.failsafe.apply_params(&params);
+    dtcm.slow.mode_mgr.apply_params(&params);
+    dtcm.slow.failsafe.apply_params(&params);
 
     let mut baro_pressure_pa: f32 = STANDARD_SEA_LEVEL_PA;
     let mut baro_temp_c: f32 = 25.0;
@@ -2255,7 +2006,7 @@ pub async fn p2_eskf_fusion_task(
         if p2_count == 1 {
             push_status_event(
                 6,
-                if dtcm.eskf.extended_enabled() {
+                if dtcm.slow.eskf.extended_enabled() {
                     "EKF3 24-state P2 active"
                 } else {
                     "EKF3 extension disabled by EK3_ENABLE"
@@ -2268,14 +2019,14 @@ pub async fn p2_eskf_fusion_task(
             if new_params.frame_class != params.frame_class {
                 vehicle_class = VehicleClass::from_frame_class(new_params.frame_class);
             }
-            dtcm.mode_mgr.rtl_altitude_m = new_params.rtl_alt_m;
-            dtcm.mode_mgr.fence.config.enabled = new_params.fence_enable;
-            dtcm.mode_mgr.fence.config.max_radius_m = new_params.fence_radius_m;
-            dtcm.mode_mgr.fence.config.max_alt_m = new_params.fence_alt_max_m;
-            dtcm.mode_mgr.apply_params(&new_params);
-            dtcm.failsafe.apply_params(&new_params);
+            dtcm.slow.mode_mgr.rtl_altitude_m = new_params.rtl_alt_m;
+            dtcm.slow.mode_mgr.fence.config.enabled = new_params.fence_enable;
+            dtcm.slow.mode_mgr.fence.config.max_radius_m = new_params.fence_radius_m;
+            dtcm.slow.mode_mgr.fence.config.max_alt_m = new_params.fence_alt_max_m;
+            dtcm.slow.mode_mgr.apply_params(&new_params);
+            dtcm.slow.failsafe.apply_params(&new_params);
             cal_data = cal_data_from_params(&new_params);
-            dtcm.eskf.set_extended_enabled(new_params.ek3_enable);
+            dtcm.slow.eskf.set_extended_enabled(new_params.ek3_enable);
             params = new_params;
         }
         if BARO_ZERO_REQ.swap(false, Ordering::AcqRel) {
@@ -2283,9 +2034,9 @@ pub async fn p2_eskf_fusion_task(
         }
         while let Ok(cmd) = MISSION_CMD_CH.try_receive() {
             match cmd {
-                MissionSyncCmd::Clear => dtcm.mode_mgr.mission.clear(),
+                MissionSyncCmd::Clear => dtcm.slow.mode_mgr.mission.clear(),
                 MissionSyncCmd::SetItem(item) => {
-                    let _ = dtcm.mode_mgr.mission.set_item(item);
+                    let _ = dtcm.slow.mode_mgr.mission.set_item(item);
                 }
             }
         }
@@ -2309,7 +2060,7 @@ pub async fn p2_eskf_fusion_task(
             delta_dt_s: pkt.dt_s,
             healthy: pkt.imu_healthy,
         };
-        let mut state = dtcm.eskf.update_imu(&avg_filt, pkt.dt_s);
+        let mut state = dtcm.slow.eskf.update_imu(&avg_filt, pkt.dt_s);
         state.attitude_healthy = state.attitude_healthy && (pkt.healthy_mask != 0);
 
         // 3. 50 Hz MS5611 气压融合
@@ -2322,8 +2073,8 @@ pub async fn p2_eskf_fusion_task(
                     let raw_alt_m =
                         ms5611::pressure_to_altitude_m(r.pressure_pa, STANDARD_SEA_LEVEL_PA);
                     let base = *baro_alt_ref_m.get_or_insert(raw_alt_m);
-                    let _ = dtcm.eskf.fuse_baro(raw_alt_m - base, 0.25);
-                    state = dtcm.eskf.vehicle_state();
+                    let _ = dtcm.slow.eskf.fuse_baro(raw_alt_m - base, 0.25);
+                    state = dtcm.slow.eskf.vehicle_state();
                 }
             }
         }
@@ -2336,8 +2087,8 @@ pub async fn p2_eskf_fusion_task(
             let cal_mg = cal_data.apply_mag_mgauss(raw_mg);
             mag_mgauss = [cal_mg[0] as i16, cal_mg[1] as i16, cal_mg[2] as i16];
             mag_any_ok = true;
-            let _ = dtcm.eskf.fuse_mag(cal_ut, params.compass_dec_rad, 0.04);
-            state = dtcm.eskf.vehicle_state();
+            let _ = dtcm.slow.eskf.fuse_mag(cal_ut, params.compass_dec_rad, 0.04);
+            state = dtcm.slow.eskf.vehicle_state();
         } else if p2_count % 10 == 2 {
             let ext = read_ext_mag();
             if ext.timestamp_us != 0 && ext.timestamp_us != last_ext_mag_ts {
@@ -2352,8 +2103,8 @@ pub async fn p2_eskf_fusion_task(
                 let cal_mg = cal_data.apply_mag_mgauss(raw_mg);
                 mag_mgauss = [cal_mg[0] as i16, cal_mg[1] as i16, cal_mg[2] as i16];
                 mag_any_ok = true;
-                let _ = dtcm.eskf.fuse_mag(cal_ut, params.compass_dec_rad, 0.06);
-                state = dtcm.eskf.vehicle_state();
+                let _ = dtcm.slow.eskf.fuse_mag(cal_ut, params.compass_dec_rad, 0.06);
+                state = dtcm.slow.eskf.vehicle_state();
             }
         }
         }
@@ -2363,7 +2114,7 @@ pub async fn p2_eskf_fusion_task(
         if p2_count % 10 == 7 && gnss.fix.valid_fix && gnss.fix.timestamp.as_u64() != last_gnss_ts {
             last_gnss_ts = gnss.fix.timestamp.as_u64();
             if let Some(pos_ned) = gnss.local_ned {
-                let _ = dtcm.eskf.fuse_gnss_pos_vel(
+                let _ = dtcm.slow.eskf.fuse_gnss_pos_vel(
                     Vec3::<WorldNed, Meters>::new(pos_ned[0], pos_ned[1], pos_ned[2]),
                     Vec3::<WorldNed, Mps>::new(
                         gnss.fix.vel_ned_mps[0],
@@ -2373,9 +2124,9 @@ pub async fn p2_eskf_fusion_task(
                     { let v = gnss.fix.h_acc_m.max(0.8); v * v },
                     { let v = gnss.fix.s_acc_mps.max(0.3); v * v },
                 );
-                state = dtcm.eskf.vehicle_state();
-                if !dtcm.mode_mgr.home.valid {
-                    dtcm.mode_mgr.set_home_from_state(
+                state = dtcm.slow.eskf.vehicle_state();
+                if !dtcm.slow.mode_mgr.home.valid {
+                    dtcm.slow.mode_mgr.set_home_from_state(
                         &state,
                         gnss.fix.lat_deg_1e7,
                         gnss.fix.lon_deg_1e7,
@@ -2386,42 +2137,42 @@ pub async fn p2_eskf_fusion_task(
         }
 
         // 6. 500 Hz 64 点 FFT 振动峰值追踪 → 同步动态谐波陷波中心频率给 P1
-        if let Some(peak_hz) = dtcm.fft_tracker.push_sample(pkt.fft_sample_x) {
+        if let Some(peak_hz) = dtcm.slow.fft_tracker.push_sample(pkt.fft_sample_x) {
             last_fft_peak_hz = peak_hz;
             notch_target_hz = peak_hz;
         }
 
         // 7. 模式切换、Home 设置、Failsafe 仲裁与外环制导（生成 AttitudeRateSetpoint 馈入 4 kHz P1）
         if let Some((lat_e7, lon_e7, alt_m)) = HOME_CMD_SIGNAL.try_take() {
-            dtcm.mode_mgr
+            dtcm.slow.mode_mgr
                 .set_home_from_state(&state, lat_e7, lon_e7, alt_m);
             push_status_event(6, "EKF3 IMU0 origin set");
         }
         if let Some(target_ned) = GUIDED_TARGET_SIGNAL.try_take() {
-            dtcm.mode_mgr.set_guided_target_ned(target_ned);
+            dtcm.slow.mode_mgr.set_guided_target_ned(target_ned);
         }
         if let Some(command) = GUIDED_ATTITUDE_SIGNAL.try_take() {
-            dtcm.mode_mgr.set_guided_attitude(
+            dtcm.slow.mode_mgr.set_guided_attitude(
                 command.target_att,
                 command.collective_thrust,
                 command.attitude_mode,
             );
-            let _ = dtcm.mode_mgr.set_mode(FlightMode::GuidedNoGps, &state);
+            let _ = dtcm.slow.mode_mgr.set_mode(FlightMode::GuidedNoGps, &state);
         }
         while let Some((sector, distance_m)) = OBSTACLE_SECTOR_SIGNAL.try_take() {
-            let _ = dtcm.mode_mgr.update_obstacle_sector(sector, distance_m);
+            let _ = dtcm.slow.mode_mgr.update_obstacle_sector(sector, distance_m);
         }
         if let Some(observation) = LANDING_TARGET_SIGNAL.try_take() {
-            dtcm.mode_mgr.update_landing_target(observation);
+            dtcm.slow.mode_mgr.update_landing_target(observation);
         }
         if let Some(target) = ADSB_SIGNAL.try_take() {
-            dtcm.mode_mgr.update_adsb_target(target);
+            dtcm.slow.mode_mgr.update_adsb_target(target);
         }
         if let Some(req_mode) = MODE_CMD_SIGNAL.try_take() {
-            let prev = dtcm.mode_mgr.mode();
-            if dtcm.mode_mgr.set_mode(req_mode, &state) {
-                if dtcm.mode_mgr.mode() != prev {
-                    push_status_event(6, mode_change_banner(dtcm.mode_mgr.mode()));
+            let prev = dtcm.slow.mode_mgr.mode();
+            if dtcm.slow.mode_mgr.set_mode(req_mode, &state) {
+                if dtcm.slow.mode_mgr.mode() != prev {
+                    push_status_event(6, mode_change_banner(dtcm.slow.mode_mgr.mode()));
                 }
             } else {
                 push_status_event(4, "Mode change rejected: sensor not ready");
@@ -2445,7 +2196,7 @@ pub async fn p2_eskf_fusion_task(
                 ctrl_in.battery.timestamp = TimestampUs(now_us);
             }
         }
-        let raw_fs_decision = dtcm.failsafe.evaluate(P2_DT_S, FailsafeInputs {
+        let raw_fs_decision = dtcm.slow.failsafe.evaluate(P2_DT_S, FailsafeInputs {
             emergency_stop: ctrl_in.emergency_stop,
             crash_detected: false,
             rc_lost: ctrl_in.rc.failsafe,
@@ -2467,19 +2218,19 @@ pub async fn p2_eskf_fusion_task(
         } else {
             FailsafeAction::None
         };
-        dtcm.mode_mgr.set_armed(pkt.armed);
+        dtcm.slow.mode_mgr.set_armed(pkt.armed);
         if pkt.armed && !prev_armed {
-            dtcm.mode_mgr.reset_for_arm(&state);
+            dtcm.slow.mode_mgr.reset_for_arm(&state);
         }
         if pkt.armed {
-            dtcm.mode_mgr.apply_failsafe_action(fs_action, &state, vehicle_class);
+            dtcm.slow.mode_mgr.apply_failsafe_action(fs_action, &state, vehicle_class);
         }
-        if pkt.armed && dtcm.mode_mgr.take_auto_disarm_request() {
+        if pkt.armed && dtcm.slow.mode_mgr.take_auto_disarm_request() {
             set_arm_request(false);
             push_status_event(6, "Auto-disarm: landed");
         }
         prev_armed = pkt.armed;
-        let setpoint = dtcm.mode_mgr.update(
+        let setpoint = dtcm.slow.mode_mgr.update(
             P2_DT_S,
             vehicle_class,
             &ctrl_in.rc,
@@ -2513,7 +2264,7 @@ pub async fn p2_eskf_fusion_task(
             c.set(EskfToP1Anchor {
                 seq: p2_count,
                 att_b2n: state.att_b2n,
-                gyro_bias: dtcm.eskf.gyro_bias(),
+                gyro_bias: dtcm.slow.eskf.gyro_bias(),
                 pos_ned: state.pos_ned,
                 vel_ned: state.vel_ned,
                 attitude_healthy: state.attitude_healthy,
@@ -2521,9 +2272,9 @@ pub async fn p2_eskf_fusion_task(
                 setpoint,
                 failsafe_action: fs_action,
                 notch_target_hz,
-                baro_ok: dtcm.eskf.baro_initialized(),
-                mag_ok: dtcm.eskf.mag_initialized(),
-                mode: dtcm.mode_mgr.mode(),
+                baro_ok: dtcm.slow.eskf.baro_initialized(),
+                mag_ok: dtcm.slow.eskf.mag_initialized(),
+                mode: dtcm.slow.mode_mgr.mode(),
             })
         });
 
@@ -2533,8 +2284,8 @@ pub async fn p2_eskf_fusion_task(
         }
 
         let EulerRpy { roll, pitch, yaw } = state.att_b2n.to_euler();
-        let alt_m = dtcm.eskf.altitude_m();
-        let ekf3_ext = dtcm.eskf.extended_state();
+        let alt_m = dtcm.slow.eskf.altitude_m();
+        let ekf3_ext = dtcm.slow.eskf.extended_state();
 
         // 8. 发布遥测快照（真机 100 Hz，Renode 50 Hz）
         let snap_div = if cfg!(feature = "renode-sim") { 2 } else { 5 };
@@ -2555,7 +2306,7 @@ pub async fn p2_eskf_fusion_task(
                 imu2_accel_mps2: pkt.imu2_accel,
                 imu3_gyro_rad_s: pkt.imu3_gyro,
                 imu3_accel_mps2: pkt.imu3_accel,
-                gyro_bias_rad_s: dtcm.eskf.gyro_bias().raw,
+                gyro_bias_rad_s: dtcm.slow.eskf.gyro_bias().raw,
                 ekf3_wind_ne_mps: ekf3_ext.wind_ne_mps,
                 ekf3_terrain_height_m: ekf3_ext.terrain_height_m,
                 ekf3_active_lane: state.active_ekf_lane,
@@ -2566,10 +2317,10 @@ pub async fn p2_eskf_fusion_task(
                 attitude_wxyz: state.att_b2n.wxyz,
                 target_att_wxyz: setpoint.target_att.wxyz,
                 target_thrust: setpoint.collective_thrust,
-                home_valid: dtcm.mode_mgr.home.valid,
-                home_lat_e7: dtcm.mode_mgr.home.lat_1e7,
-                home_lon_e7: dtcm.mode_mgr.home.lon_1e7,
-                home_alt_mm: (dtcm.mode_mgr.home.alt_m * 1000.0) as i32,
+                home_valid: dtcm.slow.mode_mgr.home.valid,
+                home_lat_e7: dtcm.slow.mode_mgr.home.lat_1e7,
+                home_lon_e7: dtcm.slow.mode_mgr.home.lon_1e7,
+                home_alt_mm: (dtcm.slow.mode_mgr.home.alt_m * 1000.0) as i32,
                 loop_count: pkt.p1_loop_count,
                 p2_loop_count: p2_count,
                 active_imu: pkt.active_imu,
@@ -2581,14 +2332,14 @@ pub async fn p2_eskf_fusion_task(
                 safety_engaged: pkt.safety_engaged,
                 motor_test_active: pkt.motor_test_active,
                 dshot_rate_khz: pkt.dshot_rate_khz,
-                mode: dtcm.mode_mgr.mode(),
+                mode: dtcm.slow.mode_mgr.mode(),
                 vehicle_class,
                 fft_peak_hz: last_fft_peak_hz,
                 notch_center_hz: notch_target_hz,
                 vibe_mps2: pkt.vibe_rms,
                 clip_count: pkt.clip_count,
-                mission_seq: dtcm.mode_mgr.mission.current_index() as u16,
-                mission_count: dtcm.mode_mgr.mission.len() as u16,
+                mission_seq: dtcm.slow.mode_mgr.mission.current_index() as u16,
+                mission_count: dtcm.slow.mode_mgr.mission.len() as u16,
                 gps_fix_type: gnss.fix.fix_type,
                 gps_sats: gnss.fix.num_sv,
                 gps_lat_e7: gnss.fix.lat_deg_1e7,
@@ -2606,10 +2357,10 @@ pub async fn p2_eskf_fusion_task(
                 pwm_us: pkt.pwm_us,
                 boot_gyro_cal_done: pkt.boot_gyro_cal_done,
                 on_ground: pkt.on_ground,
-                ekf_variances: dtcm.eskf.ekf_variances(),
-                ekf_baro_ok: dtcm.eskf.baro_initialized(),
+                ekf_variances: dtcm.slow.eskf.ekf_variances(),
+                ekf_baro_ok: dtcm.slow.eskf.baro_initialized(),
                 ekf_gnss_ok: state.position_healthy,
-                ekf_mag_ok: dtcm.eskf.mag_initialized(),
+                ekf_mag_ok: dtcm.slow.eskf.mag_initialized(),
             });
         }
 

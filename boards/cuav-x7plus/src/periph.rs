@@ -34,7 +34,7 @@ use rp_scripting::{
     samples::WASM_GIMBAL_STABILIZE, RustPilotWasmVm, ScriptCommand, ScriptEngine,
     ScriptReadSnapshot, ScriptStepOutcome,
 };
-use rp_vehicles::{from_ardupilot_custom_mode, FlightMode};
+use rp_vehicles::FlightMode;
 
 use crate::rt_loop;
 
@@ -88,223 +88,51 @@ pub fn mark_rc_valid_now() {
     RC_FAILSAFE_ACTIVE.store(false, Ordering::Release);
 }
 
-/// 统一遥控摇杆解锁/上锁 + CH5 三段模式开关状态机（供 `PB4 RCIN` 与 `UART8` 共用）
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct RcSwitchEvents {
-    pub arm_switch: bool,
-    pub estop_active: bool,
-    pub interlock_enabled: bool,
-}
-
-/// 解码 CoreParams.rc_options 的安全开关位。低三位分别表示解锁、急停和电机联锁。
-#[allow(dead_code)]
-pub fn decode_rc_options(aux_options: &[u16; 8], ch_us: &[u16; 16], failsafe: bool) -> RcSwitchEvents {
-    let mut events = RcSwitchEvents::default();
-    for (i, &opt) in aux_options.iter().enumerate() {
-        let pwm = ch_us[4 + i];
-        let high = pwm >= 1700;
-        let low = pwm <= 1300;
-        events.arm_switch |= !failsafe && (opt == 41 || opt == 153) && high;
-        events.estop_active |= opt == 31 && low;
-        events.interlock_enabled |= !failsafe && opt == 32 && high;
-    }
-    events
-}
+#[allow(unused_imports)]
+pub use rp_runtime::rc::{
+    apply_rc_calibration, decode_rc_options, fltmode_slot, rc_calibration_valid, RcSwitchEvents,
+};
 
 pub struct RcStickHandler {
-    arm_hold_start: Option<Instant>,
-    disarm_hold_start: Option<Instant>,
-    stick_arm_latched: bool,
-    stick_disarm_latched: bool,
-    last_ch5_bucket: Option<u8>,
-    pending_ch5_bucket: Option<u8>,
-    ch5_stable_cnt: u8,
-    switch_events: RcSwitchEvents,
-    last_arm_switch: bool,
-    last_estop: bool,
+    machine: rp_runtime::rc::RcStickStateMachine,
 }
 
 impl RcStickHandler {
     pub const fn new() -> Self {
-        Self {
-            arm_hold_start: None,
-            disarm_hold_start: None,
-            stick_arm_latched: false,
-            stick_disarm_latched: false,
-            last_ch5_bucket: None,
-            pending_ch5_bucket: None,
-            ch5_stable_cnt: 0,
-            switch_events: RcSwitchEvents { arm_switch: false, estop_active: false, interlock_enabled: false },
-            last_arm_switch: false,
-            last_estop: false,
-        }
+        Self { machine: rp_runtime::rc::RcStickStateMachine::new() }
     }
 
     #[allow(dead_code)]
-    pub fn switch_events(&self) -> RcSwitchEvents { self.switch_events }
+    pub fn switch_events(&self) -> RcSwitchEvents {
+        let input = rt_loop::read_control_input();
+        decode_rc_options(
+            &[41, 31, 32, 0, 0, 0, 0, 0],
+            &input.rc_channels_us,
+            input.rc.failsafe,
+        )
+    }
 
     pub fn update(&mut self, rc: &rp_bus::RcInput, ch_us: &[u16; 16], now_inst: Instant) {
         let params = rt_loop::read_current_params();
-        self.switch_events = decode_rc_options(&[
-            params.rc5_option, params.rc6_option, params.rc7_option, params.rc8_option,
-            0, 0, 0, 0,
-        ], ch_us, rc.failsafe);
-        if self.switch_events.estop_active != self.last_estop {
-            rt_loop::set_emergency_stop(self.switch_events.estop_active);
-            self.last_estop = self.switch_events.estop_active;
+        let snap = rt_loop::read_snapshot();
+        let actions = self.machine.update(
+            rc,
+            ch_us,
+            &params,
+            snap.vehicle_class,
+            snap.safety_engaged,
+            now_inst.as_micros(),
+        );
+        if let Some(active) = actions.emergency_stop {
+            rt_loop::set_emergency_stop(active);
         }
-        if self.switch_events.arm_switch && !self.last_arm_switch && rc.throttle < 0.08
-            && !rt_loop::read_snapshot().safety_engaged {
-            rt_loop::set_arm_request(true);
-        } else if !self.switch_events.arm_switch && self.last_arm_switch {
-            rt_loop::set_arm_request(false);
+        if let Some(arm) = actions.arm_request {
+            rt_loop::set_arm_request(arm);
         }
-        self.last_arm_switch = self.switch_events.arm_switch;
-        if rc.failsafe {
-            self.arm_hold_start = None;
-            self.disarm_hold_start = None;
-            return;
-        }
-
-        // 1. 低油门 + 右满偏航持续 1.5 s => 解锁
-        if rc.throttle < 0.08 && rc.yaw > 0.80 {
-            self.disarm_hold_start = None;
-            self.stick_disarm_latched = false;
-            let start = *self.arm_hold_start.get_or_insert(now_inst);
-            if !self.stick_arm_latched
-                && now_inst.saturating_duration_since(start) >= Duration::from_millis(1500)
-            {
-                self.stick_arm_latched = true;
-                rt_loop::set_arm_request(true);
-            }
-        } else if rc.throttle < 0.08 && rc.yaw < -0.80 {
-            // 2. 低油门 + 左满偏航持续 1.5 s => 上锁
-            self.arm_hold_start = None;
-            self.stick_arm_latched = false;
-            let start = *self.disarm_hold_start.get_or_insert(now_inst);
-            if !self.stick_disarm_latched
-                && now_inst.saturating_duration_since(start) >= Duration::from_millis(1500)
-            {
-                self.stick_disarm_latched = true;
-                rt_loop::set_arm_request(false);
-            }
-        } else {
-            self.arm_hold_start = None;
-            self.disarm_hold_start = None;
-            self.stick_arm_latched = false;
-            self.stick_disarm_latched = false;
-        }
-
-        // 3. ArduPilot 6 段飞行模式开关（严格读取 FLTMODE_CH 与 FLTMODE1..6，防抖 4 帧后生效）
-        let mode_ch_idx = (params.fltmode_ch.clamp(5, 16) - 1) as usize;
-        let mut mode_pwm = ch_us[mode_ch_idx];
-        if mode_ch_idx < params.rc_rev.len() && params.rc_rev[mode_ch_idx] != 0 {
-            mode_pwm = 3000u16.saturating_sub(mode_pwm);
-        }
-        let bkt = fltmode_slot(mode_pwm);
-        match self.last_ch5_bucket {
-            None => {
-                self.last_ch5_bucket = Some(bkt);
-                let snap = rt_loop::read_snapshot();
-                let custom = params.fltmode[(bkt as usize).min(5)] as u32;
-                if let Some(new_mode) = from_ardupilot_custom_mode(snap.vehicle_class, custom) {
-                    rt_loop::request_mode_switch(new_mode);
-                }
-            }
-            Some(prev) if prev != bkt => {
-                if self.pending_ch5_bucket == Some(bkt) {
-                    self.ch5_stable_cnt = self.ch5_stable_cnt.saturating_add(1);
-                    if self.ch5_stable_cnt >= 4 {
-                        self.last_ch5_bucket = Some(bkt);
-                        self.pending_ch5_bucket = None;
-                        self.ch5_stable_cnt = 0;
-                        let snap = rt_loop::read_snapshot();
-                        let custom = params.fltmode[(bkt as usize).min(5)] as u32;
-                        if let Some(new_mode) =
-                            from_ardupilot_custom_mode(snap.vehicle_class, custom)
-                        {
-                            rt_loop::request_mode_switch(new_mode);
-                        }
-                    }
-                } else {
-                    self.pending_ch5_bucket = Some(bkt);
-                    self.ch5_stable_cnt = 1;
-                }
-            }
-            _ => {
-                self.pending_ch5_bucket = None;
-                self.ch5_stable_cnt = 0;
-            }
+        if let Some(mode) = actions.mode_switch {
+            rt_loop::request_mode_switch(mode);
         }
     }
-}
-
-/// 依据 Mission Planner 标定参数 `RCMAP_*` + `RC1..RC8_MIN/TRIM/MAX/REVERSED` + `FS_THR_VALUE` 归一化遥控输入
-#[allow(dead_code)]
-pub fn rc_calibration_valid(params: &rp_params::CoreParams) -> bool {
-    let thr_idx = (params.rcmap[2].clamp(1, 8) - 1) as usize;
-    params.rcmap.iter().enumerate().all(|(axis, &ch_1based)| {
-        let idx = (ch_1based.clamp(1, 8) - 1) as usize;
-        let min_v = params.rc_min[idx];
-        let trim_v = params.rc_trim[idx];
-        let max_v = params.rc_max[idx];
-        let span_ok = max_v.saturating_sub(min_v) >= 200;
-        if axis == 2 || idx == thr_idx {
-            // ArduPilot 油门通道允许 RC3_TRIM == RC3_MIN
-            span_ok && min_v <= trim_v && trim_v < max_v
-        } else {
-            span_ok && min_v < trim_v && trim_v < max_v
-        }
-    })
-}
-
-pub fn apply_rc_calibration(
-    ch_us: &[u16; 16],
-    mut rc: rp_bus::RcInput,
-    params: &rp_params::CoreParams,
-) -> rp_bus::RcInput {
-    let norm_axis = |ch_1based: u8, unipolar: bool| -> f32 {
-        let idx = (ch_1based.clamp(1, 16) - 1) as usize;
-        let raw = ch_us[idx] as f32;
-        let (min_v, trim_v, max_v, rev) = if idx < params.rc_min.len() {
-            (params.rc_min[idx] as f32, params.rc_trim[idx] as f32,
-             params.rc_max[idx] as f32, params.rc_rev[idx] != 0)
-        } else {
-            (1000.0, 1500.0, 2000.0, false)
-        };
-        let span_full = (max_v - min_v).max(100.0);
-        if unipolar {
-            let mut v = ((raw - min_v) / span_full).clamp(0.0, 1.0);
-            if rev {
-                v = 1.0 - v;
-            }
-            v
-        } else {
-            let mut v = if raw >= trim_v {
-                ((raw - trim_v) / (max_v - trim_v).max(50.0)).clamp(0.0, 1.0)
-            } else {
-                -((trim_v - raw) / (trim_v - min_v).max(50.0)).clamp(0.0, 1.0)
-            };
-            if rev {
-                v = -v;
-            }
-            v
-        }
-    };
-
-    rc.roll = norm_axis(params.rcmap[0], false);
-    rc.pitch = norm_axis(params.rcmap[1], false);
-    rc.throttle = norm_axis(params.rcmap[2], true);
-    rc.yaw = norm_axis(params.rcmap[3], false);
-    for aux_idx in 0..12 {
-        rc.aux[aux_idx] = norm_axis((aux_idx as u8) + 5, true);
-    }
-
-    let thr_idx = (params.rcmap[2].clamp(1, 16) - 1) as usize;
-    if params.fs_thr_enable > 0 && ch_us[thr_idx] > 0 && ch_us[thr_idx] < params.fs_thr_value {
-        rc.failsafe = true;
-    }
-    rc
 }
 
 /// 由 `PB4 RCIN` 或 `UART8` 任一通道解出合法帧后统一调用：应用 MP 遥控标定、刷新链路并驱动 6 段模式与摇杆逻辑
@@ -514,23 +342,6 @@ impl RcProbeProfile {
             }
         }
         cfg
-    }
-}
-
-/// ArduPilot 标准 6 段飞行模式 PWM 区间（与 Mission Planner Flight Modes 页完全一致）
-fn fltmode_slot(pwm_us: u16) -> u8 {
-    if pwm_us <= 1230 {
-        0
-    } else if pwm_us <= 1360 {
-        1
-    } else if pwm_us <= 1490 {
-        2
-    } else if pwm_us <= 1620 {
-        3
-    } else if pwm_us <= 1749 {
-        4
-    } else {
-        5
     }
 }
 
