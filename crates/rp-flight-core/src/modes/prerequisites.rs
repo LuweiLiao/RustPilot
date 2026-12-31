@@ -78,13 +78,7 @@ impl FlightModeManager {
                 self.throw_target_latched = false;
             }
             FlightMode::SystemId => self.system_id.reset(),
-            FlightMode::QStabilize | FlightMode::QHover | FlightMode::QLoiter => {
-                self.vtol.request_multicopter();
-            }
-            FlightMode::Fbwa | FlightMode::Cruise => {
-                self.vtol.request_fixed_wing();
-            }
-            _ => {}
+            _ => self.request_vtol_phase_for_mode(new_mode),
         }
     }
 }
@@ -197,28 +191,10 @@ impl FlightModeManager {
             FlightMode::Land => self.update_land(dt, vehicle_class, rc, state, params),
             FlightMode::Fbwa => self.update_fbwa(dt, vehicle_class, rc, state),
             FlightMode::Cruise => self.update_cruise(dt, vehicle_class, rc, state),
-            FlightMode::QStabilize => {
-                self.vtol.request_multicopter();
-                let blend = self.vtol.update(dt, state.airspeed_mps);
-                let mut sp = self.update_stabilize(dt, VehicleClass::QuadCopter, rc, state);
-                sp.tilt_angle_rad = vtol_aux_value(vehicle_class, blend.fw_weight, blend.tilt_rad);
-                sp
-            }
-            FlightMode::QHover => {
-                self.vtol.request_multicopter();
-                let blend = self.vtol.update(dt, state.airspeed_mps);
-                let mut sp = self.update_alt_hold(dt, VehicleClass::QuadCopter, rc, state);
-                sp.tilt_angle_rad = vtol_aux_value(vehicle_class, blend.fw_weight, blend.tilt_rad);
-                sp
-            }
-            FlightMode::QLoiter => {
-                self.vtol.request_multicopter();
-                let blend = self.vtol.update(dt, state.airspeed_mps);
-                let mut sp = self.update_loiter(dt, VehicleClass::QuadCopter, rc, state, params);
-                sp.tilt_angle_rad = vtol_aux_value(vehicle_class, blend.fw_weight, blend.tilt_rad);
-                sp
-            }
-            FlightMode::QRtl => self.update_rtl(dt, vehicle_class, state, params, true),
+            FlightMode::QStabilize => self.update_qstabilize(dt, vehicle_class, rc, state),
+            FlightMode::QHover => self.update_qhover(dt, vehicle_class, rc, state),
+            FlightMode::QLoiter => self.update_qloiter(dt, vehicle_class, rc, state, params),
+            FlightMode::QRtl => self.update_qrtl(dt, vehicle_class, state, params),
             FlightMode::Circle => self.update_circle(dt, vehicle_class, state, params),
             FlightMode::PosHold => self.update_pos_hold(dt, vehicle_class, rc, state, params),
             FlightMode::Brake => self.update_brake(dt, vehicle_class, state, params),
@@ -301,23 +277,6 @@ pub(super) fn heading_angle(h: [f32; 2]) -> f32 {
 #[inline(always)]
 pub(super) fn horizontal_heading(v: [f32; 2]) -> [f32; 2] {
     normalize_ne(v)
-}
-
-#[inline(always)]
-pub(super) fn is_vtol(class: VehicleClass) -> bool {
-    matches!(
-        class,
-        VehicleClass::VtolQuadPlane | VehicleClass::VtolTiltrotor
-    )
-}
-
-#[inline(always)]
-pub(super) fn vtol_aux_value(class: VehicleClass, fw_weight: f32, tilt_rad: f32) -> f32 {
-    match class {
-        VehicleClass::VtolQuadPlane => fw_weight,
-        VehicleClass::VtolTiltrotor => tilt_rad,
-        _ => 0.0,
-    }
 }
 
 #[inline(always)]

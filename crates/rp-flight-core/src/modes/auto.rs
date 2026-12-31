@@ -129,12 +129,7 @@ impl FlightModeManager {
                 self.update_land(dt, vehicle_class, &RcInput::default(), state, params)
             }
             MAV_CMD_DO_VTOL_TRANSITION => {
-                // MAV_VTOL_STATE_FW = 4, MAV_VTOL_STATE_MC = 3
-                if item.params[0] >= 3.5 {
-                    self.vtol.request_fixed_wing();
-                } else {
-                    self.vtol.request_multicopter();
-                }
+                self.command_vtol_transition(item.params[0]);
                 let _ = self.mission.advance();
                 self.fly_mc_to_point(dt, cur_ne, cur_alt, state, params)
             }

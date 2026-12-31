@@ -31,16 +31,17 @@ impl FlightModeManager {
         }
 
         // VTOL QRTL：若当前仍在固定翼前飞态且距家较远，先 FW 高速返航，临近后转悬停垂直降落
-        if is_qrtl && is_vtol(vehicle_class) && self.vtol.phase() == VtolPhase::FixedWing {
-            let dist = horiz_dist(cur_ne, rtl_ne);
-            if dist > (params.wpnav_radius_m * 8.0).max(25.0) {
-                let blend = self.vtol.update(dt, state.airspeed_mps);
-                let mut sp = self.fly_fw_leg(dt, cur_ne, rtl_ne, rtl_cruise_alt, state);
-                sp.tilt_angle_rad = vtol_aux_value(vehicle_class, blend.fw_weight, blend.tilt_rad);
+        if is_qrtl {
+            if let Some(sp) = self.qrtl_fixed_wing_return(
+                dt,
+                vehicle_class,
+                state,
+                params,
+                rtl_ne,
+                rtl_cruise_alt,
+            ) {
                 return sp;
             }
-            self.vtol.request_multicopter();
-            self.rtl_phase = RtlPhase::Cruise;
         }
 
         let vtol_aux = if is_vtol(vehicle_class) {

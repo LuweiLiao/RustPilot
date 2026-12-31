@@ -11,6 +11,7 @@ mod loiter;
 mod manual;
 mod rtl;
 mod vtol;
+use vtol::{is_vtol, vtol_aux_value};
 
 use core::f32::consts::FRAC_PI_4;
 use rp_bus::{RcInput, VehicleState};
