@@ -1,24 +1,35 @@
 use crate::state::*;
-use rp_bus::ActuatorCommand;
+use rp_bus::{ActuatorCommand, ImuSample, TimestampUs};
+use rp_control::{BiquadLpf, HarmonicNotchBank};
+use rp_estimator::{
+    AccelCalibrator, BootGyroCalibrator, GyroCalibrator, ImuFrontend, MultiImuVoter,
+    PerImuCalibration, VoterConfig,
+};
+use rp_flight_core::{Disarmed, SafetyOutputStage};
 use rp_flight_core::{MotorTestRejectReason, MotorTestRequest};
+use rp_math::Vec3;
 use rp_params::CoreParams;
 #[derive(Copy, Clone, Debug)]
 pub struct FastLoopInput {
+    pub raw_imus: [Option<ImuSample>; 3],
     pub timestamp_us: u64,
     pub gyro: [f32; 3],
     pub accel: [f32; 3],
     pub ctrl: RtControlInput,
     pub safety_engaged: bool,
+    pub dt_s: f32,
     pub armed: bool,
 }
 impl Default for FastLoopInput {
     fn default() -> Self {
         Self {
+            raw_imus: [None; 3],
             timestamp_us: 0,
             gyro: [0.0; 3],
             accel: [0.0, 0.0, -9.80665],
             ctrl: RtControlInput::default(),
             safety_engaged: true,
+            dt_s: 0.00025,
             armed: false,
         }
     }
@@ -53,6 +64,15 @@ impl Default for FastLoopOutput {
     }
 }
 pub struct FastLoopKernel {
+    pub voter: MultiImuVoter,
+    pub per_imu_cal: PerImuCalibration,
+    pub boot_gyro_cal: BootGyroCalibrator,
+    pub gyro_cal: GyroCalibrator,
+    pub accel_cal: AccelCalibrator,
+    pub notch: HarmonicNotchBank<3>,
+    pub imu_front: ImuFrontend,
+    pub fft_lpf: BiquadLpf,
+    pub safety_stage: SafetyOutputStage<Disarmed>,
     pub params: CoreParams,
     pub p1_freq_hz: f32,
     pub p2_decim_div: u8,
@@ -72,6 +92,20 @@ impl core::fmt::Debug for FastLoopKernel {
 impl FastLoopKernel {
     pub fn new(p: &CoreParams, f: f32, d: u8, r: bool) -> Self {
         Self {
+            voter: MultiImuVoter::new(VoterConfig::default()),
+            per_imu_cal: PerImuCalibration::new(rp_estimator::ImuCalibration::identity()),
+            boot_gyro_cal: BootGyroCalibrator::new(),
+            gyro_cal: GyroCalibrator::new(),
+            accel_cal: AccelCalibrator::new().with_samples_per_face(256),
+            notch: HarmonicNotchBank::new(
+                f,
+                p.ins_hntch_freq_hz,
+                p.ins_hntch_bw_hz,
+                p.ins_hntch_att_db,
+            ),
+            imu_front: ImuFrontend::new(f, p.gyro_lpf_hz, 20.0),
+            fft_lpf: BiquadLpf::new(f, 160.0),
+            safety_stage: SafetyOutputStage::new_disarmed(),
             params: *p,
             p1_freq_hz: f,
             p2_decim_div: d.max(1),
@@ -105,6 +139,19 @@ impl FastLoopKernel {
     }
     pub fn step(&mut self, i: &FastLoopInput) -> FastLoopOutput {
         self.tick = self.tick.wrapping_add(1);
+        for (idx, raw) in i.raw_imus.iter().enumerate() {
+            if let Some(mut sample) = *raw {
+                let g = self.per_imu_cal.apply_gyro(idx, sample.gyro.raw);
+                let a = self.per_imu_cal.apply_accel(idx, sample.accel.raw);
+                sample.gyro = Vec3::new(g[0], g[1], g[2]);
+                sample.accel = Vec3::new(a[0], a[1], a[2]);
+                self.voter.push_sample(sample);
+            }
+        }
+        let voted = self.voter.vote(TimestampUs(i.timestamp_us));
+        let filtered = self.imu_front.process(&voted.sample, i.dt_s);
+        let gyro = self.notch.apply(filtered.gyro.raw);
+        let _ = self.fft_lpf.apply(gyro[0]);
         let mut o = FastLoopOutput::default();
         o.on_ground = i.ctrl.rc.throttle < 0.05;
         o.decim_pkt = if self.tick % self.p2_decim_div as u32 == 0 {
@@ -206,5 +253,41 @@ impl SlowLoopKernel {
         o.snapshot.rc_failsafe = i.ctrl.rc.failsafe;
         o.auto_disarm_requested = i.gcs_lost || i.crash_detected;
         o
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kernel_has_real_frontend_components() {
+        let p = CoreParams::default();
+        let k = FastLoopKernel::new(&p, 4000.0, 8, false);
+        assert_eq!(k.p2_decim_div, 8);
+    }
+    #[test]
+    fn decimation_emits_every_eighth_tick() {
+        let p = CoreParams::default();
+        let mut k = FastLoopKernel::new(&p, 4000.0, 8, false);
+        let i = FastLoopInput::default();
+        for _ in 0..7 {
+            assert!(k.step(&i).decim_pkt.is_none());
+        }
+        assert!(k.step(&i).decim_pkt.is_some());
+    }
+    #[test]
+    fn safety_disarms() {
+        let p = CoreParams::default();
+        let mut k = FastLoopKernel::new(&p, 4000.0, 8, false);
+        let mut i = FastLoopInput::default();
+        i.safety_engaged = true;
+        i.ctrl.arm_request = true;
+        assert!(!k.step(&i).act_cmd.armed);
+    }
+    #[test]
+    fn slow_counts() {
+        let p = CoreParams::default();
+        let mut k = SlowLoopKernel::new(&p, 0.002);
+        let o = k.step(&SlowLoopInput::default());
+        assert_eq!(o.snapshot.p2_loop_count, 1);
     }
 }

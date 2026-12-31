@@ -40,10 +40,16 @@ pub fn apply_rc_calibration(ch: &[u16; 16], mut rc: RcInput, p: &CoreParams) -> 
     let n = |one: u8, uni: bool| {
         let i = (one.clamp(1, 16) - 1) as usize;
         let raw = ch[i] as f32;
-        let min = p.rc_min[i] as f32;
-        let trim = p.rc_trim[i] as f32;
-        let max = p.rc_max[i] as f32;
-        let rev = p.rc_rev[i] != 0;
+        let (min, trim, max, rev) = if i < p.rc_min.len() {
+            (
+                p.rc_min[i] as f32,
+                p.rc_trim[i] as f32,
+                p.rc_max[i] as f32,
+                p.rc_rev[i] != 0,
+            )
+        } else {
+            (1000.0, 1500.0, 2000.0, false)
+        };
         if uni {
             let mut v = ((raw - min) / (max - min).max(100.0)).clamp(0.0, 1.0);
             if rev {
@@ -239,5 +245,88 @@ mod tests {
     #[test]
     fn slot() {
         assert_eq!(fltmode_slot(1500), 3);
+    }
+    fn params() -> CoreParams {
+        CoreParams::default()
+    }
+    #[test]
+    fn calibration_accepts_throttle_trim_at_min() {
+        let mut p = params();
+        p.rc_trim[2] = p.rc_min[2];
+        assert!(rc_calibration_valid(&p));
+    }
+    #[test]
+    fn calibration_rejects_short_span() {
+        let mut p = params();
+        p.rc_max[0] = p.rc_min[0] + 199;
+        assert!(!rc_calibration_valid(&p));
+    }
+    #[test]
+    fn options_arm() {
+        let mut c = [1500u16; 16];
+        c[4] = 1800;
+        let e = decode_rc_options(&[41, 0, 0, 0, 0, 0, 0, 0], &c, false);
+        assert!(e.arm_switch);
+    }
+    #[test]
+    fn options_estop_low() {
+        let mut c = [1500u16; 16];
+        c[4] = 1200;
+        let e = decode_rc_options(&[31, 0, 0, 0, 0, 0, 0, 0], &c, false);
+        assert!(e.estop_active);
+    }
+    #[test]
+    fn options_interlock() {
+        let mut c = [1500u16; 16];
+        c[4] = 1800;
+        let e = decode_rc_options(&[32, 0, 0, 0, 0, 0, 0, 0], &c, false);
+        assert!(e.interlock_enabled);
+    }
+    #[test]
+    fn link_timeout() {
+        let mut t = RcLinkTracker::new();
+        assert!(t.failsafe(1));
+        t.mark_valid(100, 3);
+        assert!(!t.failsafe(500_000));
+        assert!(t.failsafe(600_001));
+    }
+    #[test]
+    fn stick_arm_hold() {
+        let mut sm = RcStickStateMachine::new();
+        let mut r = RcInput::default();
+        r.failsafe = false;
+        r.throttle = 0.01;
+        r.yaw = 0.9;
+        let p = params();
+        let c = [1500u16; 16];
+        sm.update(&r, &c, &p, VehicleClass::QuadCopter, true, 1);
+        assert_eq!(
+            sm.update(&r, &c, &p, VehicleClass::QuadCopter, true, 1_500_001)
+                .arm_request,
+            Some(true)
+        );
+    }
+    #[test]
+    fn stick_disarm_hold() {
+        let mut sm = RcStickStateMachine::new();
+        let mut r = RcInput::default();
+        r.failsafe = false;
+        r.throttle = 0.01;
+        r.yaw = -0.9;
+        let p = params();
+        let c = [1500u16; 16];
+        sm.update(&r, &c, &p, VehicleClass::QuadCopter, false, 1);
+        assert_eq!(
+            sm.update(&r, &c, &p, VehicleClass::QuadCopter, false, 1_500_001)
+                .arm_request,
+            Some(false)
+        );
+    }
+    #[test]
+    fn apply_calibration_center() {
+        let p = params();
+        let c = [1500u16; 16];
+        let r = apply_rc_calibration(&c, RcInput::default(), &p);
+        assert!(r.roll.abs() < 0.01);
     }
 }
