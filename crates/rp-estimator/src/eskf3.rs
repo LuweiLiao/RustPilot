@@ -38,6 +38,7 @@ pub struct Eskf3Core {
     covariance: [f32; EKF3_COV_LEN],
     lane: LaneHealth,
     extended_enabled: bool,
+    last_airspeed_mps: Option<f32>,
 }
 
 impl Eskf3Core {
@@ -59,6 +60,7 @@ impl Eskf3Core {
                 ..LaneHealth::default()
             },
             extended_enabled: true,
+            last_airspeed_mps: None,
         }
     }
 
@@ -181,6 +183,7 @@ impl Eskf3Core {
                 nis: self.lane.innovation_ratio,
             }
         } else {
+            self.last_airspeed_mps = Some(airspeed_mps);
             FusionStatus::Accepted {
                 nis: self.lane.innovation_ratio,
             }
@@ -276,12 +279,11 @@ impl Eskf3Core {
     pub fn vehicle_state(&self) -> VehicleState {
         let mut state = self.base.vehicle_state();
         state.active_ekf_lane = self.lane.lane_id;
-        if self.extended_enabled {
-            state.airspeed_mps = Some(sqrtf(
-                self.extended.wind_ne_mps[0] * self.extended.wind_ne_mps[0]
-                    + self.extended.wind_ne_mps[1] * self.extended.wind_ne_mps[1],
-            ));
-        }
+        state.airspeed_mps = if self.extended_enabled {
+            self.last_airspeed_mps
+        } else {
+            None
+        };
         state
     }
 }
@@ -371,6 +373,16 @@ mod tests {
         assert!(ekf.fuse_airspeed(5.0, [1.0, 0.0], 1.0).is_accepted());
         assert!(ekf.extended_state().terrain_height_m > 0.0);
         assert!(ekf.covariance_diag()[EKF3_IDX_TERRAIN] > 0.0);
+    }
+
+    #[test]
+    fn vehicle_state_keeps_airspeed_unknown_until_fused() {
+        let mut ekf = Eskf3Core::new(EskfConfig::default());
+        assert_eq!(ekf.vehicle_state().airspeed_mps, None);
+        assert!(ekf.fuse_airspeed(8.0, [1.0, 0.0], 1.0).is_accepted());
+        assert_eq!(ekf.vehicle_state().airspeed_mps, Some(8.0));
+        ekf.reset();
+        assert_eq!(ekf.vehicle_state().airspeed_mps, None);
     }
 
     #[test]
