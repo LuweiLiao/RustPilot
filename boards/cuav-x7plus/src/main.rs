@@ -15,6 +15,8 @@
 
 #[cfg(not(feature = "renode-sim"))]
 mod am32_esc;
+#[cfg(not(feature = "renode-sim"))]
+mod blheli_4way;
 mod dshot_dma;
 #[allow(dead_code)]
 mod fram;
@@ -247,6 +249,11 @@ static MAG_CAL_CMD_SIGNAL: Signal<CriticalSectionRawMutex, MagCalCmd> = Signal::
 static AM32_PARAM_SIGNAL: Signal<CriticalSectionRawMutex, am32_esc::Am32ParamJob> = Signal::new();
 #[cfg(not(feature = "renode-sim"))]
 static AM32_PARAM_BUSY: AtomicBool = AtomicBool::new(false);
+#[cfg(not(feature = "renode-sim"))]
+static USB_4WAY_MUTE_MAVLINK: AtomicBool = AtomicBool::new(false);
+#[cfg(not(feature = "renode-sim"))]
+static USB_4WAY_SESSION: Mutex<CriticalSectionRawMutex, blheli_4way::BlHeli4WaySession> =
+    Mutex::new(blheli_4way::BlHeli4WaySession::new());
 
 /// GCS 侧航点镜像与上传事务状态（支持完整 MISSION_COUNT / REQUEST_INT / ITEM_INT 握手）
 struct GcsMissionState {
@@ -1760,6 +1767,11 @@ async fn usb_mavlink_task(
                     }
                 }
 
+                #[cfg(not(feature = "renode-sim"))]
+                if USB_4WAY_MUTE_MAVLINK.load(Ordering::Acquire) {
+                    continue;
+                }
+
                 let snap = rt_loop::read_snapshot();
                 let pwr = power_adc::read_power_readings();
                 let hw = read_hw_summary();
@@ -2606,6 +2618,32 @@ async fn usb_mavlink_task(
                         USB_RX_BYTES.fetch_add(n as u32, Ordering::Relaxed);
 
                         for &b in &rx_buf[..n] {
+                            #[cfg(not(feature = "renode-sim"))]
+                            {
+                                let mut fw = USB_4WAY_SESSION.lock().await;
+                                if fw.is_fourway_active() || acc_len == 0 {
+                                    let was_muted = fw.is_muting_mavlink();
+                                    let consumed = fw
+                                        .feed_byte(b, |reply| {
+                                            if !was_muted {
+                                                // 清空此前积压的 MAVLink 回复帧，确保首包 MSP $M> 纯净
+                                                while MAV_REPLY_CH.try_receive().is_ok() {}
+                                            }
+                                            USB_4WAY_MUTE_MAVLINK.store(true, Ordering::Release);
+                                            let mut frame = [0u8; 280];
+                                            let rlen = reply.len().min(frame.len());
+                                            frame[..rlen].copy_from_slice(&reply[..rlen]);
+                                            push_reply(frame, rlen);
+                                        })
+                                        .await;
+                                    USB_4WAY_MUTE_MAVLINK
+                                        .store(fw.is_muting_mavlink(), Ordering::Release);
+                                    if consumed {
+                                        acc_len = 0;
+                                        continue;
+                                    }
+                                }
+                            }
                             if acc_len == 0
                                 && b != rp_ap_compat::MAVLINK_V2_STX
                                 && b != MAVLINK_V1_STX
@@ -2679,6 +2717,11 @@ async fn usb_mavlink_task(
         };
 
         select(tx_fut, rx_fut).await;
+        #[cfg(not(feature = "renode-sim"))]
+        {
+            USB_4WAY_MUTE_MAVLINK.store(false, Ordering::Release);
+            USB_4WAY_SESSION.lock().await.abort_if_active().await;
+        }
         rt_loop::set_usb_connected_hint(false);
     }
 }

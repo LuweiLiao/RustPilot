@@ -50,13 +50,20 @@ const DWT_LAR_ADDR: usize = 0xE000_1FB0;
 const DWT_LAR_UNLOCK_KEY: u32 = 0xC5AC_CE55;
 
 /// BLHeli / AM32 Bootloader 协议常量（对齐 `AP_BLHeli/blheli_4way_protocol.h`）。
-const BR_SUCCESS: u8 = 0x30;
+pub(crate) const BR_SUCCESS: u8 = 0x30;
+pub(crate) const BR_ERROR_VERIFY: u8 = 0xC0;
+pub(crate) const BR_ERROR_COMMAND: u8 = 0xC1;
 const CMD_RUN: u8 = 0x00;
 const CMD_PROG_FLASH: u8 = 0x01;
 const CMD_ERASE_FLASH: u8 = 0x02;
 const CMD_READ_FLASH_SIL: u8 = 0x03;
+const CMD_VERIFY_FLASH_ARM: u8 = 0x04;
+const CMD_KEEP_ALIVE: u8 = 0xFD;
 const CMD_SET_BUFFER: u8 = 0xFE;
 const CMD_SET_ADDRESS: u8 = 0xFF;
+
+/// 单次 4-Way / Bootloader 读写最大数据块长度（256 字节，BLHeliSuite32 常用整页读）。
+pub(crate) const MAX_BL_CHUNK: usize = 256;
 
 /// AM32 / BLHeli Bootloader 21 字节握手序列（已内置尾部 CRC16 `0xF4, 0x7D`）。
 const BOOT_INIT: [u8; 21] = [
@@ -78,21 +85,30 @@ pub enum Am32ParamJob {
 }
 
 /// 单个电调引脚保存的原始 GPIO 配置（用于在退出直连模式后无损恢复 `TIM5` AF2 输出）。
-#[derive(Copy, Clone)]
-struct SavedPinConfig {
+#[derive(Copy, Clone, Default)]
+pub(crate) struct SavedPinConfig {
     moder: u32,
     otyper: u32,
     ospeedr: u32,
     pupdr: u32,
 }
 
+impl SavedPinConfig {
+    pub(crate) const ZERO: Self = Self {
+        moder: 0,
+        otyper: 0,
+        ospeedr: 0,
+        pupdr: 0,
+    };
+}
+
 #[derive(Copy, Clone)]
-struct MotorPin {
+pub(crate) struct MotorPin {
     is_port_i: bool,
     pin: usize,
 }
 
-const MOTOR_PINS: [MotorPin; 4] = [
+pub(crate) const MOTOR_PINS: [MotorPin; 4] = [
     MotorPin { is_port_i: false, pin: 10 }, // M1 = PH10
     MotorPin { is_port_i: false, pin: 11 }, // M2 = PH11
     MotorPin { is_port_i: false, pin: 12 }, // M3 = PH12
@@ -100,7 +116,7 @@ const MOTOR_PINS: [MotorPin; 4] = [
 ];
 
 #[inline(always)]
-fn enable_dwt_cyccnt() {
+pub(crate) fn enable_dwt_cyccnt() {
     unsafe {
         let demcr = DEMCR_ADDR as *mut u32;
         core::ptr::write_volatile(demcr, core::ptr::read_volatile(demcr) | (1 << 24));
@@ -132,7 +148,7 @@ fn gpio_port(pin: MotorPin) -> pac::gpio::Gpio {
     }
 }
 
-fn save_all_pins() -> [SavedPinConfig; 4] {
+pub(crate) fn save_all_pins() -> [SavedPinConfig; 4] {
     let mut saved = [SavedPinConfig {
         moder: 0,
         otyper: 0,
@@ -152,7 +168,7 @@ fn save_all_pins() -> [SavedPinConfig; 4] {
     saved
 }
 
-fn restore_all_pins(saved: &[SavedPinConfig; 4]) {
+pub(crate) fn restore_all_pins(saved: &[SavedPinConfig; 4]) {
     for (idx, &mp) in MOTOR_PINS.iter().enumerate() {
         let g = gpio_port(mp);
         let shift2 = mp.pin * 2;
@@ -181,7 +197,7 @@ fn pin_set_level(mp: MotorPin, high: bool) {
 }
 
 #[inline(always)]
-fn pin_mode_output(mp: MotorPin, initial_high: bool) {
+pub(crate) fn pin_mode_output(mp: MotorPin, initial_high: bool) {
     let g = gpio_port(mp);
     pin_set_level(mp, initial_high);
     g.otyper()
@@ -381,8 +397,28 @@ fn probe_rx_edges(mp: MotorPin, bit_cycles: u32) -> (u16, u32) {
     })
 }
 
-/// 尝试与单颗 AM32 Bootloader 握手（TX + RX 原子完成，零抢占空窗），成功返回 8 字节 `BootInfo`。
-fn bl_connect(mp: MotorPin, bit_cycles: u32) -> Result<[u8; 8], (&'static str, usize, [u8; 4])> {
+/// 实测 DWT CYCCNT 主频并返回精确 19200 bps 比特周期数。
+pub(crate) async fn calibrate_bit_cycles() -> (u32, u32) {
+    enable_dwt_cyccnt();
+    let t0_us = Instant::now().as_micros();
+    let c0 = cyccnt();
+    Timer::after_millis(10).await;
+    let dc = cyccnt().wrapping_sub(c0);
+    let dt_us = Instant::now().as_micros().saturating_sub(t0_us).max(1);
+    let cpu_mhz = ((dc as u64) / dt_us) as u32;
+    let bit_cycles = if (100..=600).contains(&cpu_mhz) {
+        ((dc as u64) * 1_000_000 / (dt_us * 19_200)) as u32
+    } else {
+        BIT_CYCLES
+    };
+    (cpu_mhz, bit_cycles)
+}
+
+/// 尝试与单颗 AM32/BLHeli_32 Bootloader 握手（TX + RX 原子完成，零抢占空窗），成功返回 8 字节 `BootInfo`。
+pub(crate) fn bl_connect(
+    mp: MotorPin,
+    bit_cycles: u32,
+) -> Result<[u8; 8], (&'static str, usize, [u8; 4])> {
     let mut reply = [0u8; 9];
     let n = cortex_m::interrupt::free(|_| {
         sw_tx_bytes_raw_noirq(mp, &BOOT_INIT, bit_cycles);
@@ -413,25 +449,26 @@ fn bl_set_address(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
     n == 1 && ack[0] == BR_SUCCESS
 }
 
-fn bl_read_flash_slice(
+pub(crate) fn bl_read_flash_slice(
     mp: MotorPin,
     addr: u16,
     out: &mut [u8],
     bit_cycles: u32,
 ) -> Result<(), (&'static str, usize, u8)> {
     let len = out.len();
-    if len == 0 || len > AM32_EEPROM_LEN {
+    if len == 0 || len > MAX_BL_CHUNK {
         return Err(("bad_len", len, 0));
     }
     if !bl_set_address(mp, addr, bit_cycles) {
         return Err(("set_addr", 0, 0));
     }
-    let cmd = [CMD_READ_FLASH_SIL, len as u8];
-    let mut raw = [0u8; AM32_EEPROM_LEN + 3];
+    let len_byte = if len == 256 { 0u8 } else { len as u8 };
+    let cmd = [CMD_READ_FLASH_SIL, len_byte];
+    let mut raw = [0u8; MAX_BL_CHUNK + 3];
     let want = len + 3;
     let n = cortex_m::interrupt::free(|_| {
         sw_tx_with_crc_noirq(mp, &cmd, bit_cycles);
-        sw_rx_bytes_noirq(mp, &mut raw[..want], 80, bit_cycles)
+        sw_rx_bytes_noirq(mp, &mut raw[..want], 120, bit_cycles)
     });
     if n != want {
         return Err(("rx_len", n, raw[0]));
@@ -457,21 +494,12 @@ fn bl_read_flash(
     bl_read_flash_slice(mp, addr, out, bit_cycles)
 }
 
-fn bl_write_flash(
-    mp: MotorPin,
-    addr: u16,
-    data: &[u8; AM32_EEPROM_LEN],
-    bit_cycles: u32,
-) -> bool {
-    if !bl_set_address(mp, addr, bit_cycles) {
+fn bl_send_set_buffer(mp: MotorPin, data: &[u8], bit_cycles: u32) -> bool {
+    let len = data.len();
+    if len == 0 || len > MAX_BL_CHUNK {
         return false;
     }
-    let set_buf = [
-        CMD_SET_BUFFER,
-        0x00,
-        (AM32_EEPROM_LEN >> 8) as u8,
-        (AM32_EEPROM_LEN & 0xFF) as u8,
-    ];
+    let set_buf = [CMD_SET_BUFFER, 0x00, (len >> 8) as u8, (len & 0xFF) as u8];
     let mut ack = [0u8; 1];
     let n_sb = cortex_m::interrupt::free(|_| {
         sw_tx_with_crc_noirq(mp, &set_buf, bit_cycles);
@@ -485,11 +513,23 @@ fn bl_write_flash(
         sw_tx_with_crc_noirq(mp, data, bit_cycles);
         sw_rx_bytes_noirq(mp, &mut ack, 80, bit_cycles)
     });
-    if n_data != 1 || ack[0] != BR_SUCCESS {
+    n_data == 1 && ack[0] == BR_SUCCESS
+}
+
+pub(crate) fn bl_write_flash_slice(
+    mp: MotorPin,
+    addr: u16,
+    data: &[u8],
+    bit_cycles: u32,
+) -> bool {
+    if !bl_set_address(mp, addr, bit_cycles) {
         return false;
     }
-
+    if !bl_send_set_buffer(mp, data, bit_cycles) {
+        return false;
+    }
     let prog = [CMD_PROG_FLASH, 0x01];
+    let mut ack = [0u8; 1];
     let n_prog = cortex_m::interrupt::free(|_| {
         sw_tx_with_crc_noirq(mp, &prog, bit_cycles);
         sw_rx_bytes_noirq(mp, &mut ack, 500, bit_cycles)
@@ -497,7 +537,52 @@ fn bl_write_flash(
     n_prog == 1 && ack[0] == BR_SUCCESS
 }
 
-fn bl_erase_page(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
+/// 校验 ARM Bootloader 指定地址数据块，返回底层 Bootloader ACK（`BR_SUCCESS` / `BR_ERROR_VERIFY`）。
+pub(crate) fn bl_verify_flash_slice(
+    mp: MotorPin,
+    addr: u16,
+    data: &[u8],
+    bit_cycles: u32,
+) -> Option<u8> {
+    if !bl_set_address(mp, addr, bit_cycles) {
+        return None;
+    }
+    if !bl_send_set_buffer(mp, data, bit_cycles) {
+        return None;
+    }
+    let cmd = [CMD_VERIFY_FLASH_ARM, 0x01];
+    let mut ack = [0u8; 1];
+    let n = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &cmd, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut ack, 80, bit_cycles)
+    });
+    if n == 1 {
+        Some(ack[0])
+    } else {
+        None
+    }
+}
+
+pub(crate) fn bl_keep_alive(mp: MotorPin, bit_cycles: u32) -> bool {
+    let cmd = [CMD_KEEP_ALIVE, 0x00];
+    let mut ack = [0u8; 1];
+    let n = cortex_m::interrupt::free(|_| {
+        sw_tx_with_crc_noirq(mp, &cmd, bit_cycles);
+        sw_rx_bytes_noirq(mp, &mut ack, 40, bit_cycles)
+    });
+    n == 1 && (ack[0] == BR_ERROR_COMMAND || ack[0] == BR_SUCCESS)
+}
+
+fn bl_write_flash(
+    mp: MotorPin,
+    addr: u16,
+    data: &[u8; AM32_EEPROM_LEN],
+    bit_cycles: u32,
+) -> bool {
+    bl_write_flash_slice(mp, addr, data, bit_cycles)
+}
+
+pub(crate) fn bl_erase_page(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
     if !bl_set_address(mp, addr, bit_cycles) {
         return false;
     }
@@ -510,7 +595,7 @@ fn bl_erase_page(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
     n == 1 && ack[0] == BR_SUCCESS
 }
 
-fn bl_exit_bootloader(mp: MotorPin, bit_cycles: u32) {
+pub(crate) fn bl_exit_bootloader(mp: MotorPin, bit_cycles: u32) {
     let run = [CMD_RUN, 0x00];
     cortex_m::interrupt::free(|_| {
         sw_tx_with_crc_noirq(mp, &run, bit_cycles);
