@@ -84,9 +84,9 @@ mod hw {
     const DWT_LAR_UNLOCK_KEY: u32 = 0xC5AC_CE55;
 
     /// BLHeli / AM32 Bootloader 协议常量（对齐 `AP_BLHeli/blheli_4way_protocol.h`）。
-    pub(crate) const BR_SUCCESS: u8 = 0x30;
-    pub(crate) const BR_ERROR_VERIFY: u8 = 0xC0;
-    pub(crate) const BR_ERROR_COMMAND: u8 = 0xC1;
+    pub const BR_SUCCESS: u8 = 0x30;
+    pub const BR_ERROR_VERIFY: u8 = 0xC0;
+    pub const BR_ERROR_COMMAND: u8 = 0xC1;
     const CMD_RUN: u8 = 0x00;
     const CMD_PROG_FLASH: u8 = 0x01;
     const CMD_ERASE_FLASH: u8 = 0x02;
@@ -97,7 +97,7 @@ mod hw {
     const CMD_SET_ADDRESS: u8 = 0xFF;
 
     /// 单次 4-Way / Bootloader 读写最大数据块长度（256 字节，BLHeliSuite32 常用整页读）。
-    pub(crate) const MAX_BL_CHUNK: usize = 256;
+    pub const MAX_BL_CHUNK: usize = 256;
 
     /// AM32 / BLHeli Bootloader 21 字节握手序列（已内置尾部 CRC16 `0xF4, 0x7D`）。
     const BOOT_INIT: [u8; 21] = [
@@ -119,8 +119,8 @@ mod hw {
     }
 
     /// 单个电调引脚保存的原始 GPIO 配置（用于在退出直连模式后无损恢复 `TIM5` AF2 输出）。
-    #[derive(Copy, Clone, Default)]
-    pub(crate) struct SavedPinConfig {
+    #[derive(Copy, Clone, Debug, Default)]
+    pub struct SavedPinConfig {
         moder: u32,
         otyper: u32,
         ospeedr: u32,
@@ -128,7 +128,7 @@ mod hw {
     }
 
     impl SavedPinConfig {
-        pub(crate) const ZERO: Self = Self {
+        pub const ZERO: Self = Self {
             moder: 0,
             otyper: 0,
             ospeedr: 0,
@@ -136,13 +136,13 @@ mod hw {
         };
     }
 
-    #[derive(Copy, Clone)]
-    pub(crate) struct MotorPin {
+    #[derive(Copy, Clone, Debug)]
+    pub struct MotorPin {
         is_port_i: bool,
         pin: usize,
     }
 
-    pub(crate) const MOTOR_PINS: [MotorPin; 4] = [
+    pub const MOTOR_PINS: [MotorPin; 4] = [
         MotorPin {
             is_port_i: false,
             pin: 10,
@@ -162,7 +162,7 @@ mod hw {
     ];
 
     #[inline(always)]
-    pub(crate) fn enable_dwt_cyccnt() {
+    pub fn enable_dwt_cyccnt() {
         unsafe {
             let demcr = DEMCR_ADDR as *mut u32;
             core::ptr::write_volatile(demcr, core::ptr::read_volatile(demcr) | (1 << 24));
@@ -194,7 +194,7 @@ mod hw {
         }
     }
 
-    pub(crate) fn save_all_pins() -> [SavedPinConfig; 4] {
+    pub fn save_all_pins() -> [SavedPinConfig; 4] {
         let mut saved = [SavedPinConfig {
             moder: 0,
             otyper: 0,
@@ -214,7 +214,7 @@ mod hw {
         saved
     }
 
-    pub(crate) fn restore_all_pins(saved: &[SavedPinConfig; 4]) {
+    pub fn restore_all_pins(saved: &[SavedPinConfig; 4]) {
         for (idx, &mp) in MOTOR_PINS.iter().enumerate() {
             let g = gpio_port(mp);
             let shift2 = mp.pin * 2;
@@ -243,7 +243,7 @@ mod hw {
     }
 
     #[inline(always)]
-    pub(crate) fn pin_mode_output(mp: MotorPin, initial_high: bool) {
+    pub fn pin_mode_output(mp: MotorPin, initial_high: bool) {
         let g = gpio_port(mp);
         pin_set_level(mp, initial_high);
         g.otyper()
@@ -449,7 +449,7 @@ mod hw {
     }
 
     /// 实测 DWT CYCCNT 主频并返回精确 19200 bps 比特周期数。
-    pub(crate) async fn calibrate_bit_cycles() -> (u32, u32) {
+    pub async fn calibrate_bit_cycles() -> (u32, u32) {
         enable_dwt_cyccnt();
         let t0_us = Instant::now().as_micros();
         let c0 = cyccnt();
@@ -466,7 +466,7 @@ mod hw {
     }
 
     /// 尝试与单颗 AM32/BLHeli_32 Bootloader 握手（TX + RX 原子完成，零抢占空窗），成功返回 8 字节 `BootInfo`。
-    pub(crate) fn bl_connect(
+    pub fn bl_connect(
         mp: MotorPin,
         bit_cycles: u32,
     ) -> Result<[u8; 8], (&'static str, usize, [u8; 4])> {
@@ -505,7 +505,7 @@ mod hw {
         n == 1 && ack[0] == BR_SUCCESS
     }
 
-    pub(crate) fn bl_read_flash_slice(
+    pub fn bl_read_flash_slice(
         mp: MotorPin,
         addr: u16,
         out: &mut [u8],
@@ -572,7 +572,7 @@ mod hw {
         n_data == 1 && ack[0] == BR_SUCCESS
     }
 
-    pub(crate) fn bl_write_flash_slice(
+    pub fn bl_write_flash_slice(
         mp: MotorPin,
         addr: u16,
         data: &[u8],
@@ -594,7 +594,7 @@ mod hw {
     }
 
     /// 校验 ARM Bootloader 指定地址数据块，返回底层 Bootloader ACK（`BR_SUCCESS` / `BR_ERROR_VERIFY`）。
-    pub(crate) fn bl_verify_flash_slice(
+    pub fn bl_verify_flash_slice(
         mp: MotorPin,
         addr: u16,
         data: &[u8],
@@ -619,7 +619,7 @@ mod hw {
         }
     }
 
-    pub(crate) fn bl_keep_alive(mp: MotorPin, bit_cycles: u32) -> bool {
+    pub fn bl_keep_alive(mp: MotorPin, bit_cycles: u32) -> bool {
         let cmd = [CMD_KEEP_ALIVE, 0x00];
         let mut ack = [0u8; 1];
         let n = cortex_m::interrupt::free(|_| {
@@ -638,7 +638,7 @@ mod hw {
         bl_write_flash_slice(mp, addr, data, bit_cycles)
     }
 
-    pub(crate) fn bl_erase_page(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
+    pub fn bl_erase_page(mp: MotorPin, addr: u16, bit_cycles: u32) -> bool {
         if !bl_set_address(mp, addr, bit_cycles) {
             return false;
         }
@@ -651,7 +651,7 @@ mod hw {
         n == 1 && ack[0] == BR_SUCCESS
     }
 
-    pub(crate) fn bl_exit_bootloader(mp: MotorPin, bit_cycles: u32) {
+    pub fn bl_exit_bootloader(mp: MotorPin, bit_cycles: u32) {
         let run = [CMD_RUN, 0x00];
         cortex_m::interrupt::free(|_| {
             sw_tx_with_crc_noirq(mp, &run, bit_cycles);
