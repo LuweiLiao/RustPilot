@@ -3675,6 +3675,7 @@ async fn usb_secondary_console_task(
 #[cfg(feature = "renode-sim")]
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    rt_loop::reset_runtime_slots();
     // 1. 设置 VTOR = 0x08020000（与真机完全共享 memory.x）并初始化 HSI 64 MHz 时钟树
     unsafe {
         cortex_m::register::basepri::write(0);
@@ -3863,6 +3864,7 @@ async fn main(spawner: Spawner) {
 #[cfg(not(feature = "renode-sim"))]
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    rt_loop::reset_runtime_slots();
     // 1. 清理 Bootloader 遗留态 + 开启 Cortex-M7 L1 I-Cache
     unsafe {
         cortex_m::interrupt::disable();

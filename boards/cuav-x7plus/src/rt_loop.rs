@@ -225,6 +225,13 @@ static mut AXI_SPI_DMA_SLOT: MaybeUninit<AxiSpiDmaBuf> = MaybeUninit::uninit();
 static P1_DTCM_TAKEN: AtomicBool = AtomicBool::new(false);
 static P2_DTCM_TAKEN: AtomicBool = AtomicBool::new(false);
 
+/// CUAV Bootloader 跳转应用时不会清空 DTCM。每次应用入口都显式重置单例门禁，
+/// 防止上一次看门狗或调试复位留下的标志触发硬件启动断言。
+pub fn reset_runtime_slots() {
+    P1_DTCM_TAKEN.store(false, Ordering::Release);
+    P2_DTCM_TAKEN.store(false, Ordering::Release);
+}
+
 fn init_p1_dtcm(initial: P1DtcmState) -> &'static mut P1DtcmState {
     assert!(!P1_DTCM_TAKEN.swap(true, Ordering::AcqRel));
     // Safety: 仅由单例 P1 任务执行一次，且此前无任何引用指向 P1_DTCM_SLOT。
