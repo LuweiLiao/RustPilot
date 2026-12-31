@@ -16,9 +16,9 @@ pub mod dataflash;
 pub mod mavftp;
 pub mod mavlink_ardupilot;
 pub mod mavlink_common;
-pub mod mavlink_services;
 pub mod mavlink_ext;
 pub mod mavlink_gcs;
+pub mod mavlink_services;
 pub mod osd;
 pub mod telemetry;
 
@@ -79,25 +79,24 @@ pub use mavlink_gcs::{
 };
 
 pub use mavlink_common::{
-    decode_command_int, decode_common_inbound, decode_mission_item_legacy,
-    decode_mission_request, decode_mission_set_current, decode_set_attitude_target,
-    decode_set_position_target_global_int, decode_set_position_target_local_ned,
-    CommandInt, CommonInbound, MissionItemLegacy, MissionRequest, MissionSetCurrent,
-    SetAttitudeTarget, SetPositionTargetGlobalInt, SetPositionTargetLocalNed, CRC_EXTRA_COMMAND_INT,
-    CRC_EXTRA_MISSION_ITEM, CRC_EXTRA_MISSION_REQUEST, CRC_EXTRA_MISSION_SET_CURRENT,
-    CRC_EXTRA_SET_ATTITUDE_TARGET, CRC_EXTRA_SET_POSITION_TARGET_GLOBAL_INT,
-    CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED, MSG_ID_COMMAND_INT, MSG_ID_MISSION_ITEM,
-    MSG_ID_MISSION_REQUEST, MSG_ID_MISSION_SET_CURRENT, MSG_ID_SET_ATTITUDE_TARGET,
-    MSG_ID_SET_POSITION_TARGET_GLOBAL_INT, MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
+    decode_command_int, decode_common_inbound, decode_mission_item_legacy, decode_mission_request,
+    decode_mission_set_current, decode_set_attitude_target, decode_set_position_target_global_int,
+    decode_set_position_target_local_ned, CommandInt, CommonInbound, MissionItemLegacy,
+    MissionRequest, MissionSetCurrent, SetAttitudeTarget, SetPositionTargetGlobalInt,
+    SetPositionTargetLocalNed, CRC_EXTRA_COMMAND_INT, CRC_EXTRA_MISSION_ITEM,
+    CRC_EXTRA_MISSION_REQUEST, CRC_EXTRA_MISSION_SET_CURRENT, CRC_EXTRA_SET_ATTITUDE_TARGET,
+    CRC_EXTRA_SET_POSITION_TARGET_GLOBAL_INT, CRC_EXTRA_SET_POSITION_TARGET_LOCAL_NED,
+    MSG_ID_COMMAND_INT, MSG_ID_MISSION_ITEM, MSG_ID_MISSION_REQUEST, MSG_ID_MISSION_SET_CURRENT,
+    MSG_ID_SET_ATTITUDE_TARGET, MSG_ID_SET_POSITION_TARGET_GLOBAL_INT,
+    MSG_ID_SET_POSITION_TARGET_LOCAL_NED,
 };
 pub use mavlink_services::{
     decode_adsb_vehicle, decode_distance_sensor, decode_landing_target, decode_obstacle_distance,
-    decode_service_inbound, decode_terrain_data, DistanceSensorMsg, LandingTargetMsg,
-    AdsbVehicleMsg, ObstacleDistanceMsg, ServiceInbound, TerrainDataMsg, CRC_EXTRA_ADSB_VEHICLE,
-    CRC_EXTRA_DISTANCE_SENSOR,
-    CRC_EXTRA_LANDING_TARGET, CRC_EXTRA_OBSTACLE_DISTANCE, CRC_EXTRA_TERRAIN_DATA,
-    MSG_ID_ADSB_VEHICLE, MSG_ID_DISTANCE_SENSOR, MSG_ID_LANDING_TARGET, MSG_ID_OBSTACLE_DISTANCE,
-    MSG_ID_TERRAIN_DATA,
+    decode_service_inbound, decode_terrain_data, AdsbVehicleMsg, DistanceSensorMsg,
+    LandingTargetMsg, ObstacleDistanceMsg, ServiceInbound, TerrainDataMsg, CRC_EXTRA_ADSB_VEHICLE,
+    CRC_EXTRA_DISTANCE_SENSOR, CRC_EXTRA_LANDING_TARGET, CRC_EXTRA_OBSTACLE_DISTANCE,
+    CRC_EXTRA_TERRAIN_DATA, MSG_ID_ADSB_VEHICLE, MSG_ID_DISTANCE_SENSOR, MSG_ID_LANDING_TARGET,
+    MSG_ID_OBSTACLE_DISTANCE, MSG_ID_TERRAIN_DATA,
 };
 
 pub use osd::{
@@ -130,8 +129,8 @@ pub use mavlink_ext::{
     MAV_SYS_STATUS_SENSOR_ANGULAR_RATE_CONTROL, MAV_SYS_STATUS_SENSOR_ATTITUDE_STABILIZATION,
     MAV_SYS_STATUS_SENSOR_BATTERY, MAV_SYS_STATUS_SENSOR_GPS, MAV_SYS_STATUS_SENSOR_LOGGING,
     MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS, MAV_SYS_STATUS_SENSOR_RC_RECEIVER,
-    MAV_SYS_STATUS_SENSOR_YAW_POSITION, MSG_ID_COMMAND_ACK,
-    MSG_ID_COMMAND_LONG, MSG_ID_FILE_TRANSFER_PROTOCOL, MSG_ID_SCALED_IMU, MSG_ID_SCALED_PRESSURE,
+    MAV_SYS_STATUS_SENSOR_YAW_POSITION, MSG_ID_COMMAND_ACK, MSG_ID_COMMAND_LONG,
+    MSG_ID_FILE_TRANSFER_PROTOCOL, MSG_ID_SCALED_IMU, MSG_ID_SCALED_PRESSURE,
     MSG_ID_SERVO_OUTPUT_RAW, MSG_ID_STATUSTEXT, MSG_ID_SYS_STATUS,
 };
 
@@ -311,7 +310,16 @@ pub fn encode_param_value(
     out: &mut [u8],
 ) -> Option<usize> {
     let (meta, ap_val) = params.get_ap_by_index(index)?;
-    encode_param_value_raw(sys_id, comp_id, seq, meta, ap_val, CoreParams::param_count(), index, out)
+    encode_param_value_raw(
+        sys_id,
+        comp_id,
+        seq,
+        meta,
+        ap_val,
+        CoreParams::param_count(),
+        index,
+        out,
+    )
 }
 
 /// 编码任意参数目录条目。
