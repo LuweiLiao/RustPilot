@@ -23,8 +23,8 @@ use crate::mission::{
     MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_CMD_NAV_TAKEOFF, MAV_CMD_NAV_WAYPOINT,
 };
 use crate::nav::{
-    L1Controller, LandingDetector, MulticopterNavController, TecsController, VtolPhase,
-    VtolTransitionManager,
+    FixedWingLandingController, FixedWingLandingPhase, L1Controller, LandingDetector,
+    MulticopterNavController, TecsController, VtolPhase, VtolTransitionManager,
 };
 use crate::parachute::{ParachuteController, ParachuteInputs};
 use crate::precision_land::{LandingTargetObservation, PrecisionLandingController};
@@ -62,6 +62,7 @@ pub struct FlightModeManager {
     pub landing_detector: LandingDetector,
     pub l1: L1Controller,
     pub tecs: TecsController,
+    pub fixed_wing_landing: FixedWingLandingController,
     pub vtol: VtolTransitionManager,
     pub smart_rtl_path: SmartRtlPath<128>,
     pub brake: BrakeController,
@@ -126,6 +127,7 @@ impl FlightModeManager {
             landing_detector: LandingDetector::default(),
             l1: L1Controller::default(),
             tecs: TecsController::default(),
+            fixed_wing_landing: FixedWingLandingController::default(),
             vtol: VtolTransitionManager::default(),
             smart_rtl_path: SmartRtlPath::default(),
             brake: BrakeController::default(),
@@ -334,6 +336,9 @@ impl FlightModeManager {
         self.mission_prev_ne = [state.pos_ned.x(), state.pos_ned.y()];
         self.loiter_timer_s = 0.0;
         self.landing_detector.reset();
+        if matches!(new_mode, FlightMode::Land | FlightMode::Rtl | FlightMode::QRtl) {
+            self.fixed_wing_landing.reset();
+        }
 
         match new_mode {
             FlightMode::Rtl | FlightMode::QRtl => {
@@ -1200,29 +1205,51 @@ impl FlightModeManager {
         if vehicle_class == VehicleClass::FixedWing {
             // 固定翼进近滑降
             let cur_alt = -state.pos_ned.z();
+            let runway_distance = horiz_dist(
+                [state.pos_ned.x(), state.pos_ned.y()],
+                self.target_pos_ne,
+            );
+            let landing = self.fixed_wing_landing.update(
+                dt,
+                cur_alt,
+                effective_airspeed(state),
+                runway_distance,
+            );
             let bearing = heading_ne_to_bearing_rad(self.target_heading_ne);
             let roll = self
                 .l1
                 .update_heading_hold(bearing, [state.vel_ned.x(), state.vel_ned.y()]);
             let tecs = self.tecs.update(
                 dt,
-                0.0,
-                self.tecs.config.min_airspeed_mps * 1.15,
+                landing.target_altitude_m,
+                landing.target_airspeed_mps,
                 cur_alt,
                 -state.vel_ned.z(),
                 effective_airspeed(state),
+            );
+            let flare = matches!(
+                landing.phase,
+                FixedWingLandingPhase::Flare
+                    | FixedWingLandingPhase::Rollout
+                    | FixedWingLandingPhase::Complete
             );
             return AttitudeRateSetpoint {
                 target_att: quat_from_heading_and_bank_pitch(
                     self.target_heading_ne,
                     roll,
-                    tecs.pitch_rad,
+                    if flare { landing.pitch_rad } else { tecs.pitch_rad },
                 ),
                 target_rate_ff: [0.0; 3],
                 attitude_mode: AttitudeControlMode::TiltPrioritizedSo3,
                 yaw_weight: 1.0,
                 collective_thrust: 0.0,
-                forward_thrust: if cur_alt < 1.5 { 0.0 } else { tecs.throttle },
+                forward_thrust: if landing.complete || cur_alt < 1.0 {
+                    0.0
+                } else if flare {
+                    landing.throttle.min(tecs.throttle)
+                } else {
+                    tecs.throttle
+                },
                 force_body_ff: [0.0; 3],
                 tilt_angle_rad: 0.0,
             };
