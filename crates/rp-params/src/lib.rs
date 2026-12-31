@@ -390,9 +390,24 @@ pub struct CoreParams {
     pub serial4_protocol: i8,
     pub serial5_protocol: i8,
     pub osd_type: u8,
+    /// Auxiliary switch options for RC5..RC8 (ArduPilot RCx_OPTION values).
+    pub rc5_option: u16,
+    pub rc6_option: u16,
+    pub rc7_option: u16,
+    pub rc8_option: u16,
 }
 
+pub const RC_OPTION_DO_NOTHING: u16 = 0;
+pub const RC_OPTION_MOTOR_ESTOP: u16 = 31;
+pub const RC_OPTION_MOTOR_INTERLOCK: u16 = 32;
+pub const RC_OPTION_ARM_DISARM: u16 = 41;
+pub const RC_OPTION_ARM_DISARM_AIRMODE: u16 = 153;
+
 impl CoreParams {
+    pub const fn rc_aux_option(&self, channel: usize) -> u16 {
+        match channel { 5 => self.rc5_option, 6 => self.rc6_option, 7 => self.rc7_option, 8 => self.rc8_option, _ => RC_OPTION_DO_NOTHING }
+    }
+
     /// 编译期常量默认构造（供嵌入式固件 `static SHARED_PARAMS: Mutex<..., CoreParams>` 零开销静态初始化）
     pub const fn const_default() -> Self {
         Self {
@@ -489,9 +504,9 @@ impl CoreParams {
             batt_amp_pervlt: 24.0,
             batt_amp_offset: 0.0,
             // 83..86 Safety Switch / Buzzer / DShot Motor Output
-            brd_safety_deflt: false,
+            brd_safety_deflt: true,
             ntf_buzz_types: 1,
-            mot_pwm_type: 0,
+            mot_pwm_type: 6,
             // 86..108 System/Board ID, Sensor 24-bit DEVID/HWID & 4kHz Inner-Loop Tuning
             sysid_thismav: 1,
             sysid_mygcs: 255,
@@ -579,6 +594,10 @@ impl CoreParams {
             serial4_protocol: 33,
             serial5_protocol: 23,
             osd_type: 5,
+            rc5_option: RC_OPTION_DO_NOTHING,
+            rc6_option: RC_OPTION_DO_NOTHING,
+            rc7_option: RC_OPTION_DO_NOTHING,
+            rc8_option: RC_OPTION_DO_NOTHING,
         }
     }
 
@@ -1461,7 +1480,7 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
         ap_units: "",
         min: 0.0,
         max: 1.0,
-        default_ap: 0.0,
+        default_ap: 1.0,
         scale_to_si: 1.0,
     },
     ParamMeta {
@@ -1481,7 +1500,7 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
         ap_units: "",
         min: 0.0,
         max: 8.0,
-        default_ap: 0.0,
+        default_ap: 6.0,
         scale_to_si: 1.0,
     },
     // --- 86..91: System & Board Identity ---
@@ -1856,10 +1875,14 @@ pub const PARAM_TABLE: &[ParamMeta] = &[
     ParamMeta { ap_name: "SERIAL4_PROTOCOL", group: "SERIAL", description: "OSD (USART6) protocol (33=MSP DisplayPort)", ap_units: "", min: -1.0, max: 50.0, default_ap: 33.0, scale_to_si: 1.0 },
     ParamMeta { ap_name: "SERIAL5_PROTOCOL", group: "SERIAL", description: "RCIN (UART8/PB4) protocol (23=RCIN)", ap_units: "", min: -1.0, max: 50.0, default_ap: 23.0, scale_to_si: 1.0 },
     ParamMeta { ap_name: "OSD_TYPE", group: "OSD", description: "OSD backend type (5=MSP DisplayPort)", ap_units: "", min: 0.0, max: 5.0, default_ap: 5.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC5_OPTION", group: "RC", description: "Auxiliary switch option for RC5", ap_units: "", min: 0.0, max: 153.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC6_OPTION", group: "RC", description: "Auxiliary switch option for RC6", ap_units: "", min: 0.0, max: 153.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC7_OPTION", group: "RC", description: "Auxiliary switch option for RC7", ap_units: "", min: 0.0, max: 153.0, default_ap: 0.0, scale_to_si: 1.0 },
+    ParamMeta { ap_name: "RC8_OPTION", group: "RC", description: "Auxiliary switch option for RC8", ap_units: "", min: 0.0, max: 153.0, default_ap: 0.0, scale_to_si: 1.0 },
 ];
 
-/// 编译期校验参数表条目数恒为 248
-const _: () = assert!(PARAM_TABLE.len() == 248);
+/// 编译期校验参数表条目数恒为 252
+const _: () = assert!(PARAM_TABLE.len() == 252);
 
 /// 参数访问错误
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2110,6 +2133,10 @@ impl CoreParams {
             245 => self.serial4_protocol as f32,
             246 => self.serial5_protocol as f32,
             247 => self.osd_type as f32,
+            248 => self.rc5_option as f32,
+            249 => self.rc6_option as f32,
+            250 => self.rc7_option as f32,
+            251 => self.rc8_option as f32,
             _ => return None,
         };
         Some((meta, meta.si_to_ap(si)))
@@ -2325,6 +2352,10 @@ impl CoreParams {
             245 => self.serial4_protocol = si as i8,
             246 => self.serial5_protocol = si as i8,
             247 => self.osd_type = si as u8,
+            248 => self.rc5_option = si as u16,
+            249 => self.rc6_option = si as u16,
+            250 => self.rc7_option = si as u16,
+            251 => self.rc8_option = si as u16,
             _ => return Err(ParamError::NotFound),
         }
         Ok(idx)
@@ -2371,9 +2402,9 @@ mod tests {
     }
 
     #[test]
-    fn param_table_has_exact_248_unique_entries_and_preserves_first_86() {
-        assert_eq!(CoreParams::param_count(), 248);
-        assert_eq!(PARAM_TABLE.len(), 248);
+    fn param_table_has_exact_252_unique_entries_and_preserves_first_86() {
+        assert_eq!(CoreParams::param_count(), 252);
+        assert_eq!(PARAM_TABLE.len(), 252);
 
         let expected_first_64 = [
             "ATC_RAT_RLL_P",
@@ -2484,6 +2515,19 @@ mod tests {
                 assert_ne!(a.ap_name, b.ap_name, "duplicate param at {i} and {j}");
             }
         }
+    }
+
+    #[test]
+    fn rc_auxiliary_options_roundtrip() {
+        let mut p = CoreParams::const_default();
+        for (name, value) in [("RC5_OPTION", 31.0), ("RC6_OPTION", 32.0), ("RC7_OPTION", 41.0), ("RC8_OPTION", 153.0)] {
+            let idx = p.set_ap_by_name(name, value).unwrap();
+            assert_eq!(p.get_ap_by_index(idx).unwrap().1, value);
+        }
+        assert_eq!(p.rc5_option, RC_OPTION_MOTOR_ESTOP);
+        assert_eq!(p.rc6_option, RC_OPTION_MOTOR_INTERLOCK);
+        assert_eq!(p.rc7_option, RC_OPTION_ARM_DISARM);
+        assert_eq!(p.rc8_option, RC_OPTION_ARM_DISARM_AIRMODE);
     }
 
     #[test]
@@ -2634,9 +2678,9 @@ mod tests {
         assert!((p.batt_volt_mult - 18.0).abs() < 1e-6);
         assert!((p.batt_amp_pervlt - 24.0).abs() < 1e-6);
         assert!((p.batt_amp_offset - 0.0).abs() < 1e-6);
-        assert!(!p.brd_safety_deflt);
+        assert!(p.brd_safety_deflt);
         assert_eq!(p.ntf_buzz_types, 1);
-        assert_eq!(p.mot_pwm_type, 0);
+        assert_eq!(p.mot_pwm_type, 6);
 
         // 写入传感器校准参数
         assert_eq!(p.set_ap_by_name("INS_ACCOFFS_X", -0.15).unwrap(), 64);

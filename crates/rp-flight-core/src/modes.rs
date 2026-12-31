@@ -107,6 +107,8 @@ pub struct FlightModeManager {
     mission_prev_ne: [f32; 2],
     loiter_timer_s: f32,
     last_fence_breach: FenceBreach,
+    armed: bool,
+    auto_disarm_request: bool,
 }
 
 impl Default for FlightModeManager {
@@ -161,6 +163,10 @@ impl FlightModeManager {
             mission_prev_ne: [0.0; 2],
             loiter_timer_s: 0.0,
             last_fence_breach: FenceBreach::default(),
+            // Legacy callers did not have an arm-state API. Treat a newly
+            // constructed manager as active until set_armed(false) is called.
+            armed: true,
+            auto_disarm_request: false,
         }
     }
 
@@ -177,6 +183,56 @@ impl FlightModeManager {
     #[inline(always)]
     pub const fn last_fence_breach(&self) -> FenceBreach {
         self.last_fence_breach
+    }
+
+    pub fn set_armed(&mut self, armed: bool) {
+        if armed && !self.armed { self.reset_for_arm_state(); }
+        self.armed = armed;
+    }
+
+    pub fn reset_for_arm(&mut self, state: &VehicleState) {
+        self.target_alt_m = -state.pos_ned.z();
+        self.target_pos_ne = [state.pos_ned.x(), state.pos_ned.y()];
+        self.target_heading_ne = state.att_b2n.heading_ne();
+        self.mc_nav.reset();
+    }
+
+    fn reset_for_arm_state(&mut self) { self.mc_nav.reset(); }
+
+    pub fn take_auto_disarm_request(&mut self) -> bool {
+        let request = self.auto_disarm_request;
+        self.auto_disarm_request = false;
+        request
+    }
+
+    pub fn apply_params(&mut self, params: &CoreParams) {
+        self.rtl_altitude_m = params.rtl_alt_m;
+        self.max_lean_rad = params.angle_max_deg.to_radians().clamp(0.05, 1.35);
+        self.max_yaw_rate_rad_s = params.pilot_y_rate_dps.to_radians().clamp(0.1, 8.0);
+        self.land_descent_mps = params.land_speed_mps.max(0.1);
+        self.mc_nav.config.hover_throttle_init = params.mot_thst_hover;
+        self.mc_nav.config.max_tilt_rad = self.max_lean_rad;
+        self.mc_nav.config.max_climb_mps = params.wpnav_speed_up_mps.max(0.1);
+        self.mc_nav.config.max_descent_mps = params.wpnav_speed_dn_mps.max(0.1);
+        self.mc_nav.config.pos_kp = params.psc_posxy_p.max(0.0);
+        self.mc_nav.config.vel_kp = params.psc_velxy_p.max(0.0);
+        self.mc_nav.config.alt_kp = params.psc_posz_p.max(0.0);
+        self.mc_nav.config.climb_kp = params.psc_velz_p.max(0.0);
+        self.fence.config.enabled = params.fence_enable;
+        self.fence.config.max_alt_m = params.fence_alt_max_m;
+        self.fence.config.max_radius_m = params.fence_radius_m;
+    }
+
+    /// Apply an arbiter decision at the mode layer. Positionless RTL requests
+    /// always degrade to a local landing command.
+    pub fn apply_failsafe_action(&mut self, action: FailsafeAction, state: &VehicleState, vehicle_class: VehicleClass) {
+        match action {
+            FailsafeAction::ReturnToLaunch if state.position_healthy => {
+                self.enter_mode_unchecked(if is_vtol(vehicle_class) { FlightMode::QRtl } else { FlightMode::Rtl }, state);
+            }
+            FailsafeAction::ReturnToLaunch | FailsafeAction::LandImmediately => self.enter_mode_unchecked(FlightMode::Land, state),
+            FailsafeAction::DisarmKill | FailsafeAction::None | FailsafeAction::WarnOnly => {}
+        }
     }
 
     /// 设置返航点 Home
@@ -324,6 +380,7 @@ impl FlightModeManager {
                 | FlightMode::FlowHold
                 | FlightMode::ZigZag
                 | FlightMode::SystemId
+                | FlightMode::Brake
         );
         let requires_attitude = !matches!(new_mode, FlightMode::Manual | FlightMode::Acro);
 
@@ -392,6 +449,13 @@ impl FlightModeManager {
     ) -> AttitudeRateSetpoint {
         let dt = clamp_f32(dt_s, 1e-4, 0.2);
 
+        if !self.armed {
+            self.target_alt_m = -state.pos_ned.z();
+            self.target_pos_ne = [state.pos_ned.x(), state.pos_ned.y()];
+            self.target_heading_ne = state.att_b2n.heading_ne();
+            self.mc_nav.reset();
+        }
+
         self.adsb.advance_time(dt);
         if self.home.valid {
             let threat = self.adsb.nearest_threat(
@@ -400,12 +464,12 @@ impl FlightModeManager {
                 self.home.alt_m - state.pos_ned.z(),
             );
             if threat.valid && threat.threat_level >= 2 {
-                return AttitudeRateSetpoint::zero();
+                return self.update_stabilize(dt, vehicle_class, rc, state);
             }
         }
 
         self.terrain.advance_time(dt);
-        if state.position_healthy {
+        if self.armed && state.position_healthy {
             let current_altitude = -state.pos_ned.z();
             let terrain_query = self
                 .terrain
@@ -422,7 +486,7 @@ impl FlightModeManager {
             params.wpnav_speed_mps,
         );
         if avoidance.emergency_stop {
-            return AttitudeRateSetpoint::zero();
+            return self.update_stabilize(dt, vehicle_class, rc, state);
         }
 
         // 1. 电子围栏实时评估并与输入 Failsafe 合并取更高严重级别
@@ -508,9 +572,11 @@ impl FlightModeManager {
             FlightMode::GuidedNoGps => self.update_guided(dt, vehicle_class, state, params),
             FlightMode::FlowHold => self.update_loiter(dt, vehicle_class, rc, state, params),
             FlightMode::ZigZag => self.update_loiter(dt, vehicle_class, rc, state, params),
-            FlightMode::Drift | FlightMode::Sport | FlightMode::Autorotate | FlightMode::Turtle => {
-                self.update_acro(dt, vehicle_class, rc, state)
+            FlightMode::Drift | FlightMode::Sport => {
+                // Dedicated Sport/Drift controllers are pending. Keep self-leveling safety.
+                self.update_stabilize(dt, vehicle_class, rc, state)
             }
+            FlightMode::Autorotate | FlightMode::Turtle => self.update_acro(dt, vehicle_class, rc, state),
             FlightMode::AutoTune => self.update_stabilize(dt, vehicle_class, rc, state),
         }
     }
@@ -795,9 +861,10 @@ impl FlightModeManager {
         state: &VehicleState,
         _params: &CoreParams,
     ) -> AttitudeRateSetpoint {
-        let target = self.brake.target(
+        let target = self.brake.target_with_heading(
             state.pos_ned.raw,
             [state.vel_ned.x(), state.vel_ned.y(), state.vel_ned.z()],
+            state.att_b2n.heading_ne(),
         );
         self.update_position_target(dt, state, target.position_ned, target.heading_ne, 4.0)
     }
@@ -1173,6 +1240,7 @@ impl FlightModeManager {
                     self.mc_nav.hover_throttle(),
                 ) {
                     self.rtl_phase = RtlPhase::Complete;
+                    if self.armed { self.auto_disarm_request = true; }
                 }
                 AttitudeRateSetpoint {
                     target_att,
@@ -1322,6 +1390,7 @@ impl FlightModeManager {
             collective,
             self.mc_nav.hover_throttle(),
         );
+        if landed && self.armed { self.auto_disarm_request = true; }
 
         AttitudeRateSetpoint {
             target_att,
