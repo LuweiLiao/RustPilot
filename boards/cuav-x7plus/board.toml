@@ -27,7 +27,9 @@ driver = "icm20689"
 bus = "SPI1"
 cs_pin = "PG6"
 drdy_pin = "PJ0"
-rotation = "ROTATION_NONE"
+# Raw Rust IMU axes require the same board transform used by the raw driver.
+# ArduPilot Invensense internally uses (y, x, -z), which is a separate convention.
+rotation = "ROTATION_PITCH_180_YAW_270"
 sample_rate_hz = 1000
 
 [[imu]]
@@ -35,7 +37,9 @@ id = 2
 driver = "icm20689"
 bus = "SPI6"
 cs_pin = "PE15"
-rotation = "ROTATION_NONE"
+# Raw Rust IMU axes require the same board transform used by the raw driver.
+# ArduPilot Invensense internally uses (y, x, -z), which is a separate convention.
+rotation = "ROTATION_PITCH_180_YAW_270"
 sample_rate_hz = 1000
 
 [[uart]]

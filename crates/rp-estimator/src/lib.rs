@@ -9,29 +9,31 @@
 
 pub mod calibration;
 pub mod eskf;
-pub mod voter;
+pub mod eskf3;
 pub mod lane_manager;
 pub mod rangefinder;
+pub mod voter;
 pub mod wheel_encoder;
-pub mod eskf3;
 
 pub use calibration::{
-    AccelCalResult, AccelCalibrator, AccelFace, CalError, GyroCalStatus, GyroCalibrator,
-    MagCalProgress, MagCalResult, MagCalibrator, SensorCalibrationData, MAG_CAL_MAX_SAMPLES,
-    STANDARD_GRAVITY_MPS2,
+    AccelCalResult, AccelCalibrator, AccelFace, BootGyroCalState, BootGyroCalibrator, CalError,
+    GyroCalStatus, GyroCalibrator, ImuCalibration, MagCalProgress, MagCalResult, MagCalibrator,
+    PerImuCalibration, SensorCalibrationData, MAG_CAL_MAX_SAMPLES, STANDARD_GRAVITY_MPS2,
 };
 pub use eskf::{
     DelayBuffer, DelayedStateSnapshot, EskfConfig, EskfCore, EskfFusionStats, FusionStatus,
     STATE_DIM,
 };
-pub use voter::{ImuSlotHealth, MultiImuVoter, VoterConfig, VoterMode, VoterOutput, MAX_IMUS};
+pub use eskf3::{Ekf3ExtendedState, Eskf3Core, MultiLaneEskf3, EKF3_COV_LEN, EKF3_STATE_DIM};
 pub use lane_manager::MultiLaneEskf;
 pub use rangefinder::{RangefinderFilter, RangefinderMeasurement, RangefinderOutput};
+pub use voter::{ImuSlotHealth, MultiImuVoter, VoterConfig, VoterMode, VoterOutput, MAX_IMUS};
 pub use wheel_encoder::{WheelEncoderFilter, WheelEncoderMeasurement, WheelEncoderOutput};
-pub use eskf3::{Ekf3ExtendedState, Eskf3Core, MultiLaneEskf3, EKF3_COV_LEN, EKF3_STATE_DIM};
 
 use rp_bus::{ImuFiltered, ImuSample, VehicleState};
-use rp_math::{clamp_f32, BiquadFilter, BodyFrd, EulerRpy, Mps, Mps2, Meters, Quat, RadPerSec, Vec3, WorldNed};
+use rp_math::{
+    clamp_f32, BiquadFilter, BodyFrd, EulerRpy, Meters, Mps, Mps2, Quat, RadPerSec, Vec3, WorldNed,
+};
 
 /// 单条 ESKF 通道健康度指标（支持 Multi-Lane 自动投票切换）
 #[derive(Copy, Clone, Debug, Default)]
@@ -82,7 +84,8 @@ impl ImuFrontend {
     pub fn process(&mut self, raw: &ImuSample, dt_s: f32) -> ImuFiltered {
         let mut g = [0.0f32; 3];
         let mut a = [0.0f32; 3];
-        let finite = raw.gyro.is_finite() && raw.accel.is_finite() && dt_s > 0.0 && dt_s.is_finite();
+        let finite =
+            raw.gyro.is_finite() && raw.accel.is_finite() && dt_s > 0.0 && dt_s.is_finite();
         if finite {
             for i in 0..3 {
                 let gx = if self.notch_enabled {
@@ -146,7 +149,8 @@ impl ComplementaryEstimator {
     }
 
     pub fn set_initial_attitude(&mut self, att: Quat<BodyFrd, WorldNed>) {
-        self.att_b2n = Quat::from_wxyz_normalized(att.wxyz[0], att.wxyz[1], att.wxyz[2], att.wxyz[3]);
+        self.att_b2n =
+            Quat::from_wxyz_normalized(att.wxyz[0], att.wxyz[1], att.wxyz[2], att.wxyz[3]);
     }
 
     pub fn set_initial_euler(&mut self, rpy: EulerRpy) {
@@ -192,9 +196,21 @@ impl StateEstimator for ComplementaryEstimator {
                 err.z() * self.kp_acc,
             );
             self.gyro_bias = Vec3::new(
-                clamp_f32(self.gyro_bias.x() - err.x() * self.ki_bias * dt_s, -0.2, 0.2),
-                clamp_f32(self.gyro_bias.y() - err.y() * self.ki_bias * dt_s, -0.2, 0.2),
-                clamp_f32(self.gyro_bias.z() - err.z() * self.ki_bias * dt_s, -0.2, 0.2),
+                clamp_f32(
+                    self.gyro_bias.x() - err.x() * self.ki_bias * dt_s,
+                    -0.2,
+                    0.2,
+                ),
+                clamp_f32(
+                    self.gyro_bias.y() - err.y() * self.ki_bias * dt_s,
+                    -0.2,
+                    0.2,
+                ),
+                clamp_f32(
+                    self.gyro_bias.z() - err.z() * self.ki_bias * dt_s,
+                    -0.2,
+                    0.2,
+                ),
             );
         } else if !imu.healthy {
             self.lane.accel_clipped_count = self.lane.accel_clipped_count.saturating_add(1);
@@ -251,6 +267,10 @@ mod tests {
         }
         let rpy = state.att_b2n.to_euler();
         assert!(rpy.roll.abs() < 0.02, "roll did not converge: {}", rpy.roll);
-        assert!(rpy.pitch.abs() < 0.02, "pitch did not converge: {}", rpy.pitch);
+        assert!(
+            rpy.pitch.abs() < 0.02,
+            "pitch did not converge: {}",
+            rpy.pitch
+        );
     }
 }

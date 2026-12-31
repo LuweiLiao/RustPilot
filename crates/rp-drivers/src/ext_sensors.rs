@@ -52,10 +52,11 @@ pub mod ist8310 {
         let mx = i16::from_le_bytes([raw6[0], raw6[1]]);
         let my = i16::from_le_bytes([raw6[2], raw6[3]]);
         let mz = i16::from_le_bytes([raw6[4], raw6[5]]);
+        // IST8310 silicon axes are left-handed. Flip Z before board rotation.
         let v = [
             (mx as f32) * SCALE_UT_PER_LSB,
             (my as f32) * SCALE_UT_PER_LSB,
-            (mz as f32) * SCALE_UT_PER_LSB,
+            -(mz as f32) * SCALE_UT_PER_LSB,
         ];
         rotation.apply(v)
     }
@@ -276,8 +277,8 @@ pub mod ms4525do {
 
         let p_min = -psi_range;
         let p_max = psi_range;
-        let dp_psi = (((raw_pressure as f32) - COUNTS_10PCT) * (p_max - p_min)) / COUNTS_80PCT
-            + p_min;
+        let dp_psi =
+            (((raw_pressure as f32) - COUNTS_10PCT) * (p_max - p_min)) / COUNTS_80PCT + p_min;
         let diff_pressure_pa = dp_psi * PSI_TO_PA - zero_offset_pa;
         let temp_c = (raw_temp as f32) * (200.0 / 2047.0) - 50.0;
         let ias_mps = diff_pressure_to_ias(diff_pressure_pa, rho_kg_m3);
@@ -351,7 +352,7 @@ pub mod dshot {
 
     /// 将归一化电机油门 `[0.0, 1.0]` 映射为 11-bit DShot 数值（未解锁返回 `0`）
     pub fn throttle_from_normalized(norm: f32, armed: bool) -> u16 {
-        if !armed || !norm.is_finite() {
+        if !armed || !norm.is_finite() || norm <= 0.0 {
             return 0;
         }
         let c = norm.clamp(0.0, 1.0);
@@ -367,7 +368,11 @@ pub mod dshot {
     pub const fn encode_frame(throttle_11bit: u16, telemetry: bool, inverted_crc: bool) -> u16 {
         let value = ((throttle_11bit & 0x07FF) << 1) | (telemetry as u16);
         let raw_crc = (value ^ (value >> 4) ^ (value >> 8)) & 0x0F;
-        let crc = if inverted_crc { (!raw_crc) & 0x0F } else { raw_crc };
+        let crc = if inverted_crc {
+            (!raw_crc) & 0x0F
+        } else {
+            raw_crc
+        };
         (value << 4) | crc
     }
 
@@ -403,8 +408,7 @@ pub mod dshot {
             return None;
         }
 
-        let word16 =
-            ((n3 as u16) << 12) | ((n2 as u16) << 8) | ((n1 as u16) << 4) | (n0 as u16);
+        let word16 = ((n3 as u16) << 12) | ((n2 as u16) << 8) | ((n1 as u16) << 4) | (n0 as u16);
         let val12 = word16 >> 4;
         let rx_crc = (word16 & 0x0F) as u8;
         let calc_crc = (!(val12 ^ (val12 >> 4) ^ (val12 >> 8))) as u8 & 0x0F;
@@ -491,14 +495,18 @@ mod tests {
         let ut = ist8310::parse_raw_6_ut(&raw6, SensorRotation::None);
         assert!((ut[0] - 30.0).abs() < 1e-4);
         assert!((ut[1] - (-15.0)).abs() < 1e-4);
-        assert!((ut[2] - 60.0).abs() < 1e-4);
+        assert!((ut[2] - (-60.0)).abs() < 1e-4);
 
         // Yaw90: (x, y, z) -> (-y, x, z) = (+15, +30, +60) uT -> (+150, +300, +600) mGauss
         let mg = ist8310::parse_raw_6_mgauss(&raw6, SensorRotation::Yaw90);
         assert!((mg[0] - 150.0).abs() < 1e-3);
         assert!((mg[1] - 300.0).abs() < 1e-3);
-        assert!((mg[2] - 600.0).abs() < 1e-3);
+        assert!((mg[2] - (-600.0)).abs() < 1e-3);
         assert_eq!(ist8310::I2C_ADDR, 0x0E);
+        let rotated = ist8310::parse_raw_6_ut(&raw6, SensorRotation::Roll180Yaw90);
+        assert!((rotated[0] - (-15.0)).abs() < 1e-4);
+        assert!((rotated[1] - 30.0).abs() < 1e-4);
+        assert!((rotated[2] - 60.0).abs() < 1e-4);
         assert_eq!(ist8310::WHO_AM_I_EXPECTED, 0x10);
         assert!(!ist8310::INIT_SEQ.is_empty());
     }
@@ -543,13 +551,21 @@ mod tests {
         // 1) 零差压中点（8192）与 25°C（raw_temp ≈ 768 -> 25.036°C）
         let r0 = ms4525do::parse_raw_4_1psi(&pack_ms4525(0, 8192, 768));
         assert_eq!(r0.status, ms4525do::Ms4525Status::Normal);
-        assert!(r0.diff_pressure_pa.abs() < 1.0, "dp={}", r0.diff_pressure_pa);
+        assert!(
+            r0.diff_pressure_pa.abs() < 1.0,
+            "dp={}",
+            r0.diff_pressure_pa
+        );
         assert!((r0.temp_c - 25.0366).abs() < 0.05, "temp={}", r0.temp_c);
 
         // 2) 对应 ~20 m/s 指示空速的动压：dp = 0.5 * 1.225 * 400 = 245 Pa
         // p_raw = 8191.5 + (245 / 6894.757) * 6553.2 = 8424
         let r20 = ms4525do::parse_raw_4_1psi(&pack_ms4525(0, 8424, 768));
-        assert!((r20.diff_pressure_pa - 244.6).abs() < 1.5, "dp={}", r20.diff_pressure_pa);
+        assert!(
+            (r20.diff_pressure_pa - 244.6).abs() < 1.5,
+            "dp={}",
+            r20.diff_pressure_pa
+        );
         assert!((r20.ias_mps - 20.0).abs() < 0.1, "ias={}", r20.ias_mps);
 
         // 3) 负压不返回 NaN，安全归零
@@ -571,7 +587,7 @@ mod tests {
 
         // 归一化油门映射
         assert_eq!(dshot::throttle_from_normalized(0.5, false), 0);
-        assert_eq!(dshot::throttle_from_normalized(0.0, true), 48);
+        assert_eq!(dshot::throttle_from_normalized(0.0, true), 0);
         assert_eq!(dshot::throttle_from_normalized(1.0, true), 2047);
     }
 
@@ -591,7 +607,10 @@ mod tests {
         // 3) 极低速大周期：period = 40_000 us -> shift=7, mant=312 -> period=39936 -> eRPM=1502
         let wire_slow = dshot::encode_bdshot_period_21(40_000);
         let erpm_slow = dshot::decode_bdshot_erpm(wire_slow).expect("valid slow erpm");
-        assert!((erpm_slow as i32 - 1502).abs() <= 5, "erpm_slow={erpm_slow}");
+        assert!(
+            (erpm_slow as i32 - 1502).abs() <= 5,
+            "erpm_slow={erpm_slow}"
+        );
 
         // 4) 独立手工核算的线级向量：period = 250 us -> word16 = 0x0FAA -> GCR = 0xCBD4A -> wire21 = 0x8D673 -> 240_000 eRPM
         assert_eq!(dshot::decode_bdshot_erpm(0x8D673), Some(240_000));
