@@ -242,7 +242,20 @@ impl RcStickHandler {
 /// 依据 Mission Planner 标定参数 `RCMAP_*` + `RC1..RC8_MIN/TRIM/MAX/REVERSED` + `FS_THR_VALUE` 归一化遥控输入
 #[allow(dead_code)]
 pub fn rc_calibration_valid(params: &rp_params::CoreParams) -> bool {
-    (0..4).all(|i| params.rc_min[i] < params.rc_trim[i] && params.rc_trim[i] < params.rc_max[i])
+    let thr_idx = (params.rcmap[2].clamp(1, 8) - 1) as usize;
+    params.rcmap.iter().enumerate().all(|(axis, &ch_1based)| {
+        let idx = (ch_1based.clamp(1, 8) - 1) as usize;
+        let min_v = params.rc_min[idx];
+        let trim_v = params.rc_trim[idx];
+        let max_v = params.rc_max[idx];
+        let span_ok = max_v.saturating_sub(min_v) >= 200;
+        if axis == 2 || idx == thr_idx {
+            // ArduPilot 油门通道允许 RC3_TRIM == RC3_MIN
+            span_ok && min_v <= trim_v && trim_v < max_v
+        } else {
+            span_ok && min_v < trim_v && trim_v < max_v
+        }
+    })
 }
 
 pub fn apply_rc_calibration(
