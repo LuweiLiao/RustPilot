@@ -27,6 +27,7 @@
 - 增加 Rover/Boat 轮速编码器转换、速度输出和 GNSS 打滑检测。
 - 增加 `Eskf3Core` 24 状态扩展，包含风速 N/E、地磁地球场、机体磁场和地形高度状态，并提供 `MultiLaneEskf3`。
 - 脚本沙箱新增 Lua 常用风格 API 名称，支持四元数、位置速度、空速、风速、测距、ADS-B 威胁、航点目标、姿态四元数、云台四元数和相机触发命令，仍受固定燃料和安全仲裁限制。
+- 固定翼 Land 模式加入 Approach、Flare、Rollout、Complete 阶段机，按空速、跑道距离和高度切换 TECS 目标、拉平俯仰和油门。
 
 ### MAVLink 外部控制
 

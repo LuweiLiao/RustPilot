@@ -45,9 +45,10 @@ pub use motor_test::{
     MOTOR_TEST_ORDER_SEQUENCE, MOTOR_TEST_SERVO_NEUTRAL_US,
 };
 pub use nav::{
-    L1Config, L1Controller, LandingDetector, MulticopterNavConfig, MulticopterNavController,
-    TecsConfig, TecsController, TecsOutput, VtolBlend, VtolPhase, VtolTransitionConfig,
-    VtolTransitionManager,
+    FixedWingLandingConfig, FixedWingLandingController, FixedWingLandingOutput,
+    FixedWingLandingPhase, L1Config, L1Controller, LandingDetector, MulticopterNavConfig,
+    MulticopterNavController, TecsConfig, TecsController, TecsOutput, VtolBlend, VtolPhase,
+    VtolTransitionConfig, VtolTransitionManager,
 };
 
 use core::marker::PhantomData;

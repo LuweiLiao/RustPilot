@@ -209,10 +209,8 @@ impl MulticopterNavController {
         self.prev_vel_ne = vel_ne;
         self.vel_init = true;
 
-        let mut acc_n =
-            self.config.vel_kp * err_n + self.vel_int_ne[0] - self.config.vel_kd * dv_n;
-        let mut acc_e =
-            self.config.vel_kp * err_e + self.vel_int_ne[1] - self.config.vel_kd * dv_e;
+        let mut acc_n = self.config.vel_kp * err_n + self.vel_int_ne[0] - self.config.vel_kd * dv_n;
+        let mut acc_e = self.config.vel_kp * err_e + self.vel_int_ne[1] - self.config.vel_kd * dv_e;
 
         let max_tilt = clamp_f32(self.config.max_tilt_rad, 0.05, 1.35);
         let max_acc = GRAVITY_MPS2 * libm::tanf(max_tilt);
@@ -222,10 +220,16 @@ impl MulticopterNavController {
             acc_n *= s;
             acc_e *= s;
         } else {
-            self.vel_int_ne[0] =
-                clamp_f32(self.vel_int_ne[0] + err_n * self.config.vel_ki * dt, -3.5, 3.5);
-            self.vel_int_ne[1] =
-                clamp_f32(self.vel_int_ne[1] + err_e * self.config.vel_ki * dt, -3.5, 3.5);
+            self.vel_int_ne[0] = clamp_f32(
+                self.vel_int_ne[0] + err_n * self.config.vel_ki * dt,
+                -3.5,
+                3.5,
+            );
+            self.vel_int_ne[1] = clamp_f32(
+                self.vel_int_ne[1] + err_e * self.config.vel_ki * dt,
+                -3.5,
+                3.5,
+            );
         }
         [acc_n, acc_e]
     }
@@ -330,10 +334,16 @@ impl MulticopterNavController {
             target_roll *= s;
             target_pitch *= s;
         } else {
-            self.vel_int_ne[0] =
-                clamp_f32(self.vel_int_ne[0] + err_n * self.config.vel_ki * dt, -3.5, 3.5);
-            self.vel_int_ne[1] =
-                clamp_f32(self.vel_int_ne[1] + err_e * self.config.vel_ki * dt, -3.5, 3.5);
+            self.vel_int_ne[0] = clamp_f32(
+                self.vel_int_ne[0] + err_n * self.config.vel_ki * dt,
+                -3.5,
+                3.5,
+            );
+            self.vel_int_ne[1] = clamp_f32(
+                self.vel_int_ne[1] + err_e * self.config.vel_ki * dt,
+                -3.5,
+                3.5,
+            );
         }
 
         (target_roll, target_pitch)
@@ -601,7 +611,11 @@ impl L1Controller {
         } else {
             target_heading_rad
         };
-        let eta = clamp_f32(wrap_pi(target_heading_rad - vel_heading), -FRAC_PI_2, FRAC_PI_2);
+        let eta = clamp_f32(
+            wrap_pi(target_heading_rad - vel_heading),
+            -FRAC_PI_2,
+            FRAC_PI_2,
+        );
         let lat_acc = k_l1 * vg * vg / l1_dist * libm::sinf(eta);
 
         self.last_crosstrack_m = 0.0;
@@ -682,6 +696,151 @@ pub struct TecsController {
     pitch_int: f32,
     prev_airspeed: f32,
     initialized: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FixedWingLandingPhase {
+    Approach,
+    Flare,
+    Rollout,
+    Complete,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FixedWingLandingConfig {
+    pub approach_airspeed_mps: f32,
+    pub flare_airspeed_mps: f32,
+    pub flare_altitude_m: f32,
+    pub flare_time_s: f32,
+    pub rollout_time_s: f32,
+    pub flare_pitch_rad: f32,
+    pub min_airspeed_mps: f32,
+    pub max_sink_mps: f32,
+}
+
+impl Default for FixedWingLandingConfig {
+    fn default() -> Self {
+        Self {
+            approach_airspeed_mps: 14.0,
+            flare_airspeed_mps: 11.0,
+            flare_altitude_m: 5.0,
+            flare_time_s: 3.0,
+            rollout_time_s: 8.0,
+            flare_pitch_rad: 0.08,
+            min_airspeed_mps: 9.0,
+            max_sink_mps: 3.0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FixedWingLandingOutput {
+    pub phase: FixedWingLandingPhase,
+    pub target_airspeed_mps: f32,
+    pub target_altitude_m: f32,
+    pub pitch_rad: f32,
+    pub throttle: f32,
+    pub flare_progress: f32,
+    pub complete: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FixedWingLandingController {
+    pub config: FixedWingLandingConfig,
+    pub phase: FixedWingLandingPhase,
+    pub elapsed_s: f32,
+}
+
+impl Default for FixedWingLandingController {
+    fn default() -> Self {
+        Self {
+            config: FixedWingLandingConfig::default(),
+            phase: FixedWingLandingPhase::Approach,
+            elapsed_s: 0.0,
+        }
+    }
+}
+
+impl FixedWingLandingController {
+    pub fn reset(&mut self) {
+        self.phase = FixedWingLandingPhase::Approach;
+        self.elapsed_s = 0.0;
+    }
+
+    pub fn update(
+        &mut self,
+        dt_s: f32,
+        altitude_m: f32,
+        airspeed_mps: f32,
+        distance_to_runway_m: f32,
+    ) -> FixedWingLandingOutput {
+        self.elapsed_s += clamp_f32(dt_s, 0.0, 0.5);
+        let cfg = self.config;
+        match self.phase {
+            FixedWingLandingPhase::Approach => {
+                if altitude_m <= cfg.flare_altitude_m || distance_to_runway_m < 30.0 {
+                    self.phase = FixedWingLandingPhase::Flare;
+                    self.elapsed_s = 0.0;
+                }
+            }
+            FixedWingLandingPhase::Flare => {
+                if self.elapsed_s >= cfg.flare_time_s {
+                    self.phase = FixedWingLandingPhase::Rollout;
+                    self.elapsed_s = 0.0;
+                }
+            }
+            FixedWingLandingPhase::Rollout => {
+                if self.elapsed_s >= cfg.rollout_time_s || airspeed_mps < cfg.min_airspeed_mps {
+                    self.phase = FixedWingLandingPhase::Complete;
+                    self.elapsed_s = 0.0;
+                }
+            }
+            FixedWingLandingPhase::Complete => {}
+        }
+        let flare_progress = if cfg.flare_time_s > 0.0 {
+            clamp_f32(self.elapsed_s / cfg.flare_time_s, 0.0, 1.0)
+        } else {
+            1.0
+        };
+        match self.phase {
+            FixedWingLandingPhase::Approach => FixedWingLandingOutput {
+                phase: self.phase,
+                target_airspeed_mps: cfg.approach_airspeed_mps.max(cfg.min_airspeed_mps),
+                target_altitude_m: 0.0,
+                pitch_rad: 0.0,
+                throttle: 0.45,
+                flare_progress: 0.0,
+                complete: false,
+            },
+            FixedWingLandingPhase::Flare => FixedWingLandingOutput {
+                phase: self.phase,
+                target_airspeed_mps: cfg.flare_airspeed_mps.max(cfg.min_airspeed_mps),
+                target_altitude_m: 0.0,
+                pitch_rad: cfg.flare_pitch_rad * flare_progress,
+                throttle: 0.45 * (1.0 - flare_progress),
+                flare_progress,
+                complete: false,
+            },
+            FixedWingLandingPhase::Rollout => FixedWingLandingOutput {
+                phase: self.phase,
+                target_airspeed_mps: cfg.min_airspeed_mps,
+                target_altitude_m: 0.0,
+                pitch_rad: 0.0,
+                throttle: 0.0,
+                flare_progress: 1.0,
+                complete: false,
+            },
+            FixedWingLandingPhase::Complete => FixedWingLandingOutput {
+                phase: self.phase,
+                target_airspeed_mps: 0.0,
+                target_altitude_m: 0.0,
+                pitch_rad: 0.0,
+                throttle: 0.0,
+                flare_progress: 1.0,
+                complete: true,
+            },
+        }
+    }
 }
 
 impl Default for TecsController {
@@ -783,14 +942,18 @@ impl TecsController {
         };
 
         let seb_err = spe_w * spe_err - ske_w * ske_err;
-        let seb_dot_err = (spe_w * spe_dot_dem - ske_w * ske_dot_dem)
-            - (spe_w * spe_dot - ske_w * ske_dot);
+        let seb_dot_err =
+            (spe_w * spe_dot_dem - ske_w * ske_dot_dem) - (spe_w * spe_dot - ske_w * ske_dot);
         let energy_to_rad = (v_cur.max(self.config.min_airspeed_mps) * GRAVITY_MPS2).max(20.0);
 
         let pitch_p = seb_err / (tc * energy_to_rad);
         let pitch_d = self.config.pitch_damping * seb_dot_err / energy_to_rad;
         let pitch_raw = pitch_p + pitch_d + self.pitch_int;
-        let pitch_rad = clamp_f32(pitch_raw, self.config.min_pitch_rad, self.config.max_pitch_rad);
+        let pitch_rad = clamp_f32(
+            pitch_raw,
+            self.config.min_pitch_rad,
+            self.config.max_pitch_rad,
+        );
 
         let pitch_sat_hi = pitch_raw > self.config.max_pitch_rad && seb_err > 0.0;
         let pitch_sat_lo = pitch_raw < self.config.min_pitch_rad && seb_err < 0.0;
@@ -893,7 +1056,10 @@ impl VtolTransitionManager {
 
     /// 请求切换至固定翼前飞态
     pub fn request_fixed_wing(&mut self) {
-        if matches!(self.phase, VtolPhase::Multicopter | VtolPhase::TransitionToMc) {
+        if matches!(
+            self.phase,
+            VtolPhase::Multicopter | VtolPhase::TransitionToMc
+        ) {
             self.phase = VtolPhase::TransitionToFw;
             self.elapsed_s = 0.0;
         }
@@ -1024,7 +1190,8 @@ mod tests {
         // 模拟飞往 (10m N, -6m E, 12m Alt)
         for _ in 0..600 {
             let (roll, pitch) = nav.update_horizontal_pos(dt, [10.0, -6.0], pos, vel, 0.0, 4.0);
-            let thr = nav.update_altitude(dt, 12.0, alt, climb, libm::cosf(roll) * libm::cosf(pitch));
+            let thr =
+                nav.update_altitude(dt, 12.0, alt, climb, libm::cosf(roll) * libm::cosf(pitch));
 
             // 简化质点运动学
             let acc_n = -GRAVITY_MPS2 * libm::tanf(pitch);
@@ -1037,9 +1204,20 @@ mod tests {
             climb += acc_up * dt;
             alt += climb * dt;
         }
-        assert!((pos[0] - 10.0).abs() < 0.3, "north pos failed to converge: {}", pos[0]);
-        assert!((pos[1] + 6.0).abs() < 0.3, "east pos failed to converge: {}", pos[1]);
-        assert!((alt - 12.0).abs() < 0.4, "altitude failed to converge: {alt}");
+        assert!(
+            (pos[0] - 10.0).abs() < 0.3,
+            "north pos failed to converge: {}",
+            pos[0]
+        );
+        assert!(
+            (pos[1] + 6.0).abs() < 0.3,
+            "east pos failed to converge: {}",
+            pos[1]
+        );
+        assert!(
+            (alt - 12.0).abs() < 0.4,
+            "altitude failed to converge: {alt}"
+        );
         assert!(
             nav.hover_throttle() > 0.51,
             "hover throttle should adapt toward true 0.55, got {}",
@@ -1102,7 +1280,10 @@ mod tests {
         // 初始应在航线右侧 -> 横偏距 > 0 -> 需求左坡度 (roll < 0)
         let init_roll = l1.update_waypoint([0.0, 0.0], [500.0, 0.0], pos, [speed, 0.0]);
         assert!(l1.cross_track_error_m() > 20.0);
-        assert!(init_roll < -0.05, "expected left bank to rejoin track, got {init_roll}");
+        assert!(
+            init_roll < -0.05,
+            "expected left bank to rejoin track, got {init_roll}"
+        );
 
         // 闭环协调转弯仿真 25 秒，验证横偏收敛至 < 1m
         for _ in 0..500 {
@@ -1127,13 +1308,25 @@ mod tests {
 
         // 1. 瞬态符号验证：高度过低且空速正常 -> 油门增加 + 抬头爬升
         let low_alt = tecs.update(dt, 100.0, 16.0, 80.0, 0.0, 16.0);
-        assert!(low_alt.throttle > 0.65, "expected high throttle for climb: {}", low_alt.throttle);
-        assert!(low_alt.pitch_rad > 0.05, "expected nose-up pitch for climb: {}", low_alt.pitch_rad);
+        assert!(
+            low_alt.throttle > 0.65,
+            "expected high throttle for climb: {}",
+            low_alt.throttle
+        );
+        assert!(
+            low_alt.pitch_rad > 0.05,
+            "expected nose-up pitch for climb: {}",
+            low_alt.pitch_rad
+        );
 
         // 2. 欠速保护：空速低于安全下限时即使高度略低也优先低头增速
         let mut tecs_stall = TecsController::default();
         let slow = tecs_stall.update(dt, 100.0, 16.0, 95.0, 0.0, 9.5);
-        assert!(slow.pitch_rad < -0.02, "underspeed must pitch nose down: {}", slow.pitch_rad);
+        assert!(
+            slow.pitch_rad < -0.02,
+            "underspeed must pitch nose down: {}",
+            slow.pitch_rad
+        );
         assert!(slow.throttle > 0.7);
 
         // 3. 闭环点质点固定翼仿真：从 (alt=60m, V=13m/s) 收敛至 (alt=100m, V=18m/s)
@@ -1151,8 +1344,40 @@ mod tests {
             climb = v * libm::sinf(gamma);
             alt += climb * dt;
         }
-        assert!((alt - 100.0).abs() < 2.5, "TECS altitude failed to converge: {alt}");
-        assert!((v - 18.0).abs() < 1.2, "TECS airspeed failed to converge: {v}");
+        assert!(
+            (alt - 100.0).abs() < 2.5,
+            "TECS altitude failed to converge: {alt}"
+        );
+        assert!(
+            (v - 18.0).abs() < 1.2,
+            "TECS airspeed failed to converge: {v}"
+        );
+    }
+
+    #[test]
+    fn fixed_wing_landing_runs_approach_flare_rollout_and_complete() {
+        let mut landing = FixedWingLandingController {
+            config: FixedWingLandingConfig {
+                flare_altitude_m: 5.0,
+                flare_time_s: 0.2,
+                rollout_time_s: 0.2,
+                ..FixedWingLandingConfig::default()
+            },
+            ..FixedWingLandingController::default()
+        };
+        assert_eq!(
+            landing.update(0.05, 40.0, 14.0, 100.0).phase,
+            FixedWingLandingPhase::Approach
+        );
+        assert_eq!(
+            landing.update(0.05, 4.0, 12.0, 20.0).phase,
+            FixedWingLandingPhase::Flare
+        );
+        let _ = landing.update(0.25, 1.0, 10.0, 5.0);
+        assert_eq!(
+            landing.update(0.25, 0.5, 8.0, 1.0).phase,
+            FixedWingLandingPhase::Complete
+        );
     }
 
     #[test]
