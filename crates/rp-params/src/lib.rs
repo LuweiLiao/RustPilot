@@ -12,7 +12,8 @@ mod defaults;
 pub mod devid;
 mod dispatch;
 mod extended;
-mod extended_params;
+pub mod extended_params;
+mod groups;
 pub mod journal;
 mod meta;
 mod param_table;
@@ -25,5 +26,6 @@ pub use core_params::{
 };
 pub use extended::ExtendedParams;
 pub use extended_params::{EXTENDED_PARAM_COUNT, EXTENDED_PARAM_TABLE};
+pub use groups::{ParamGenerations, ParamGroupId};
 pub use meta::{crc32_ieee, crc32_ieee_update, ParamError, ParamMeta};
 pub use param_table::PARAM_TABLE;
