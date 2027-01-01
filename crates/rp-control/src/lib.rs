@@ -17,9 +17,10 @@ mod tests;
 
 pub use allocators::{
     AntennaTrackerAllocator, DriveMode, DynamicAllocator, FixedWingAllocator,
-    HelicopterSwashplateAllocator, HexaXAllocator, OctoXAllocator, QuadXAllocator,
-    RoverBoatAllocator, Submarine6DofAllocator, TiltTricopterAllocator, VtolQuadPlaneAllocator,
-    VtolTiltrotorAllocator,
+    HelicopterSwashplateAllocator, HexaXAllocator, MatrixAllocator, MatrixFrame, MotorGeometry,
+    OctoXAllocator, PinvMode, QuadXAllocator, RoverBoatAllocator, ServoChannelConfig,
+    ServoFunction, ServoFunctionMap, Submarine6DofAllocator, TiltTricopterAllocator,
+    VtolQuadPlaneAllocator, VtolTiltrotorAllocator,
 };
 pub use autotune::{
     AutoTuneConfig, AutoTuneController, AutoTuneGains, AutoTuneOutput, AutoTuneState,
@@ -32,5 +33,7 @@ pub use contracts::{
     DEFAULT_MOT_SPIN_MIN,
 };
 pub use controllers::{CascadedPidController, DEFAULT_PID_D_LPF_HZ};
-pub use filters::{BiquadLpf, BiquadNotch, FftPeakTracker, HarmonicNotchBank, FFT_SIZE};
+pub use filters::{
+    motor_health_from_erpm, BiquadLpf, BiquadNotch, FftPeakTracker, HarmonicNotchBank, FFT_SIZE,
+};
 pub use se3_control::{DualQuatSe3Config, DualQuatSe3Controller, Pose6DSetpoint};
