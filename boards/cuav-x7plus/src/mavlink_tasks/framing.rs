@@ -3,10 +3,10 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use rp_ap_compat::mavlink_ardupilot::MAVLINK_V1_STX;
-use rp_ap_compat::mavlink_gcs::decode_gcs_mavlink_v2;
-use rp_ap_compat::{decode_common_inbound, decode_service_inbound, MAVLINK_V2_STX};
+use rp_ap_compat::MAVLINK_V2_STX;
+use rp_runtime::gcs::{InboundOutcome, SigningRejectCounters};
 
-use crate::board_state::{MavLinkSink, X7GcsHost};
+use crate::board_state::{MavLinkSink, X7GcsHost, SIGNING};
 
 pub(super) struct MavFrameAssembler {
     acc: [u8; 280],
@@ -91,24 +91,41 @@ impl MavFrameAssembler {
             let mut frame_copy = [0u8; 280];
             frame_copy[..expect].copy_from_slice(&self.acc[..expect]);
             let frame = &frame_copy[..expect];
-            if let Some(service) = decode_service_inbound(frame) {
-                rx_frames.fetch_add(1, Ordering::Relaxed);
-                let mut host = X7GcsHost;
-                rp_runtime::gcs::handle_service_frame(&mut host, service);
-                self.resync_next_stx(expect);
-            } else if let Some(common) = decode_common_inbound(frame) {
-                rx_frames.fetch_add(1, Ordering::Relaxed);
-                let mut host = X7GcsHost;
-                rp_runtime::gcs::handle_common_offboard_frame(&mut host, common);
-                self.resync_next_stx(expect);
-            } else if let Some(parsed) = decode_gcs_mavlink_v2(frame) {
-                rx_frames.fetch_add(1, Ordering::Relaxed);
-                let mut host = X7GcsHost;
-                rp_runtime::gcs::handle_gcs_frame(&mut host, parsed, frame, reply_seq, sink).await;
-                self.resync_next_stx(expect);
-            } else {
-                self.resync_next_stx(1);
+            // 服务、机载计算机（SET_ATTITUDE_TARGET / SET_POSITION_TARGET_*）与地面站帧
+            // 一律先过签名门禁再分发；被拒的帧静默丢弃并计数。
+            let mut host = X7GcsHost;
+            let mut rejects = SigningRejectCounters::default();
+            let outcome = rp_runtime::gcs::dispatch_inbound_frame(
+                &mut host,
+                frame,
+                reply_seq,
+                sink,
+                &mut rejects,
+            )
+            .await;
+            match outcome {
+                InboundOutcome::Dispatched => {
+                    rx_frames.fetch_add(1, Ordering::Relaxed);
+                    self.resync_next_stx(expect);
+                }
+                InboundOutcome::Rejected(_) => {
+                    SIGNING.lock(|g| merge_rejects(&mut g.borrow_mut().rejects, &rejects));
+                    self.resync_next_stx(expect);
+                }
+                InboundOutcome::Unknown => self.resync_next_stx(1),
             }
         }
     }
+}
+
+fn merge_rejects(total: &mut SigningRejectCounters, add: &SigningRejectCounters) {
+    total.invalid_length = total.invalid_length.saturating_add(add.invalid_length);
+    total.invalid_signature = total
+        .invalid_signature
+        .saturating_add(add.invalid_signature);
+    total.replay = total.replay.saturating_add(add.replay);
+    total.timestamp_skew = total.timestamp_skew.saturating_add(add.timestamp_skew);
+    total.unsigned_rejected = total
+        .unsigned_rejected
+        .saturating_add(add.unsigned_rejected);
 }

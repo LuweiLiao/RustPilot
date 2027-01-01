@@ -1,9 +1,11 @@
 //! MAVLink v2 signing gate: every inbound frame is checked against the host's signing
 //! policy before the router acts on it.
 
-use super::{handle_gcs_frame, GcsHost, MavLinkSink};
-use rp_ap_compat::mavlink_gcs::GcsInboundFrame;
+use super::{handle_common_offboard_frame, handle_gcs_frame, handle_service_frame};
+use super::{GcsHost, MavLinkSink};
+use rp_ap_compat::mavlink_gcs::{decode_gcs_mavlink_v2, GcsInboundFrame};
 use rp_ap_compat::mavlink_signing::VerifyResult;
+use rp_ap_compat::{decode_common_inbound, decode_service_inbound};
 
 /// Inbound frames dropped by the signing gate, by reason.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -57,4 +59,47 @@ pub async fn handle_signed_gcs_frame<H: GcsHost>(
         handle_gcs_frame(h, frame, raw, seq, sink).await;
     }
     r
+}
+
+/// What [`dispatch_inbound_frame`] did with a complete inbound frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InboundOutcome {
+    /// Passed the signing gate and was handled by one of the routers.
+    Dispatched,
+    /// Dropped by the signing gate (counted in the reject counters).
+    Rejected(VerifyResult),
+    /// Not a message any router handles.
+    Unknown,
+}
+
+/// Single entry for every complete inbound frame on a link: service messages
+/// (`DISTANCE_SENSOR`, `LANDING_TARGET`, `ADSB_VEHICLE`, ...), offboard messages
+/// (`SET_ATTITUDE_TARGET`, `SET_POSITION_TARGET_*`, `COMMAND_INT`) and GCS messages are
+/// all checked by [`GcsHost::verify_inbound_signature`] before they are decoded and acted
+/// on, so no router is reachable around the signing gate.
+pub async fn dispatch_inbound_frame<H: GcsHost>(
+    h: &mut H,
+    raw: &[u8],
+    seq: &mut u8,
+    sink: MavLinkSink,
+    rejects: &mut SigningRejectCounters,
+) -> InboundOutcome {
+    let known = decode_service_inbound(raw).is_some()
+        || decode_common_inbound(raw).is_some()
+        || decode_gcs_mavlink_v2(raw).is_some();
+    if !known {
+        return InboundOutcome::Unknown;
+    }
+    let r = h.verify_inbound_signature(raw);
+    if !rejects.admit(r) {
+        return InboundOutcome::Rejected(r);
+    }
+    if let Some(service) = decode_service_inbound(raw) {
+        handle_service_frame(h, service);
+    } else if let Some(common) = decode_common_inbound(raw) {
+        handle_common_offboard_frame(h, common);
+    } else if let Some(frame) = decode_gcs_mavlink_v2(raw) {
+        handle_gcs_frame(h, frame, raw, seq, sink).await;
+    }
+    InboundOutcome::Dispatched
 }

@@ -185,7 +185,7 @@ impl FastLoopKernel {
                 pid.set_rate_imax([p.atc_rat_rll_imax, p.atc_rat_pit_imax, p.atc_rat_yaw_imax]);
                 pid
             },
-            allocator: DynamicAllocator::from_frame_class(p.frame_class),
+            allocator: DynamicAllocator::from_frame_class_and_type(p.frame_class, p.frame_type),
             motor_test: MotorTestController::new(),
             prev_sat: AllocationStatus::default(),
             fast_att: rp_math::Quat::identity(),
@@ -359,7 +359,7 @@ impl FastLoopKernel {
             pos_ned: self.last_anchor.pos_ned,
             vel_ned: self.last_anchor.vel_ned,
             airspeed_mps: None,
-            active_ekf_lane: 0,
+            active_ekf_lane: self.last_anchor.active_ekf_lane,
             attitude_healthy: self.last_anchor.attitude_healthy && healthy_mask != 0,
             position_healthy: self.last_anchor.position_healthy,
         }

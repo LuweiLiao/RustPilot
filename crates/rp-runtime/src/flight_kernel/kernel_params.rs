@@ -116,8 +116,10 @@ impl FastLoopKernel {
     fn apply_selected(&mut self, p: &CoreParams, g: Groups<'_>) {
         let old = self.params;
         let p = &hold_skipped(p, &old, g);
-        if g.changed(&[ParamGroupId::Frame]) && p.frame_class != old.frame_class {
-            self.allocator = DynamicAllocator::from_frame_class(p.frame_class);
+        let frame = (p.frame_class, p.frame_type);
+        if g.changed(&[ParamGroupId::Frame]) && frame != (old.frame_class, old.frame_type) {
+            // FRAME_TYPE selects the geometry too (Quad X vs Quad Plus), not only FRAME_CLASS.
+            self.allocator = DynamicAllocator::from_frame_class_and_type(frame.0, frame.1);
             self.stall_ticks = [0; 16];
         }
         if g.changed(&[ParamGroupId::Ins]) {

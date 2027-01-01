@@ -1,19 +1,16 @@
 //! 标准 DShot150/300/600 16-bit 帧编码器与双向 DShot 21-bit GCR eRPM 解码器。
+//!
+//! 帧编码、油门映射与 eRPM 解码的唯一实现在 `rp_pal::dshot`（L1），这里只保留驱动层
+//! 原有的签名（`encode_frame` 的 CRC 取反开关、`throttle_from_normalized` 的解锁门控）。
 
-/// DShot 最小有效油门命令值（`0` = 停转，`1..=47` = 特殊指令，`48..=2047` = 油门）
-pub const DSHOT_MIN_THROTTLE: u16 = 48;
-pub const DSHOT_MAX_THROTTLE: u16 = 2047;
-
-pub use rp_pal::dshot::DShotRate;
+pub use rp_pal::dshot::{decode_bdshot_erpm, DShotRate, DSHOT_MAX_THROTTLE, DSHOT_MIN_THROTTLE};
 
 /// 将归一化电机油门 `[0.0, 1.0]` 映射为 11-bit DShot 数值（未解锁返回 `0`）
 pub fn throttle_from_normalized(norm: f32, armed: bool) -> u16 {
-    if !armed || !norm.is_finite() || norm <= 0.0 {
+    if !armed {
         return 0;
     }
-    let c = norm.clamp(0.0, 1.0);
-    let span = (DSHOT_MAX_THROTTLE - DSHOT_MIN_THROTTLE) as f32;
-    DSHOT_MIN_THROTTLE + ((c * span + 0.5) as u16)
+    rp_pal::dshot::throttle_from_normalized(norm)
 }
 
 /// 编码 16-bit DShot 帧：11-bit `throttle` + 1-bit `telemetry` + 4-bit CRC
@@ -22,67 +19,17 @@ pub fn throttle_from_normalized(norm: f32, armed: bool) -> u16 {
 /// - `inverted_crc = true`：双向 DShot（CRC 按位取反）
 #[inline]
 pub const fn encode_frame(throttle_11bit: u16, telemetry: bool, inverted_crc: bool) -> u16 {
-    let value = ((throttle_11bit & 0x07FF) << 1) | (telemetry as u16);
-    let raw_crc = (value ^ (value >> 4) ^ (value >> 8)) & 0x0F;
-    let crc = if inverted_crc {
-        (!raw_crc) & 0x0F
+    if inverted_crc {
+        rp_pal::dshot::encode_bdshot_frame(throttle_11bit, telemetry)
     } else {
-        raw_crc
-    };
-    (value << 4) | crc
+        rp_pal::dshot::encode_dshot_frame(throttle_11bit, telemetry)
+    }
 }
 
-/// 4b/5b GCR 编码表（Betaflight / BLHeli_32 / AM32 官方映射）
+/// 4b/5b GCR 编码表（Betaflight / BLHeli_32 / AM32 官方映射），仅供仿真编码器使用
 const GCR_ENCODE: [u8; 16] = [
     0x19, 0x1B, 0x12, 0x13, 0x1D, 0x15, 0x16, 0x17, 0x1A, 0x09, 0x0A, 0x0B, 0x1E, 0x0D, 0x0E, 0x0F,
 ];
-
-/// 5b/4b GCR 解码查表（`0xFF` 表示非法符号）
-const GCR_DECODE: [u8; 32] = [
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // 0x00..=0x07
-    0xFF, 0x09, 0x0A, 0x0B, 0xFF, 0x0D, 0x0E, 0x0F, // 0x08..=0x0F
-    0xFF, 0xFF, 0x02, 0x03, 0xFF, 0x05, 0x06, 0x07, // 0x10..=0x17
-    0xFF, 0x00, 0x08, 0x01, 0xFF, 0x04, 0x0C, 0xFF, // 0x18..=0x1F
-];
-
-/// 解码双向 DShot 21-bit 线级 GCR 遥测字 -> 电转速 `eRPM`
-///
-/// 步骤：
-/// 1. 21-bit 边沿差分异或 `gcr20 = (raw21 ^ (raw21 >> 1)) & 0xFFFFF`
-/// 2. 4 个 5-bit GCR 符号查表还原 16-bit 数据字（任一非法符号返回 `None`）
-/// 3. 校验 4-bit 取反 CRC（不匹配返回 `None`）
-/// 4. 12-bit 浮点尾数/指数 `eee_mmmmmmmmm` 还原周期（μs）并换算为 `eRPM`（`0x0FFF` 表示停转 `0`）
-pub fn decode_bdshot_erpm(raw21: u32) -> Option<u32> {
-    let gcr20 = (raw21 ^ (raw21 >> 1)) & 0x000F_FFFF;
-
-    let n3 = GCR_DECODE[((gcr20 >> 15) & 0x1F) as usize];
-    let n2 = GCR_DECODE[((gcr20 >> 10) & 0x1F) as usize];
-    let n1 = GCR_DECODE[((gcr20 >> 5) & 0x1F) as usize];
-    let n0 = GCR_DECODE[(gcr20 & 0x1F) as usize];
-    if (n3 | n2 | n1 | n0) & 0xF0 != 0 {
-        return None;
-    }
-
-    let word16 = ((n3 as u16) << 12) | ((n2 as u16) << 8) | ((n1 as u16) << 4) | (n0 as u16);
-    let val12 = word16 >> 4;
-    let rx_crc = (word16 & 0x0F) as u8;
-    let calc_crc = (!(val12 ^ (val12 >> 4) ^ (val12 >> 8))) as u8 & 0x0F;
-    if rx_crc != calc_crc {
-        return None;
-    }
-
-    if val12 == 0x0FFF {
-        return Some(0);
-    }
-
-    let shift = (val12 >> 9) & 0x07;
-    let mantissa = val12 & 0x01FF;
-    let period_us = (mantissa as u32) << shift;
-    if period_us == 0 {
-        return Some(0);
-    }
-    Some((60_000_000 + (period_us / 2)) / period_us)
-}
 
 /// 将电周期 `period_us`（μs，0 表示停转 `0x0FFF`）编码为 21-bit 双向 DShot GCR 线级帧（供 HIL/SITL 仿真与单元测试）
 pub fn encode_bdshot_period_21(period_us: u32) -> u32 {

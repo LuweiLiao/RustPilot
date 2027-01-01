@@ -34,9 +34,10 @@ pub use rp_runtime::state::*;
 #[cfg(feature = "renode-sim")]
 pub use control::publish_control_input;
 pub use control::{
-    ekf_mag_aligned, mark_rc_failsafe, modify_control_input, notify_param_update, publish_ext_mag,
-    publish_gnss_fix, publish_rc_input, read_control_input, read_current_params,
-    read_raw_mag_for_cal, set_arm_request, set_aux_servo_override, set_emergency_stop,
+    ekf_mag_aligned, mark_rc_failsafe, modify_control_input, notify_param_update,
+    notify_param_update_group, p1_cpu_load_permille, publish_ext_mag, publish_gnss_fix,
+    publish_rc_input, read_control_input, read_current_params, read_raw_mag_for_cal,
+    set_arm_request, set_aux_servo_override, set_emergency_stop,
 };
 pub use diag::diag_uart_task;
 pub use executors::start_rt_executors;
@@ -49,8 +50,8 @@ pub use renode::RtSensors;
 pub use requests::{is_esc_passthrough_active, set_esc_passthrough_request};
 pub use requests::{
     push_mission_sync, push_status_event, recv_blackbox, recv_cal_event, request_adsb_target,
-    request_am32_direction, request_calibration, request_guided_attitude,
-    request_guided_target_ned, request_landing_target, request_mode_switch,
+    request_am32_direction, request_calibration, request_guided_attitude_from,
+    request_guided_target_ned_from, request_landing_target, request_mode_switch_from,
     request_obstacle_sector, request_set_home, set_usb_connected_hint, try_recv_status_event,
     validate_and_start_motor_test,
 };

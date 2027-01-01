@@ -207,3 +207,20 @@ fn generations_skip_groups_that_did_not_move() {
     k.apply_params_with_generations(&p, &gens);
     assert!(matches!(k.allocator, DynamicAllocator::HexaX(_)));
 }
+
+#[test]
+fn all_motors_reading_zero_rpm_is_telemetry_loss_not_total_stall() {
+    let (mut k, mut i) = armed_fast_kernel();
+    hover(&mut i);
+    k.update_actuator_feedback(spinning(9000.0, 0xFFFF));
+    let hover_pwm = k.step(&i).act_cmd.pwm_us[0];
+    let confirm = (k.p1_freq_hz * STALL_CONFIRM_S) as usize;
+    let mut last = hover_pwm;
+    for _ in 0..confirm + 2 {
+        k.update_actuator_feedback(spinning(0.0, 0xFFFF));
+        last = k.step(&i).act_cmd.pwm_us[0];
+    }
+    assert_eq!(k.stalled_motor_mask(), 0, "no latch on a telemetry outage");
+    assert!(matches!(k.allocator, DynamicAllocator::QuadX(_)));
+    assert!(last + 20 >= hover_pwm, "thrust kept: {last} vs {hover_pwm}");
+}

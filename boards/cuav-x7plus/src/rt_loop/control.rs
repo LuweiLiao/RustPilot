@@ -1,10 +1,11 @@
 //! 控制输入、参数缓存与传感器旁路数据的读写接口。
 
 use rp_bus::RcInput;
-use rp_params::CoreParams;
+use rp_params::{CoreParams, ParamGroupId};
 use rp_protocols::ubx::GnssFix;
 use rp_runtime::state::{ExtMagSample, GnssSnapshot, RtControlInput};
 
+use super::executors::P1_PERIOD_US;
 use super::shared::{CELLS, CMD, LINK};
 use super::snapshot::read_snapshot;
 use crate::safety_buzzer;
@@ -120,11 +121,32 @@ pub fn read_gnss_fix() -> GnssSnapshot {
     CELLS.gnss.lock(|c| c.get())
 }
 
+/// 整体参数变更（恢复默认、标定结果等）：所有分组代号都递增。
 #[inline]
 pub fn notify_param_update(params: CoreParams) {
+    notify_param_update_group(params, None);
+}
+
+/// 单个参数变更：只递增它所在分组的代号（`None` 表示全部分组），P1 / P2 只重建该分组。
+pub fn notify_param_update_group(params: CoreParams, group: Option<ParamGroupId>) {
+    let gens = CELLS.param_gens.lock(|c| {
+        let mut g = c.get();
+        match group {
+            Some(id) => g.bump(id),
+            None => g.bump_all(),
+        }
+        c.set(g);
+        g
+    });
     CELLS.params.lock(|c| c.set(params));
-    CMD.p1_params.signal(params);
-    CMD.p2_params.signal(params);
+    CMD.p1_params.signal((params, gens));
+    CMD.p2_params.signal((params, gens));
+}
+
+/// P1 最近 1 s 窗口内单拍最长 CPU 时间占周期的千分比（`0..=1000`）。
+pub fn p1_cpu_load_permille() -> u16 {
+    let cpu_us = u64::from(read_snapshot().p1_max_cpu_us);
+    (cpu_us.saturating_mul(1000) / P1_PERIOD_US.max(1)).min(1000) as u16
 }
 
 #[inline]

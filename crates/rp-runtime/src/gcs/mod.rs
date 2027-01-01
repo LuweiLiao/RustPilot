@@ -10,6 +10,8 @@ mod command_messages;
 mod command_vehicle;
 mod commands;
 mod host;
+#[cfg(test)]
+mod inbound_gate_tests;
 mod mission;
 #[cfg(test)]
 mod mock_host;
@@ -25,7 +27,9 @@ mod tests;
 pub use host::GcsHost;
 pub use offboard::handle_common_offboard_frame;
 pub use service::handle_service_frame;
-pub use signing::{handle_signed_gcs_frame, SigningRejectCounters};
+pub use signing::{
+    dispatch_inbound_frame, handle_signed_gcs_frame, InboundOutcome, SigningRejectCounters,
+};
 
 use crate::state::CalCommand;
 use commands::command_long;

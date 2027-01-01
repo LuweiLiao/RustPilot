@@ -16,8 +16,8 @@ pub use packets::{
     ImuDecimPacket, LogDownloadJob, MissionSyncCmd, MotorTestCmd, RtControlInput,
 };
 pub use power_tone::{
-    power_lpf_step, power_raw_to_volts, tone_notes, PowerCalibration, PowerReadings, ToneNote,
-    TonePattern, ADC_MAX_COUNTS, ADC_VREF_V, LPF_ALPHA, VDD_3V3_DIVIDER_SCALE,
-    VDD_5V_DIVIDER_SCALE, VSERVO_DIVIDER_SCALE,
+    battery_voltage_range, power_lpf_step, power_raw_to_volts, tone_notes, PowerCalibration,
+    PowerReadings, ToneNote, TonePattern, ADC_MAX_COUNTS, ADC_VREF_V, LPF_ALPHA,
+    VDD_3V3_DIVIDER_SCALE, VDD_5V_DIVIDER_SCALE, VSERVO_DIVIDER_SCALE,
 };
 pub use snapshot::{cal_data_from_params, BoardHwSummary, RtSnapshot};
