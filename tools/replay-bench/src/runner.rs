@@ -74,6 +74,8 @@ pub fn run_replay(log: &ParsedLog, cfg: &ReplayConfig) -> ReplayReport {
             | LogEvent::Att { time_us, .. }
             | LogEvent::Xkf1 { time_us, .. }
             | LogEvent::Parm { time_us, .. } => *time_us,
+            // 互补/15 态基准不使用这些记录
+            LogEvent::Gps(_) | LogEvent::Rpki(_) | LogEvent::Rpko(_) => continue,
         };
         if ev_time > 0 {
             if first_time_us.is_none() {
@@ -218,7 +220,7 @@ pub fn run_replay(log: &ParsedLog, cfg: &ReplayConfig) -> ReplayReport {
                     eskf_acc.push_alt(eskf.altitude_m(), -pd);
                 }
             }
-            LogEvent::Parm { .. } => {}
+            LogEvent::Parm { .. } | LogEvent::Gps(_) | LogEvent::Rpki(_) | LogEvent::Rpko(_) => {}
         }
     }
 

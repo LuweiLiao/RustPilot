@@ -22,7 +22,7 @@ pub const fn df_format_char_size(ch: u8) -> Option<usize> {
         b'i' | b'I' | b'f' | b'e' | b'E' | b'L' | b'n' => Some(4),
         b'q' | b'Q' | b'd' => Some(8),
         b'N' => Some(16),
-        b'Z' => Some(64),
+        b'Z' | b'a' => Some(64),
         _ => None,
     }
 }

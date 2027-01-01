@@ -2,9 +2,11 @@
 //!
 //! 兼容 Mission Planner / PlotJuggler / pymavlink `DFReader` / `replay-bench`，
 //! 覆盖自描述头 `FMT` 以及 `PARM` / `ATT` / `IMU` / `RCOU` / `BARO` / `MAG` / `MSG` /
-//! `GPS` / `MODE` / `EV` / `VIBE` / `XKF1` 共 13 种标准记录格式。
+//! `GPS` / `MODE` / `EV` / `VIBE` / `XKF1` 共 13 种标准记录格式；
+//! 另有扩展记录 `ISBH` / `ISBD` / `RPKI` / `RPKO`（见 `DF_EXTENDED_FMTS`）。
 
 mod encode;
+mod ext;
 mod spec;
 #[cfg(test)]
 mod tests;
@@ -14,6 +16,7 @@ pub use encode::{
     df_encode_imu, df_encode_mag, df_encode_mode, df_encode_msg, df_encode_parm, df_encode_rcou,
     df_encode_vibe, df_encode_xkf1, df_format_char_size, df_format_total_len,
 };
+pub use ext::*;
 pub use spec::{
     DfFmtSpec, DF_EV_ARMED, DF_EV_AUTO_ARMED, DF_EV_DISARMED, DF_EV_EKF_ALT_RESET,
     DF_EV_LAND_COMPLETE, DF_EV_LAND_COMPLETE_MAYBE, DF_EV_NOT_LANDED, DF_EV_SET_HOME, DF_HEAD1,

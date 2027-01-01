@@ -2,12 +2,12 @@
 
 use super::*;
 
-struct MemDisk<const SECTORS: usize> {
+pub(super) struct MemDisk<const SECTORS: usize> {
     sectors: [[u8; 512]; SECTORS],
 }
 
 impl<const SECTORS: usize> MemDisk<SECTORS> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             sectors: [[0u8; 512]; SECTORS],
         }
@@ -272,7 +272,7 @@ fn fat32_directory_cluster_growth_dual_fat_mirroring_and_error_cases() {
     }
 }
 
-struct AsyncMemDisk<'a, const SECTORS: usize>(&'a mut MemDisk<SECTORS>);
+pub(super) struct AsyncMemDisk<'a, const SECTORS: usize>(pub(super) &'a mut MemDisk<SECTORS>);
 
 impl<const SECTORS: usize> AsyncBlockDevice512 for AsyncMemDisk<'_, SECTORS> {
     type Error = ();
@@ -286,7 +286,7 @@ impl<const SECTORS: usize> AsyncBlockDevice512 for AsyncMemDisk<'_, SECTORS> {
     }
 }
 
-fn block_on_ready<F: core::future::Future>(fut: F) -> F::Output {
+pub(super) fn block_on_ready<F: core::future::Future>(fut: F) -> F::Output {
     use core::task::{Context, Poll, Waker};
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);

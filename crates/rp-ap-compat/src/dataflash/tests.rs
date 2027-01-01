@@ -127,3 +127,63 @@ fn extended_records_encode_exact_fields() {
     assert!((f32::from_le_bytes(xkf1[19..23].try_into().unwrap()) - 180.0).abs() < 1e-5);
     assert!((f32::from_le_bytes(xkf1[31..35].try_into().unwrap()) - 0.25).abs() < 1e-6);
 }
+
+#[test]
+fn extended_fmt_specs_are_consistent_and_do_not_collide() {
+    let mut seen = [false; 256];
+    for spec in DF_STANDARD_FMTS.iter().chain(super::DF_EXTENDED_FMTS) {
+        assert!(!seen[spec.msg_type as usize], "duplicate {}", spec.name);
+        seen[spec.msg_type as usize] = true;
+        assert_eq!(
+            df_format_total_len(spec.format),
+            Some(spec.msg_len as usize),
+            "FMT length mismatch for {}",
+            spec.name
+        );
+        assert!(spec.format.len() <= 16 && spec.columns.len() <= 64);
+        assert_eq!(spec.columns.split(',').count(), spec.format.len());
+    }
+}
+
+#[test]
+fn isb_and_replay_records_place_fields_at_fmt_offsets() {
+    let mut isbh = [0u8; super::DF_LEN_ISBH];
+    super::df_encode_isbh(
+        &super::DfIsbh {
+            time_us: 10,
+            batch_seq: 0x0201,
+            sensor_type: super::DF_ISB_TYPE_GYRO,
+            instance: 2,
+            mul: 938,
+            sample_count: 64,
+            sample_us: 5,
+            sample_rate_hz: 8000.0,
+        },
+        &mut isbh,
+    );
+    assert_eq!(&isbh[11..15], &[0x01, 0x02, 1, 2]);
+    assert_eq!(u16::from_le_bytes(isbh[15..17].try_into().unwrap()), 938);
+    assert_eq!(u64::from_le_bytes(isbh[19..27].try_into().unwrap()), 5);
+
+    let mut isbd = [0xFFu8; super::DF_LEN_ISBD];
+    super::df_encode_isbd(11, 7, 1, [&[1, -2], &[3], &[-32768]], &mut isbd);
+    assert_eq!(&isbd[11..17], &[7, 0, 1, 0, 1, 0]);
+    assert_eq!(i16::from_le_bytes(isbd[17..19].try_into().unwrap()), -2);
+    assert_eq!(i16::from_le_bytes(isbd[19..21].try_into().unwrap()), 0);
+    assert_eq!(i16::from_le_bytes(isbd[79..81].try_into().unwrap()), 3);
+    assert_eq!(
+        i16::from_le_bytes(isbd[143..145].try_into().unwrap()),
+        -32768
+    );
+
+    let mut rpko = [0u8; super::DF_LEN_RPKO];
+    let rec = super::DfRpko {
+        time_us: 12,
+        lane: 1,
+        terrain_m: 4.5,
+        ..Default::default()
+    };
+    super::df_encode_rpko(&rec, &mut rpko);
+    assert_eq!(rpko[11], 1);
+    assert_eq!(f32::from_le_bytes(rpko[56..60].try_into().unwrap()), 4.5);
+}

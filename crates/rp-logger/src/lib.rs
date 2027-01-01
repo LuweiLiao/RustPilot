@@ -12,18 +12,20 @@
 pub mod blackbox;
 pub mod fat32;
 
-pub use blackbox::{BlackboxStore, SCRIPT_MAX_BYTES};
+pub use blackbox::{
+    BlackboxStore, ImuBatch, ImuBatchSampler, ISB_ACCEL_MUL, ISB_GYRO_MUL, SCRIPT_MAX_BYTES,
+};
 pub use fat32::{
     format_83_name, format_log_filename_83, format_minimal_fat32, format_minimal_fat32_at,
     parse_log_filename_83, AsyncBlockDevice512, BlockDevice512, Fat32Error, Fat32FileHandle,
-    Fat32Volume, FatName83,
+    Fat32Volume, FatName83, LogFileEntry,
 };
+pub use rp_params::CoreParams;
 
 use rp_ap_compat::{
     df_encode_att, df_encode_fmt, df_encode_parm, df_encode_rcou, DF_MSG_ATT, DF_MSG_FMT,
     DF_MSG_PARM, DF_MSG_RCOU,
 };
-use rp_params::CoreParams;
 
 /// 固定容量静态日志缓冲（`N` 通常为 64KB~256KB）
 #[derive(Clone, Debug)]

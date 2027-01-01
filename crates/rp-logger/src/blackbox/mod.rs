@@ -11,11 +11,18 @@
 //!
 //! 本文件单一职责：门面层，定义 `BlackboxStore` 结构、构造与板级信息 / Wasm 脚本槽访问。
 
+mod batch;
 mod records;
 mod ring;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_batch;
+#[cfg(test)]
+mod tests_ram;
 mod vfs;
+
+pub use batch::{ImuBatch, ImuBatchSampler, ISB_ACCEL_MUL, ISB_GYRO_MUL};
 
 use core::fmt;
 
@@ -48,6 +55,8 @@ pub struct BlackboxStore<const RAM_CAP: usize> {
     script_write_len: usize,
     script_revision: u32,
     script_dirty: bool,
+    /// 下一个 `ISBH.N` 批次序号
+    isb_seq: u16,
 }
 
 impl<const RAM_CAP: usize> fmt::Debug for BlackboxStore<RAM_CAP> {
@@ -88,6 +97,7 @@ impl<const RAM_CAP: usize> BlackboxStore<RAM_CAP> {
             script_write_len: 0,
             script_revision: 0,
             script_dirty: false,
+            isb_seq: 0,
         }
     }
 

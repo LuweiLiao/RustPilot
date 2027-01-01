@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use rp_ap_compat::{DfRpki, DfRpko};
+
 /// 单条 `FMT` 自描述消息格式定义
 #[derive(Clone, Debug)]
 pub struct FormatDef {
@@ -19,6 +21,8 @@ pub enum FieldValue {
     I64(i64),
     F64(f64),
     Text(String),
+    /// `a` 字段：`int16[32]`
+    Array(Vec<i16>),
 }
 
 impl FieldValue {
@@ -36,7 +40,7 @@ impl FieldValue {
             Self::U64(v) => Some(v as f32),
             Self::I64(v) => Some(v as f32),
             Self::F64(v) => Some(v as f32),
-            Self::Text(_) => None,
+            Self::Text(_) | Self::Array(_) => None,
         }
     }
 
@@ -96,6 +100,46 @@ pub enum LogEvent {
         name: String,
         value: f32,
     },
+    Gps(GpsFix),
+    Rpki(DfRpki),
+    Rpko(DfRpko),
+}
+
+/// 一帧 GNSS 定位
+#[derive(Copy, Clone, Debug)]
+pub struct GpsFix {
+    pub time_us: u64,
+    pub status: u8,
+    pub lat_deg: f64,
+    pub lng_deg: f64,
+    pub alt_m: f64,
+    pub speed_mps: f32,
+    pub course_deg: Option<f32>,
+    pub vz_mps: f32,
+}
+
+/// 由一条 `ISBH` 和若干 `ISBD` 拼成的高速采样批次（物理值 = 样本 / `mul`）
+#[derive(Clone, Debug)]
+pub struct IsbBatch {
+    pub time_us: u64,
+    pub batch_seq: u16,
+    pub sensor_type: u8,
+    pub instance: u8,
+    pub mul: u16,
+    pub sample_count: usize,
+    pub sample_us: u64,
+    pub sample_rate_hz: f32,
+    pub x: Vec<i16>,
+    pub y: Vec<i16>,
+    pub z: Vec<i16>,
+    /// 已接收的 `ISBD` 块数
+    pub blocks: usize,
+}
+
+impl IsbBatch {
+    pub fn is_complete(&self) -> bool {
+        self.x.len() >= self.sample_count
+    }
 }
 
 /// 日志记录计数统计
@@ -110,6 +154,13 @@ pub struct LogCounts {
     pub att: usize,
     pub xkf1: usize,
     pub parm: usize,
+    pub gps: usize,
+    pub isbh: usize,
+    pub isbd: usize,
+    pub rpki: usize,
+    pub rpko: usize,
+    /// 字段解码失败、`ISBD` 无法归属或批次不完整
+    pub decode_errors: usize,
     pub skipped_bytes: usize,
 }
 
@@ -120,4 +171,5 @@ pub struct ParsedLog {
     pub events: Vec<LogEvent>,
     pub params: HashMap<String, f32>,
     pub counts: LogCounts,
+    pub isb_batches: Vec<IsbBatch>,
 }

@@ -12,3 +12,6 @@ rp-math.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rp-logger.workspace = true

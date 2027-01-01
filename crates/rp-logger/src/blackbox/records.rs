@@ -3,9 +3,9 @@
 use rp_ap_compat::dataflash::{
     df_encode_att, df_encode_baro, df_encode_ev, df_encode_fmt_spec, df_encode_gps, df_encode_imu,
     df_encode_mag, df_encode_mode, df_encode_msg, df_encode_parm, df_encode_rcou, df_encode_vibe,
-    df_encode_xkf1, DF_LEN_ATT, DF_LEN_BARO, DF_LEN_EV, DF_LEN_FMT, DF_LEN_GPS, DF_LEN_IMU,
-    DF_LEN_MAG, DF_LEN_MODE, DF_LEN_MSG, DF_LEN_PARM, DF_LEN_RCOU, DF_LEN_VIBE, DF_LEN_XKF1,
-    DF_STANDARD_FMTS,
+    df_encode_xkf1, DF_EXTENDED_FMTS, DF_LEN_ATT, DF_LEN_BARO, DF_LEN_EV, DF_LEN_FMT, DF_LEN_GPS,
+    DF_LEN_IMU, DF_LEN_MAG, DF_LEN_MODE, DF_LEN_MSG, DF_LEN_PARM, DF_LEN_RCOU, DF_LEN_VIBE,
+    DF_LEN_XKF1, DF_STANDARD_FMTS,
 };
 use rp_params::CoreParams;
 
@@ -26,9 +26,10 @@ impl<const RAM_CAP: usize> BlackboxStore<RAM_CAP> {
         self.ram_len = 0;
         self.ram_dropped_bytes = 0;
         self.total_records = 0;
+        self.isb_seq = 0;
 
         let mut fmt = [0u8; DF_LEN_FMT];
-        for spec in DF_STANDARD_FMTS {
+        for spec in DF_STANDARD_FMTS.iter().chain(DF_EXTENDED_FMTS) {
             df_encode_fmt_spec(spec, &mut fmt);
             self.push_record(&fmt);
         }
