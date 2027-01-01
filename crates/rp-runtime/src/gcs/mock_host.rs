@@ -6,6 +6,7 @@ use crate::state::{
     CalCommand, GcsMissionState, GuidedAttitudeCommand, LogDownloadJob, MissionSyncCmd,
     PowerReadings, RtControlInput, RtSnapshot, TonePattern,
 };
+use rp_ap_compat::mavlink_signing::{MavlinkSigner, VerifyResult};
 use rp_flight_core::{
     LandingTargetObservation, MotorTestRejectReason, MotorTestRequest, TrafficTarget,
 };
@@ -30,6 +31,7 @@ pub(super) struct MockGcsHost {
     pub(super) mission: GcsMissionState,
     pub(super) syncs: Vec<MissionSyncCmd>,
     pub(super) core: CoreParams,
+    pub(super) signer: Option<MavlinkSigner<4>>,
 }
 impl MockGcsHost {
     pub(super) fn new() -> Self {
@@ -50,6 +52,7 @@ impl MockGcsHost {
             mission: GcsMissionState::new(),
             syncs: Vec::new(),
             core: CoreParams::default(),
+            signer: None,
         }
     }
 }
@@ -224,4 +227,11 @@ impl GcsHost for MockGcsHost {
         (None, None)
     }
     fn notify_wasm_hot_reload(&mut self, _: u32) {}
+    fn verify_inbound_signature(&mut self, raw: &[u8]) -> VerifyResult {
+        let now_10us = self.now_us() / 10;
+        match self.signer.as_mut() {
+            Some(s) => s.verify_frame(raw, now_10us),
+            None => VerifyResult::Disabled,
+        }
+    }
 }

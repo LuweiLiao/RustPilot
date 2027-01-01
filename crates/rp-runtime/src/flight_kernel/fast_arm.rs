@@ -4,8 +4,8 @@ use super::{ArmStage, FastLoopInput, FastLoopKernel, FastLoopOutput};
 use crate::state::TonePattern;
 use rp_bus::{ActuatorCommand, ImuFiltered, TimestampUs, VehicleState};
 use rp_control::{
-    apply_multicopter_idle_scaling_with_ground_state, ActuatorFeedback, AllocationStatus,
-    ControlAllocator, InnerLoopController,
+    apply_multicopter_idle_scaling_with_ground_state, AllocationStatus, ControlAllocator,
+    InnerLoopController,
 };
 use rp_flight_core::{Armed, Disarmed, FailsafeAction, PreArmChecks, SafetyOutputStage};
 
@@ -171,6 +171,8 @@ impl FastLoopKernel {
         self.pid.reset();
         self.prev_sat = AllocationStatus::default();
         self.on_ground = true;
+        self.last_motor_cmd = [0.0; 16];
+        self.stall_ticks = [0; 16];
         let d = s.disarm();
         let frame = d.safe_disarmed_frame(now);
         (ArmStage::Disarmed(d), frame)
@@ -194,9 +196,9 @@ impl FastLoopKernel {
             self.on_ground,
         );
         let mut n = [0.0; 16];
-        self.prev_sat = self
-            .allocator
-            .allocate(&w, &ActuatorFeedback::default(), &mut n);
+        let feedback = self.allocation_feedback();
+        self.prev_sat = self.allocator.allocate(&w, &feedback, &mut n);
+        self.last_motor_cmd = n;
         let mc = self.allocator.multicopter_motor_count();
         if mc > 0 {
             apply_multicopter_idle_scaling_with_ground_state(

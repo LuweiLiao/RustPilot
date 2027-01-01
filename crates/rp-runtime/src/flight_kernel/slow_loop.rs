@@ -1,13 +1,20 @@
-//! Slow loop kernel: tick input/output records, state, navigation commands and the per tick pipeline.
+//! Slow loop kernel: tick input/output records, state and the per tick pipeline.
 
+use super::ekf_lanes::EkfLanes;
+use super::slow_authority::SetpointRouting;
+use super::slow_sensors::{AuxObservations, SensorDelays};
 use crate::state::*;
 use rp_bus::{ImuFiltered, TimestampUs, VehicleState};
 use rp_control::FftPeakTracker;
 use rp_drivers::ms5611::Ms5611Prom;
-use rp_estimator::{Eskf3Core, EskfConfig, StateEstimator};
-use rp_flight_core::{AdvancedFailsafeArbiter, FailsafeAction, FailsafeInputs, FlightModeManager};
+use rp_estimator::{EskfConfig, LaneResetEvent};
+use rp_flight_core::{
+    AdvancedFailsafeArbiter, AuthorityConfig, AuthoritySource, ControlAuthorityArbiter,
+    FailsafeAction, FailsafeInputs, FlightModeManager,
+};
 use rp_math::Vec3;
-use rp_params::CoreParams;
+use rp_params::{CoreParams, ParamGenerations};
+use rp_vehicles::FlightMode;
 
 #[derive(Copy, Clone, Debug)]
 pub struct SlowLoopInput {
@@ -54,6 +61,18 @@ pub struct SlowLoopOutput {
     pub auto_disarm_requested: bool,
     pub status_events: [Option<(u8, &'static str)>; 4],
     pub blackbox_sample: Option<BlackboxSample>,
+    /// EKF3 lane whose state is published this tick (same as `snapshot.active_ekf_lane`).
+    pub active_ekf_lane: u8,
+    /// Total EKF3 primary lane switches since boot.
+    pub ekf_lane_switches: u32,
+    /// Lane switch reset deltas, reported once on the tick the switch happened.
+    pub lane_reset: Option<LaneResetEvent>,
+    /// Source holding control authority after this tick's arbitration.
+    pub authority_source: Option<AuthoritySource>,
+    /// Source whose Guided setpoint is being flown; `None` once it was discarded.
+    pub setpoint_owner: Option<AuthoritySource>,
+    /// A setpoint was discarded this tick because its owner lost authority.
+    pub setpoint_discarded: bool,
 }
 impl Default for SlowLoopOutput {
     fn default() -> Self {
@@ -64,15 +83,28 @@ impl Default for SlowLoopOutput {
             auto_disarm_requested: false,
             status_events: [None; 4],
             blackbox_sample: None,
+            active_ekf_lane: 0,
+            ekf_lane_switches: 0,
+            lane_reset: None,
+            authority_source: None,
+            setpoint_owner: None,
+            setpoint_discarded: false,
         }
     }
 }
 pub struct SlowLoopKernel {
-    pub eskf: Eskf3Core,
+    /// One delayed-fusion 24 state EKF3 lane per physical IMU.
+    pub eskf: EkfLanes,
     pub fft_tracker: FftPeakTracker,
     pub mode_mgr: FlightModeManager,
     pub failsafe: AdvancedFailsafeArbiter,
+    /// Single owner of mode and setpoint authority (e-stop > safety > failsafe > pilot > GCS
+    /// > companion > script).
+    pub authority: ControlAuthorityArbiter,
+    pub delays: SensorDelays,
     pub params: CoreParams,
+    /// Parameter group generations applied by the last `apply_params_with_generations`.
+    pub param_gens: ParamGenerations,
     pub p2_dt_s: f32,
     pub p2_count: u32,
     pub cal_data: rp_estimator::SensorCalibrationData,
@@ -87,22 +119,38 @@ pub struct SlowLoopKernel {
     pub last_fft_peak_hz: f32,
     pub notch_target_hz: f32,
     pub prev_armed: bool,
+    /// Time of the latest tick; used for requests submitted between ticks.
+    pub now_us: u64,
+    pub(super) aux: AuxObservations,
+    pub(super) routing: SetpointRouting,
+    pub(super) authority_source: Option<AuthoritySource>,
 }
 impl core::fmt::Debug for SlowLoopKernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SlowLoopKernel")
             .field("p2_count", &self.p2_count)
+            .field("active_lane", &self.eskf.active_lane())
             .finish()
     }
 }
 impl SlowLoopKernel {
     pub fn new(p: &CoreParams, dt: f32) -> Self {
+        let mut eskf = EkfLanes::new(EskfConfig::default());
+        eskf.set_extended_enabled(p.ek3_enable);
+        let initial = FlightMode::Stabilize;
+        let mut authority = ControlAuthorityArbiter::new(AuthorityConfig::default());
+        // The boot mode is a system choice; seed it so leases can be granted once a
+        // human selects a Guided style mode.
+        let _ = authority.submit_mode_request(AuthoritySource::GcsCommand, initial, TimestampUs(0));
         Self {
-            eskf: Eskf3Core::new(EskfConfig::default()),
+            eskf,
             fft_tracker: FftPeakTracker::new(500.0, 20.0, 240.0),
-            mode_mgr: FlightModeManager::new(rp_vehicles::FlightMode::Stabilize),
+            mode_mgr: FlightModeManager::new(initial),
             failsafe: AdvancedFailsafeArbiter::default(),
+            authority,
+            delays: SensorDelays::default(),
             params: *p,
+            param_gens: ParamGenerations::new(),
             p2_dt_s: dt,
             p2_count: 0,
             cal_data: cal_data_from_params(p),
@@ -117,54 +165,42 @@ impl SlowLoopKernel {
             last_fft_peak_hz: 0.0,
             notch_target_hz: p.ins_hntch_freq_hz,
             prev_armed: false,
+            now_us: 0,
+            aux: AuxObservations::default(),
+            routing: SetpointRouting::new(initial),
+            authority_source: Some(AuthoritySource::GcsCommand),
         }
     }
-    pub fn apply_params(&mut self, p: &CoreParams) {
-        if p.frame_class != self.params.frame_class {
-            self.vehicle_class = rp_vehicles::VehicleClass::from_frame_class(p.frame_class);
-        }
-        self.params = *p;
-        self.cal_data = cal_data_from_params(p);
-        self.failsafe.apply_params(p);
-        self.mode_mgr.apply_params(p);
-        self.eskf.set_extended_enabled(p.ek3_enable);
+    pub fn eskf(&self) -> &EkfLanes {
+        &self.eskf
     }
-    pub fn zero_baro(&mut self) {
-        self.baro_alt_ref_m = None;
+    pub fn active_lane(&self) -> u8 {
+        self.eskf.active_lane()
     }
-    pub fn clear_mission(&mut self) {
-        self.mode_mgr.mission.clear();
+    pub fn lane_switch_count(&self) -> u32 {
+        self.eskf.switch_count()
     }
-    pub fn set_mission_item(&mut self, item: rp_flight_core::MissionItem) {
-        let _ = self.mode_mgr.mission.set_item(item);
+    pub fn last_lane_reset(&self) -> Option<LaneResetEvent> {
+        self.eskf.last_reset_event()
     }
-    pub fn set_home(&mut self, lat: i32, lon: i32, alt: f32) {
-        let s = self.eskf.vehicle_state();
-        self.mode_mgr.set_home_from_state(&s, lat, lon, alt);
+    pub fn authority_source(&self) -> Option<AuthoritySource> {
+        self.authority_source
     }
-    pub fn set_guided_target_ned(&mut self, t: [f32; 3]) {
-        self.mode_mgr.set_guided_target_ned(t);
+    /// Source whose Guided setpoint is currently flown.
+    pub fn setpoint_owner(&self) -> Option<AuthoritySource> {
+        self.routing.owner
     }
-    pub fn set_guided_attitude(&mut self, c: GuidedAttitudeCommand) {
-        self.mode_mgr
-            .set_guided_attitude(c.target_att, c.collective_thrust, c.attitude_mode);
+    /// Guided setpoints dropped because their owner lost authority.
+    pub fn setpoints_discarded(&self) -> u32 {
+        self.routing.discarded
     }
-    pub fn update_obstacle_sector(&mut self, n: usize, d: f32) {
-        let _ = self.mode_mgr.update_obstacle_sector(n, d);
-    }
-    pub fn update_landing_target(&mut self, x: rp_flight_core::LandingTargetObservation) {
-        self.mode_mgr.update_landing_target(x);
-    }
-    pub fn update_adsb_target(&mut self, x: rp_flight_core::TrafficTarget) {
-        self.mode_mgr.update_adsb_target(x);
-    }
-    pub fn request_mode_switch(&mut self, m: rp_vehicles::FlightMode) {
-        let s = self.eskf.vehicle_state();
-        let _ = self.mode_mgr.set_mode(m, &s);
-    }
+
     pub fn step(&mut self, i: &SlowLoopInput) -> SlowLoopOutput {
         self.p2_count += 1;
         let pkt = i.pkt;
+        let now = TimestampUs(pkt.timestamp_us.max(i.timestamp_us));
+        self.now_us = now.0;
+        self.routing.position_gate = i.position_healthy;
         let mut o = SlowLoopOutput::default();
         if self.p2_count == 1 {
             o.status_events[0] = Some((
@@ -177,14 +213,26 @@ impl SlowLoopKernel {
             ));
         }
         let mut state = self.propagate_imu(i, &pkt);
+        if let Some(ev) = self.eskf.take_reset_event() {
+            o.lane_reset = Some(ev);
+            o.status_events[1] = Some((4, lane_switch_banner(ev.to_lane)));
+        }
         self.fuse_baro(i, &pkt, &mut state);
         let raw_mag_for_cal = self.fuse_mag(i, &pkt, &mut state);
         self.fuse_gnss(i, &mut state);
+        self.fuse_aux(i, &mut state);
         if let Some(p) = self.fft_tracker.push_sample(pkt.fft_sample_x) {
             self.last_fft_peak_hz = p;
             self.notch_target_hz = p;
         }
-        let (action, auto) = self.evaluate_failsafe(i, &pkt, &state);
+        self.route_pilot_switch(i, now);
+        self.sync_external_mode(now);
+        self.apply_pending_setpoints(now);
+        let (action, auto) = self.evaluate_failsafe(i, &pkt, &state, now);
+        if self.poll_authority(i, &pkt, action, &state, now) {
+            o.setpoint_discarded = true;
+            o.status_events[2] = Some((4, "Guided setpoint authority lost: holding"));
+        }
         let sp = self.mode_mgr.update(
             self.p2_dt_s,
             self.vehicle_class,
@@ -215,32 +263,48 @@ impl SlowLoopKernel {
         }
         o.raw_mag_for_cal = raw_mag_for_cal;
         o.auto_disarm_requested = auto;
+        o.active_ekf_lane = self.eskf.active_lane();
+        o.ekf_lane_switches = self.eskf.switch_count();
+        o.authority_source = self.authority_source;
+        o.setpoint_owner = self.routing.owner;
         o
     }
 
+    /// Per IMU lanes when the fast loop supplied them, else the legacy voted sample
+    /// broadcast to every lane.
     fn propagate_imu(&mut self, i: &SlowLoopInput, pkt: &ImuDecimPacket) -> VehicleState {
-        let ts = TimestampUs(pkt.timestamp_us.max(i.timestamp_us));
-        let filt = ImuFiltered {
-            sample_time: ts,
-            gyro: Vec3::new(pkt.avg_gyro[0], pkt.avg_gyro[1], pkt.avg_gyro[2]),
-            accel: Vec3::new(pkt.avg_accel[0], pkt.avg_accel[1], pkt.avg_accel[2]),
-            delta_angle_rad: pkt.avg_gyro.map(|v| v * pkt.dt_s),
-            delta_vel_mps: pkt.avg_accel.map(|v| v * pkt.dt_s),
-            delta_dt_s: pkt.dt_s,
-            healthy: pkt.imu_healthy,
+        let dt = if pkt.dt_s.is_finite() && pkt.dt_s > 0.0 {
+            pkt.dt_s
+        } else {
+            self.p2_dt_s
         };
-        let mut state = self.eskf.update_imu(&filt, pkt.dt_s);
+        let mut state = if pkt.imu_lanes.iter().any(Option::is_some) {
+            self.eskf.update_imu_lanes(&pkt.imu_lanes, dt)
+        } else {
+            let filt = ImuFiltered {
+                sample_time: TimestampUs(pkt.timestamp_us.max(i.timestamp_us)),
+                gyro: Vec3::new(pkt.avg_gyro[0], pkt.avg_gyro[1], pkt.avg_gyro[2]),
+                accel: Vec3::new(pkt.avg_accel[0], pkt.avg_accel[1], pkt.avg_accel[2]),
+                delta_angle_rad: pkt.avg_gyro.map(|v| v * pkt.dt_s),
+                delta_vel_mps: pkt.avg_accel.map(|v| v * pkt.dt_s),
+                delta_dt_s: pkt.dt_s,
+                healthy: pkt.imu_healthy,
+            };
+            self.eskf.update_imu(&filt, pkt.dt_s)
+        };
         state.position_healthy = state.position_healthy && i.position_healthy;
         state
     }
 
-    /// Runs the failsafe arbiter and applies its action to the mode manager.
+    /// Runs the failsafe arbiter and applies its action to the mode manager; a mode it
+    /// forces is recorded with the authority arbiter as `Failsafe`.
     /// Returns the action and whether an automatic disarm was requested.
     fn evaluate_failsafe(
         &mut self,
         i: &SlowLoopInput,
         pkt: &ImuDecimPacket,
         state: &VehicleState,
+        now: TimestampUs,
     ) -> (FailsafeAction, bool) {
         let fs = self.failsafe.evaluate(
             self.p2_dt_s,
@@ -271,8 +335,13 @@ impl SlowLoopKernel {
             self.mode_mgr.reset_for_arm(state);
         }
         if pkt.armed {
+            let before = self.mode_mgr.mode();
             self.mode_mgr
                 .apply_failsafe_action(action, state, self.vehicle_class);
+            let after = self.mode_mgr.mode();
+            if after != before {
+                self.record_failsafe_mode(after, now);
+            }
         }
         let auto = pkt.armed && self.mode_mgr.take_auto_disarm_request();
         self.prev_armed = pkt.armed;
@@ -300,5 +369,13 @@ impl SlowLoopKernel {
             mask |= PREARM_BIT_ESTOP;
         }
         mask
+    }
+}
+
+const fn lane_switch_banner(lane: u8) -> &'static str {
+    match lane {
+        0 => "EKF3 lane switch: IMU0 primary",
+        1 => "EKF3 lane switch: IMU1 primary",
+        _ => "EKF3 lane switch: IMU2 primary",
     }
 }

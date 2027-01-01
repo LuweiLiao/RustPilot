@@ -5,7 +5,8 @@ use crate::state::{
 };
 use rp_bus::{ActuatorCommand, ImuFiltered, ImuSample, TimestampUs, VehicleState};
 use rp_control::{
-    AllocationStatus, BiquadLpf, CascadedPidController, DynamicAllocator, HarmonicNotchBank,
+    ActuatorFeedback, AllocationStatus, BiquadLpf, CascadedPidController, DynamicAllocator,
+    HarmonicNotchBank,
 };
 use rp_estimator::{
     AccelCalibrator, BootGyroCalState, BootGyroCalibrator, GyroCalibrator, ImuFrontend,
@@ -14,7 +15,7 @@ use rp_estimator::{
 use rp_flight_core::{Armed, Disarmed, MotorTestController, SafetyOutputStage};
 use rp_flight_core::{MotorTestRejectReason, MotorTestRequest};
 use rp_math::Vec3;
-use rp_params::CoreParams;
+use rp_params::{CoreParams, ParamGenerations};
 
 #[derive(Copy, Clone, Debug)]
 pub struct FastLoopInput {
@@ -133,6 +134,16 @@ pub struct FastLoopKernel {
     pub last_imu2_accel: [f32; 3],
     pub last_imu3_gyro: [f32; 3],
     pub last_imu3_accel: [f32; 3],
+    /// Parameter group generations applied by the last `apply_params_with_generations`.
+    pub param_gens: ParamGenerations,
+    pub(super) actuator_fb: ActuatorFeedback,
+    pub(super) fb_tick: Option<u32>,
+    pub(super) last_feedback: ActuatorFeedback,
+    pub(super) last_motor_cmd: [f32; 16],
+    pub(super) stall_ticks: [u16; 16],
+    /// eRPM telemetry (not the slow loop FFT peak) is steering the notch.
+    pub(super) erpm_notch_active: bool,
+    pub(super) lanes: super::decimation::LaneAccumulators,
 }
 #[derive(Debug)]
 pub enum ArmStage {
@@ -151,18 +162,20 @@ impl FastLoopKernel {
     pub fn new(p: &CoreParams, f: f32, d: u8, r: bool) -> Self {
         let mut boot_gyro_cal = BootGyroCalibrator::new();
         boot_gyro_cal.start_boot_cal(f as u32);
+        let mut notch = HarmonicNotchBank::new(
+            f,
+            p.ins_hntch_freq_hz,
+            p.ins_hntch_bw_hz,
+            p.ins_hntch_att_db,
+        );
+        notch.update_harmonic_mask(p.ins_hntch_hmncs);
         Self {
             voter: MultiImuVoter::new(VoterConfig::default()),
             per_imu_cal: PerImuCalibration::new(cal_data_from_params(p)),
             boot_gyro_cal,
             gyro_cal: GyroCalibrator::new(),
             accel_cal: AccelCalibrator::new().with_samples_per_face(256),
-            notch: HarmonicNotchBank::new(
-                f,
-                p.ins_hntch_freq_hz,
-                p.ins_hntch_bw_hz,
-                p.ins_hntch_att_db,
-            ),
+            notch,
             imu_front: ImuFrontend::new(f, p.gyro_lpf_hz, 20.0),
             fft_lpf: BiquadLpf::new(f, 160.0),
             arm_stage: ArmStage::Disarmed(SafetyOutputStage::new_disarmed()),
@@ -204,32 +217,15 @@ impl FastLoopKernel {
             last_imu2_accel: [0.0, 0.0, -9.80665],
             last_imu3_gyro: [0.0; 3],
             last_imu3_accel: [0.0, 0.0, -9.80665],
+            param_gens: ParamGenerations::new(),
+            actuator_fb: ActuatorFeedback::default(),
+            fb_tick: None,
+            last_feedback: ActuatorFeedback::default(),
+            last_motor_cmd: [0.0; 16],
+            stall_ticks: [0; 16],
+            erpm_notch_active: false,
+            lanes: Default::default(),
         }
-    }
-    pub fn apply_params(&mut self, p: &CoreParams) {
-        if p.frame_class != self.params.frame_class {
-            self.allocator = DynamicAllocator::from_frame_class(p.frame_class);
-        }
-        if (p.gyro_lpf_hz - self.params.gyro_lpf_hz).abs() > 1e-3 {
-            self.imu_front = ImuFrontend::new(self.p1_freq_hz, p.gyro_lpf_hz, 20.0);
-        }
-        if (p.ins_hntch_freq_hz - self.params.ins_hntch_freq_hz).abs() > 1e-3
-            || (p.ins_hntch_bw_hz - self.params.ins_hntch_bw_hz).abs() > 1e-3
-            || (p.ins_hntch_att_db - self.params.ins_hntch_att_db).abs() > 1e-3
-        {
-            self.notch = HarmonicNotchBank::new(
-                self.p1_freq_hz,
-                p.ins_hntch_freq_hz,
-                p.ins_hntch_bw_hz,
-                p.ins_hntch_att_db,
-            );
-        }
-        self.per_imu_cal = PerImuCalibration::new(cal_data_from_params(p));
-        self.pid
-            .set_d_lpf_hz_axes([p.atc_rat_rll_fltd, p.atc_rat_pit_fltd, p.atc_rat_yaw_flte]);
-        self.pid
-            .set_rate_imax([p.atc_rat_rll_imax, p.atc_rat_pit_imax, p.atc_rat_yaw_imax]);
-        self.params = *p;
     }
     pub fn is_armed(&self) -> bool {
         matches!(self.arm_stage, ArmStage::Armed(_))
@@ -260,6 +256,9 @@ impl FastLoopKernel {
         let raw_g = voted.sample.gyro.raw;
         let raw_a = voted.sample.accel.raw;
         self.update_calibrations(raw_g, raw_a, &mut out);
+        if self.decim_cnt == 0 {
+            self.erpm_notch_active = self.update_erpm_notch();
+        }
         if self.params.harmonic_notch_enable {
             let n = self.notch.apply(raw_g);
             voted.sample.gyro = Vec3::new(n[0], n[1], n[2]);
@@ -297,6 +296,7 @@ impl FastLoopKernel {
                 let a = self.per_imu_cal.apply_accel(idx, s.accel.raw);
                 s.gyro = Vec3::new(g[0], g[1], g[2]);
                 s.accel = Vec3::new(a[0], a[1], a[2]);
+                self.lanes.push(idx, g, a, s.accel_clipped);
                 if idx == 1 {
                     self.last_imu2_gyro = g;
                     self.last_imu2_accel = a;
@@ -344,6 +344,7 @@ impl FastLoopKernel {
             self.fast_att = i.anchor.att_b2n;
             self.fast_gyro_bias = i.anchor.gyro_bias;
             if self.params.harmonic_notch_enable
+                && !self.erpm_notch_active
                 && (i.anchor.notch_target_hz - self.notch.center_hz()).abs() > 2.0
             {
                 self.notch.update_center_freq(i.anchor.notch_target_hz);
