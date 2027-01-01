@@ -5,6 +5,13 @@ use embassy_stm32::{
     mode::Mode,
     spi::{mode::Master, Spi},
 };
+/// MS5611 SPI 命令字：复位（数据手册 “Reset sequence”）
+#[cfg(feature = "stm32h743")]
+const MS5611_CMD_RESET: u8 = 0x1E;
+/// MS5611 SPI 命令字：PROM 读取基址，第 `i` 个字为 `基址 + 2 * i`
+#[cfg(feature = "stm32h743")]
+const MS5611_CMD_PROM_BASE: u8 = 0xA0;
+
 #[cfg(feature = "stm32h743")]
 /// Reset inherited interrupts/clocks and install the application vector table.
 /// # Safety
@@ -118,12 +125,12 @@ pub fn spi_read_burst<M: Mode>(
 #[cfg(feature = "stm32h743")]
 pub fn probe_ms5611_prom<M: Mode>(spi: &mut Spi<'_, M, Master>, cs: &mut Output<'_>) -> [u16; 8] {
     cs.set_low();
-    let _ = spi.blocking_write(&[rp_drivers::ms5611::CMD_RESET]);
+    let _ = spi.blocking_write(&[MS5611_CMD_RESET]);
     cs.set_high();
     cortex_m::asm::delay(2_400_000);
     let mut p = [0; 8];
     for (i, x) in p.iter_mut().enumerate() {
-        let mut b = [rp_drivers::ms5611::CMD_PROM_BASE + (i as u8) * 2, 0, 0];
+        let mut b = [MS5611_CMD_PROM_BASE + (i as u8) * 2, 0, 0];
         cs.set_low();
         let _ = spi.blocking_transfer_in_place(&mut b);
         cs.set_high();

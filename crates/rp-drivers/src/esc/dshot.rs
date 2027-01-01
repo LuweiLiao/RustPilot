@@ -4,46 +4,7 @@
 pub const DSHOT_MIN_THROTTLE: u16 = 48;
 pub const DSHOT_MAX_THROTTLE: u16 = 2047;
 
-/// 支持的 DShot 速率挡位
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DShotRate {
-    DShot150,
-    DShot300,
-    DShot600,
-}
-
-impl DShotRate {
-    #[inline(always)]
-    pub const fn bit_rate_hz(self) -> u32 {
-        match self {
-            Self::DShot150 => 150_000,
-            Self::DShot300 => 300_000,
-            Self::DShot600 => 600_000,
-        }
-    }
-
-    /// 单比特周期（纳秒）
-    #[inline(always)]
-    pub const fn bit_period_ns(self) -> u32 {
-        match self {
-            Self::DShot150 => 6_667,
-            Self::DShot300 => 3_333,
-            Self::DShot600 => 1_667,
-        }
-    }
-
-    /// 逻辑 `1` 高电平时间（75% 占空比，纳秒）
-    #[inline(always)]
-    pub const fn t1h_ns(self) -> u32 {
-        (self.bit_period_ns() * 3) / 4
-    }
-
-    /// 逻辑 `0` 高电平时间（37.5% 占空比，纳秒）
-    #[inline(always)]
-    pub const fn t0h_ns(self) -> u32 {
-        (self.bit_period_ns() * 3) / 8
-    }
-}
+pub use rp_pal::dshot::DShotRate;
 
 /// 将归一化电机油门 `[0.0, 1.0]` 映射为 11-bit DShot 数值（未解锁返回 `0`）
 pub fn throttle_from_normalized(norm: f32, armed: bool) -> u16 {
