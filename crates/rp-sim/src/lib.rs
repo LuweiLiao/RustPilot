@@ -9,6 +9,7 @@ pub mod ardu_sitl;
 pub mod fixed_wing;
 pub mod json_backend;
 mod plant;
+pub mod scenarios;
 mod sensors;
 mod session;
 #[cfg(test)]
