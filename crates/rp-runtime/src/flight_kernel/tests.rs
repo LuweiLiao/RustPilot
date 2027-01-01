@@ -6,7 +6,7 @@ use rp_flight_core::{FailsafeAction, MotorTestRequest};
 use rp_math::Vec3;
 use rp_params::CoreParams;
 
-fn armed_fast_kernel() -> (FastLoopKernel, FastLoopInput) {
+pub(super) fn armed_fast_kernel() -> (FastLoopKernel, FastLoopInput) {
     let p = CoreParams::default();
     let mut k = FastLoopKernel::new(&p, 4000.0, 8, true);
     k.boot_gyro_cal_done = true;

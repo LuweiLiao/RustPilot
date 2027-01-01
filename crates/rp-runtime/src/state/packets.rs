@@ -1,6 +1,6 @@
 //! Plain data packets passed between the flight loops, GCS router and board tasks.
 
-use rp_bus::{BatteryStatus, RcInput};
+use rp_bus::{BatteryStatus, ImuFiltered, RcInput};
 use rp_control::AttitudeRateSetpoint;
 use rp_estimator::{AccelCalResult, AccelFace};
 use rp_flight_core::{FailsafeAction, MissionItem, MissionStore, MotorTestRequest};
@@ -39,6 +39,9 @@ pub struct ImuDecimPacket {
     pub p1_max_wall_us: u32,
     pub boot_gyro_cal_done: bool,
     pub on_ground: bool,
+    /// Per physical IMU decimated samples (index = IMU slot); `None` when that IMU
+    /// delivered no sample during the decimation window. Each one drives its own EKF3 lane.
+    pub imu_lanes: [Option<ImuFiltered>; 3],
 }
 #[derive(Copy, Clone, Debug)]
 pub struct EskfToP1Anchor {

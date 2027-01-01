@@ -75,4 +75,13 @@ pub trait GcsHost {
         out_buf: &mut [u8; 280],
     ) -> (Option<usize>, Option<u32>);
     fn notify_wasm_hot_reload(&mut self, rev: u32);
+    /// Checks the MAVLink v2 signature of a raw inbound frame. The default accepts
+    /// everything (`Disabled`); a board with signing configured returns its
+    /// `MavlinkSigner::verify_frame` result.
+    fn verify_inbound_signature(
+        &mut self,
+        _raw_frame: &[u8],
+    ) -> rp_ap_compat::mavlink_signing::VerifyResult {
+        rp_ap_compat::mavlink_signing::VerifyResult::Disabled
+    }
 }

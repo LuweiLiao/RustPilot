@@ -16,12 +16,16 @@ mod mock_host;
 mod offboard;
 mod params_logs;
 mod service;
+mod signing;
+#[cfg(test)]
+mod signing_tests;
 #[cfg(test)]
 mod tests;
 
 pub use host::GcsHost;
 pub use offboard::handle_common_offboard_frame;
 pub use service::handle_service_frame;
+pub use signing::{handle_signed_gcs_frame, SigningRejectCounters};
 
 use crate::state::CalCommand;
 use commands::command_long;
