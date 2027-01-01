@@ -117,6 +117,11 @@ impl EskfCore {
             });
         }
 
+        // 7. 高频互补输出预测器：扣零偏 IMU 增量积分 + 向 EKF 状态平滑收敛
+        let d_ang = [omega.x() * dt_s, omega.y() * dt_s, omega.z() * dt_s];
+        let d_vel = [accel.x() * dt_s, accel.y() * dt_s, accel.z() * dt_s];
+        self.step_output_predictor(d_ang, d_vel, dt_s);
+
         self.lane.healthy = self.is_state_finite();
     }
 

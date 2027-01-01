@@ -10,7 +10,8 @@
 //! 附加辅助状态：
 //! - 独立磁偏角 `mag_declination_rad`、地磁水平参考场 `mag_earth_ned_ut` 与磁场模长 EMA（磁干扰检测）
 //! - 独立气压高度偏置 `baro_alt_offset_m`（GNSS 在线时慢速跟踪气压零点漂移）
-//! - 固定容量延迟观测环 `DelayBuffer<N>`（零堆分配，为延迟传感器观测预留状态回溯能力）
+//! - 固定容量延迟观测环 `DelayBuffer<N>`（零堆分配，`fuse_*_at` 以观测时刻插值历史状态计算新息）
+//! - 互补输出预测器 [`OutputPredictor`]（从融合时间域高频外推到当前时刻的平滑输出）
 //!
 //! 数值稳定性保障：
 //! - 协方差矩阵 `P` 采用定长数组 `[f32; 225]`，所有观测更新均采用 $O(N^2)$ **Joseph 稳定型更新**
@@ -19,20 +20,25 @@
 
 mod config;
 mod delay_buffer;
+mod delayed;
 mod fuse_aux;
 mod fuse_baro;
 mod fuse_gnss;
 mod fuse_mag;
 mod joseph;
-mod math;
+pub(crate) mod math;
+mod output_predictor;
 mod predict;
 mod types;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_delayed;
 
 pub use config::EskfConfig;
-pub use delay_buffer::{DelayBuffer, DelayedStateSnapshot};
+pub use delay_buffer::{DelayBuffer, DelayedStateSnapshot, StateCorrection};
+pub use output_predictor::{OutputPredictor, OUTPUT_HISTORY_SLOTS};
 pub use types::{EskfFusionStats, FusionStatus};
 
 use rp_bus::{TimestampUs, VehicleState};
@@ -95,6 +101,9 @@ pub struct EskfCore {
     delay_buf: DelayBuffer<DEFAULT_DELAY_SLOTS>,
     last_snapshot_us: TimestampUs,
 
+    // 高频互补输出预测器
+    output: OutputPredictor,
+
     // 通道健康度与统计
     lane: LaneHealth,
     stats: EskfFusionStats,
@@ -126,6 +135,7 @@ impl EskfCore {
             gnss_reject_streak: 0,
             delay_buf: DelayBuffer::new(),
             last_snapshot_us: TimestampUs(0),
+            output: OutputPredictor::default(),
             lane: LaneHealth {
                 lane_id: 0,
                 innovation_ratio: 0.0,

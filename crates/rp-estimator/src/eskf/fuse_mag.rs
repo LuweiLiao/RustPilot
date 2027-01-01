@@ -2,6 +2,7 @@
 
 use rp_math::wrap_pi;
 
+use super::delay_buffer::DelayedStateSnapshot;
 use super::math::{mat3_mul_vec3, quat_to_dcm};
 use super::{EskfCore, FusionStatus, IDX_THETA};
 
@@ -16,6 +17,19 @@ impl EskfCore {
         declination_rad: f32,
         r_var: f32,
     ) -> FusionStatus {
+        let reference = self.current_snapshot();
+        self.fuse_mag_with_reference(&reference, mag_body_ut, declination_rad, r_var)
+    }
+
+    /// 以参考名义姿态（当前或观测时刻插值）计算航向新息的磁罗盘融合内核
+    pub(super) fn fuse_mag_with_reference(
+        &mut self,
+        reference: &DelayedStateSnapshot,
+        mag_body_ut: [f32; 3],
+        declination_rad: f32,
+        r_var: f32,
+    ) -> FusionStatus {
+        let before = self.current_snapshot();
         if !mag_body_ut[0].is_finite()
             || !mag_body_ut[1].is_finite()
             || !mag_body_ut[2].is_finite()
@@ -52,9 +66,10 @@ impl EskfCore {
             }
         }
 
-        // 3. 将机体磁场向量投影至当前估计水平导航系 NED
+        // 3. 将机体磁场向量以观测时刻姿态投影至导航系 NED（雅可比取当前姿态）
         let r = quat_to_dcm(&self.att_b2n);
-        let mag_ned = mat3_mul_vec3(&r, mag_body_ut);
+        let r_obs = quat_to_dcm(&reference.att_b2n);
+        let mag_ned = mat3_mul_vec3(&r_obs, mag_body_ut);
         let horiz_norm = libm::sqrtf(mag_ned[0] * mag_ned[0] + mag_ned[1] * mag_ned[1]);
         if horiz_norm < 1.0 {
             self.stats.mag_rejected = self.stats.mag_rejected.saturating_add(1);
@@ -91,7 +106,8 @@ impl EskfCore {
                 self.mag_norm_ema_ut = 0.98 * self.mag_norm_ema_ut + 0.02 * norm;
             }
             // 更新估计地磁参考场（使用修正后的姿态）
-            let r_post = quat_to_dcm(&self.att_b2n);
+            self.commit_history_correction(&before);
+            let r_post = quat_to_dcm(&self.state_at(reference.timestamp).att_b2n);
             let ned_post = mat3_mul_vec3(&r_post, mag_body_ut);
             for (e, &n) in self.mag_earth_ned_ut.iter_mut().zip(ned_post.iter()) {
                 *e = 0.95 * (*e) + 0.05 * n;
