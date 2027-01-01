@@ -84,7 +84,7 @@ mod hw {
     use embassy_stm32::timer::{Ch1, Ch2, Ch3, Ch4, Channel};
     use embassy_stm32::Peri;
 
-    use rp_drivers::ext_sensors::dshot::{encode_frame, throttle_from_normalized, DShotRate};
+    use rp_pal::dshot::{encode_dshot_frame, throttle_from_normalized, DShotRate};
 
     /// 每帧 DShot 有效位宽（11-bit 油门 + 1-bit 遥测 + 4-bit CRC）
     pub const DSHOT_FRAME_BITS: usize = 16;
@@ -142,7 +142,7 @@ mod hw {
             }
         }
 
-        /// 转换为 `rp_drivers::ext_sensors::dshot::DShotRate`（禁用态返回 `None`）
+        /// 转换为 `rp_pal::dshot::DShotRate`（禁用态返回 `None`）
         #[inline(always)]
         pub const fn to_rate(self) -> Option<DShotRate> {
             match self {
@@ -238,7 +238,7 @@ mod hw {
                 pwm.channel(ch).enable();
             }
 
-            let disarmed_frame = encode_frame(DSHOT_CMD_MOTOR_STOP, false, false);
+            let disarmed_frame = encode_dshot_frame(DSHOT_CMD_MOTOR_STOP, false);
             Self {
                 pwm,
                 dma,
@@ -294,11 +294,11 @@ mod hw {
             let mut frames = [0u16; DSHOT_MOTOR_CHANNELS];
             for i in 0..DSHOT_MOTOR_CHANNELS {
                 let cmd = if armed {
-                    throttle_from_normalized(norm[i], true)
+                    throttle_from_normalized(norm[i])
                 } else {
                     DSHOT_CMD_MOTOR_STOP
                 };
-                frames[i] = encode_frame(cmd, request_telemetry, false);
+                frames[i] = encode_dshot_frame(cmd, request_telemetry);
             }
             self.send_raw_frames(irq, frames).await;
         }
@@ -333,9 +333,9 @@ mod hw {
             motor_mask: u8,
             command: u16,
         ) {
-            let stop = encode_frame(DSHOT_CMD_MOTOR_STOP, false, false);
+            let stop = encode_dshot_frame(DSHOT_CMD_MOTOR_STOP, false);
             // DShot 特殊命令 1..=47 按规范必须置 telemetry = true
-            let cmd = encode_frame(command, command > 0, false);
+            let cmd = encode_dshot_frame(command, command > 0);
             let mut frames = [stop; DSHOT_MOTOR_CHANNELS];
             for (idx, frame) in frames.iter_mut().enumerate() {
                 if (motor_mask & (1u8 << idx)) != 0 {
@@ -351,7 +351,7 @@ mod hw {
             irq: impl Binding<<DMA1_CH0 as ChannelInstance>::Interrupt, dma::InterruptHandler<DMA1_CH0>>
                 + 'a,
         ) {
-            let stop = encode_frame(DSHOT_CMD_MOTOR_STOP, false, false);
+            let stop = encode_dshot_frame(DSHOT_CMD_MOTOR_STOP, false);
             self.send_raw_frames(irq, [stop; DSHOT_MOTOR_CHANNELS])
                 .await;
         }

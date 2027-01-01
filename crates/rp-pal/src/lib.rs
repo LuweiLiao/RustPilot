@@ -6,6 +6,15 @@
 //! STM32H7 / NXP i.MX RT1062 & RT1176 / GD32H757 / Linux SITL 均实现本层 Trait，
 //! 上层算法与驱动严禁直接依赖具体芯片 HAL 类型。
 
+pub mod dshot;
+pub mod storage;
+
+pub use dshot::{
+    decode_bdshot_erpm, encode_bdshot_frame, encode_dshot_frame, throttle_from_normalized,
+    DShotRate, DSHOT_MAX_THROTTLE, DSHOT_MIN_THROTTLE,
+};
+pub use storage::AsyncBlockDevice512;
+
 use rp_bus::TimestampUs;
 
 /// 32 字节对齐的 DMA 专用缓冲区（契合 Cortex-M7 Cache Line 对齐约束）。
@@ -47,11 +56,7 @@ pub trait MonotonicClock {
 pub trait ImuSpiBus {
     type Error;
 
-    fn transfer_imu_dma(
-        &mut self,
-        tx: &[u8],
-        rx: &mut [u8],
-    ) -> Result<TimestampUs, Self::Error>;
+    fn transfer_imu_dma(&mut self, tx: &[u8], rx: &mut [u8]) -> Result<TimestampUs, Self::Error>;
 }
 
 /// 执行器输出协议类型（按定时器分组配置）
