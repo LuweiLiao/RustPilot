@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+board-gen = { path = "../board-gen" }
+
+[lints]
+workspace = true
