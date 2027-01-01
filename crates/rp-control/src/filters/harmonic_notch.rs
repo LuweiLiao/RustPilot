@@ -1,4 +1,4 @@
-//! 单一职责：三轴动态谐波陷波滤波器组。
+//! 单一职责：三轴动态谐波陷波滤波器组（FFT / RPM / 油门模型 / 多电机 eRPM 遥测驱动）与电机失速检测。
 
 use rp_math::clamp_f32;
 
@@ -151,4 +151,90 @@ impl<const HARMONICS: usize> HarmonicNotchBank<HARMONICS> {
     pub fn harmonic_enabled(&self, harmonic_idx: usize) -> bool {
         harmonic_idx < HARMONICS && self.notches[0][harmonic_idx].is_enabled()
     }
+}
+
+/// 判定电机"正在旋转"所需的最低机械转速（rpm），低于此值的遥测视为无效
+pub const ERPM_MIN_VALID_RPM: f32 = 300.0;
+/// 失速检测：指令油门超过该值才检查转速
+pub const STALL_CMD_THRESHOLD: f32 = 0.25;
+/// 失速检测：指令油门超阈值时转速低于该值判定为失速/失步
+pub const STALL_RPM_THRESHOLD: f32 = 1000.0;
+
+impl<const HARMONICS: usize> HarmonicNotchBank<HARMONICS> {
+    // --- 双向 DShot eRPM 遥测驱动（多电机基频跟踪、INS_HNTCH_HMNCS 谐波选择） ---
+
+    /// 由多电机 eRPM 遥测更新谐波陷波，返回跟踪到的基频 Hz。
+    ///
+    /// - 基频取所有健康（`healthy_mask` 对应位为 1）且转速 `>= ERPM_MIN_VALID_RPM` 的电机 `rpm / 60` 的平均值；
+    /// - 基频夹在 `[min_hz, max_hz]`，且上限不超过 `0.45 * sample_rate_hz`（Nyquist 保护）；
+    /// - `slew_alpha` 为本次更新的一阶平滑系数（`(0, 1]`，1 表示立即跳变）；
+    /// - 没有有效遥测时不改动陷波并返回 `0.0`，调用方可据此回退到 FFT 峰值跟踪。
+    pub fn update_from_erpm(
+        &mut self,
+        motor_rpm: &[f32],
+        healthy_mask: u16,
+        min_hz: f32,
+        max_hz: f32,
+        slew_alpha: f32,
+    ) -> f32 {
+        let mut sum_hz = 0.0f32;
+        let mut count = 0u32;
+        for (i, &rpm) in motor_rpm.iter().enumerate().take(16) {
+            if (healthy_mask & (1u16 << i)) == 0 || !rpm.is_finite() {
+                continue;
+            }
+            let rpm = libm::fabsf(rpm);
+            if rpm >= ERPM_MIN_VALID_RPM {
+                sum_hz += rpm / 60.0;
+                count += 1;
+            }
+        }
+        if count == 0 || !min_hz.is_finite() || !max_hz.is_finite() {
+            return 0.0;
+        }
+        let nyquist_guard = self.sample_hz * 0.45;
+        let hi = max_hz.min(nyquist_guard);
+        let lo = clamp_f32(min_hz, 1.0, hi);
+        let target = clamp_f32(sum_hz / count as f32, lo, hi);
+
+        let alpha = if slew_alpha.is_finite() {
+            clamp_f32(slew_alpha, 0.01, 1.0)
+        } else {
+            1.0
+        };
+        let smoothed = clamp_f32(self.center_hz + alpha * (target - self.center_hz), lo, hi);
+        self.center_hz = smoothed;
+        self.reconfigure_all(smoothed);
+        smoothed
+    }
+
+    /// 按 ArduPilot `INS_HNTCH_HMNCS` 位掩码选择启用的谐波（bit0 = 基频，bit1 = 2×，bit2 = 3× ...）
+    pub fn update_harmonic_mask(&mut self, hmncs_bitmask: u8) {
+        self.set_harmonic_mask(hmncs_bitmask as u32);
+    }
+}
+
+/// 由指令油门与 eRPM 遥测推断电机健康掩码（bit k = 1 表示电机 k 健康）。
+///
+/// 已解锁且指令 `> STALL_CMD_THRESHOLD` 但转速 `< STALL_RPM_THRESHOLD`（或遥测非有限值）的电机判为失速/失步；
+/// 上锁时不做判断，`motor_count` 内全部视为健康。`motor_count` 以外的位恒为 0。
+pub fn motor_health_from_erpm(
+    cmd: &[f32],
+    erpm_rpm: &[f32],
+    motor_count: usize,
+    armed: bool,
+) -> u16 {
+    let n = motor_count.min(16);
+    let mut mask = 0u16;
+    for i in 0..n {
+        let c = cmd.get(i).copied().unwrap_or(0.0);
+        let rpm = erpm_rpm.get(i).copied().unwrap_or(0.0);
+        let commanded = c.is_finite() && c > STALL_CMD_THRESHOLD;
+        let stalled =
+            armed && commanded && !(rpm.is_finite() && libm::fabsf(rpm) >= STALL_RPM_THRESHOLD);
+        if !stalled {
+            mask |= 1u16 << i;
+        }
+    }
+    mask
 }

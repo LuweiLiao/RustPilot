@@ -5,7 +5,9 @@
 //! - 固定翼与 VTOL：`FixedWingAllocator`、`VtolQuadPlaneAllocator`、`VtolTiltrotorAllocator`
 //! - 直升机：`HelicopterSwashplateAllocator`（120° CCPM）
 //! - 地面/水面/水下/跟踪器：`RoverBoatAllocator`、`Submarine6DofAllocator`、`AntennaTrackerAllocator`
-//! - 静态分发枚举：`DynamicAllocator`（支持按 `VehicleClass` 或 `FRAME_CLASS` 构造，并给出精确 16 通道双极性舵机掩码）
+//! - 通用效率矩阵：`MatrixAllocator<N>`（阻尼伪逆 + 顺序优先级去饱和 + 电机失效重构）
+//! - 静态分发枚举：`DynamicAllocator`（支持按 `VehicleClass` 或 `FRAME_CLASS` 构造，并给出精确 16 通道双极性舵机掩码；
+//!   多旋翼电机失效时自动切换到 `MatrixAllocator` 重构，恢复健康后退回原版混控器）
 //!
 //! 本文件只放静态分发枚举和多旋翼共用的去饱和核心；每种载具一个子模块。
 
@@ -18,9 +20,17 @@ mod antenna_tracker;
 mod fixed_wing;
 mod helicopter;
 mod hexa_x;
+mod matrix;
+mod matrix_frames;
+mod matrix_solver;
+#[cfg(test)]
+mod matrix_tests;
 mod octo_x;
 mod quad_x;
 mod rover_boat;
+mod servo_map;
+#[cfg(test)]
+mod servo_map_tests;
 mod submarine;
 #[cfg(test)]
 mod tests;
@@ -32,9 +42,13 @@ pub use antenna_tracker::AntennaTrackerAllocator;
 pub use fixed_wing::FixedWingAllocator;
 pub use helicopter::HelicopterSwashplateAllocator;
 pub use hexa_x::HexaXAllocator;
+pub use matrix::{MatrixAllocator, MatrixFrame, MotorGeometry, DEFAULT_PINV_DAMPING};
+pub use matrix_frames::{COAX_OCTO_X, HEXA_X, OCTO_X, QUAD_PLUS, QUAD_X, Y6};
+pub use matrix_solver::PinvMode;
 pub use octo_x::OctoXAllocator;
 pub use quad_x::QuadXAllocator;
 pub use rover_boat::{DriveMode, RoverBoatAllocator};
+pub use servo_map::{ServoChannelConfig, ServoFunction, ServoFunctionMap, SERVO_CHANNELS};
 pub use submarine::Submarine6DofAllocator;
 pub use tilt_tricopter::TiltTricopterAllocator;
 pub use vtol_quadplane::VtolQuadPlaneAllocator;
@@ -83,6 +97,9 @@ fn allocate_multicopter_desaturated<const N: usize>(
 }
 
 /// 静态分发全机型控制分配器枚举（供 1 kHz 实时主环零堆、零虚表调用任意载具分配器）
+// `Matrix` 变体内联缓存 4x8 效率矩阵与伪逆（约 300 字节）；`no_std` 零堆约束下不能装箱，
+// 整个枚举只在主环里常驻一份，按值内联是有意为之。
+#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Debug)]
 pub enum DynamicAllocator {
     QuadX(QuadXAllocator),
@@ -96,6 +113,8 @@ pub enum DynamicAllocator {
     RoverBoat(RoverBoatAllocator),
     Submarine(Submarine6DofAllocator),
     AntennaTracker(AntennaTrackerAllocator),
+    /// 通用效率矩阵多旋翼（Y6 / 共轴八旋翼 / 自定义，或原版 Quad/Hexa/Octo 电机失效后的重构态）
+    Matrix(MatrixAllocator<8>),
 }
 
 impl DynamicAllocator {
@@ -124,6 +143,51 @@ impl DynamicAllocator {
         }
     }
 
+    /// 按 ArduPilot `FRAME_CLASS` + `FRAME_TYPE` 构造：额外支持 `1/0=QuadPlus`、`4=OctaQuad X`、`5=Y6`，
+    /// 其余组合与 [`Self::from_frame_class`] 完全一致
+    pub fn from_frame_class_and_type(frame_class: u8, frame_type: u8) -> Self {
+        match (frame_class, frame_type) {
+            (1, 0) => Self::Matrix(MatrixAllocator::quad_plus()),
+            (4, _) => Self::Matrix(MatrixAllocator::coax_octo()),
+            (5, _) => Self::Matrix(MatrixAllocator::y6()),
+            _ => Self::from_frame_class(frame_class),
+        }
+    }
+
+    /// 原版多旋翼混控器的电机数与对应矩阵机架（非原版多旋翼返回 `None`）
+    fn legacy_matrix_frame(&self) -> Option<(usize, MatrixFrame)> {
+        match self {
+            Self::QuadX(_) => Some((4, MatrixFrame::QuadX)),
+            Self::HexaX(_) => Some((6, MatrixFrame::HexaX)),
+            Self::OctoX(_) => Some((8, MatrixFrame::OctoX)),
+            _ => None,
+        }
+    }
+
+    /// 电机健康掩码变化时在原版混控器与矩阵重构之间切换（仅在切换节拍重算一次伪逆）
+    fn reconfigure_for_health(&mut self, healthy_mask: u16) {
+        if let Some((count, frame)) = self.legacy_matrix_frame() {
+            let bits = ((1u32 << count) - 1) as u16;
+            if healthy_mask & bits != bits {
+                *self = Self::Matrix(match frame {
+                    MatrixFrame::QuadX => MatrixAllocator::quad_x(),
+                    MatrixFrame::HexaX => MatrixAllocator::hexa_x(),
+                    _ => MatrixAllocator::octo_x(),
+                });
+            }
+        } else if let Self::Matrix(m) = self {
+            let bits = m.motor_bits();
+            if healthy_mask & bits == bits {
+                match m.frame() {
+                    MatrixFrame::QuadX => *self = Self::QuadX(QuadXAllocator),
+                    MatrixFrame::HexaX => *self = Self::HexaX(HexaXAllocator),
+                    MatrixFrame::OctoX => *self = Self::OctoX(OctoXAllocator),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// 返回需要施加多旋翼地面怠速与空中最小推力缩放的主推进电机数量（固定翼/车船/潜器返回 0）
     pub const fn multicopter_motor_count(&self) -> usize {
         match self {
@@ -133,6 +197,7 @@ impl DynamicAllocator {
             Self::TiltTricopter(_) => 3,
             Self::VtolQuadPlane(_) => 4,
             Self::VtolTiltrotor(_) => 3,
+            Self::Matrix(m) => m.motor_count(),
             Self::FixedWing(_)
             | Self::Helicopter(_)
             | Self::RoverBoat(_)
@@ -144,7 +209,7 @@ impl DynamicAllocator {
     /// 返回 16 通道中哪些通道是双极性舵机/双向电调（`true`: `[-1..1]` -> 1000..2000 us 中立 1500；`false`: `[0..1]` -> 1000..2000 us）
     pub const fn bipolar_servo_mask(&self) -> [bool; 16] {
         match self {
-            Self::QuadX(_) | Self::HexaX(_) | Self::OctoX(_) => [false; 16],
+            Self::QuadX(_) | Self::HexaX(_) | Self::OctoX(_) | Self::Matrix(_) => [false; 16],
             Self::TiltTricopter(_) => [
                 false, false, false, true, false, false, false, false, false, false, false, false,
                 false, false, false, false,
@@ -184,6 +249,7 @@ impl ControlAllocator for DynamicAllocator {
         feedback: &ActuatorFeedback,
         out_actuators: &mut [f32; 16],
     ) -> AllocationStatus {
+        self.reconfigure_for_health(feedback.healthy_mask);
         match self {
             Self::QuadX(a) => a.allocate(wrench, feedback, out_actuators),
             Self::HexaX(a) => a.allocate(wrench, feedback, out_actuators),
@@ -196,6 +262,7 @@ impl ControlAllocator for DynamicAllocator {
             Self::RoverBoat(a) => a.allocate(wrench, feedback, out_actuators),
             Self::Submarine(a) => a.allocate(wrench, feedback, out_actuators),
             Self::AntennaTracker(a) => a.allocate(wrench, feedback, out_actuators),
+            Self::Matrix(a) => a.allocate(wrench, feedback, out_actuators),
         }
     }
 }
