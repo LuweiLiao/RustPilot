@@ -25,6 +25,8 @@ mod ext_slot;
 mod storage;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v2_tests;
 
 pub use core_slot::ParamStorage;
 pub use ext_slot::ExtendedParamStorage;
@@ -86,3 +88,9 @@ const _: () = assert!(FRAM_32K_SLOT_A_OFFSET + CURRENT_FRAME_LEN <= FRAM_32K_EXT
 const _: () = assert!(FRAM_32K_EXT_SLOT_A_OFFSET + CURRENT_EXT_FRAME_LEN <= FRAM_32K_SLOT_B_OFFSET);
 const _: () = assert!(FRAM_32K_SLOT_B_OFFSET + CURRENT_FRAME_LEN <= FRAM_32K_EXT_SLOT_B_OFFSET);
 const _: () = assert!(FRAM_32K_EXT_SLOT_B_OFFSET + CURRENT_EXT_FRAME_LEN <= 32 * 1024);
+
+pub mod v2_log;
+pub use v2_log::{
+    detect_foreign_nv_layout, fnv1a_32, ForeignNvKind, V2Bank, V2Journal, V2Record, V2_TOMBSTONE,
+    V2_VALID,
+};

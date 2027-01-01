@@ -71,6 +71,8 @@ pub enum JournalError<E> {
     NoValidSlot,
     /// 配置的 `slot_size` 不足以容纳当前参数表完整帧
     SlotTooSmall,
+    /// Existing foreign parameter layout was detected and was left untouched.
+    ForeignNvLayout,
 }
 
 /// 编码两种日志共用的 12 字节帧头：`magic(4) + schema_version(2) + seq(4) + count(2)`
