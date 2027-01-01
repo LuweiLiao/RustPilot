@@ -39,6 +39,9 @@ rp-vehicles = { path = "../../crates/rp-vehicles" }
 rp-runtime = { path = "../../crates/rp-runtime" }
 rp-hal-stm32 = { path = "../../hal/rp-hal-stm32", features = ["stm32h743"] }
 
+[build-dependencies]
+board-gen = { path = "../../tools/board-gen" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
