@@ -10,7 +10,7 @@ use rp_protocols::ubx::{
     encode_cfg_msg_nav_pvt, encode_cfg_rate_10hz, GeoOrigin, UbxMessage, UbxParser,
 };
 
-use super::GPS_FRAMES_RX;
+use super::BUS;
 use crate::rt_loop;
 
 /// 带发送端的 u-blox 配置任务。启动时下发 10 Hz NAV-PVT 配置，三秒无有效帧时重试。
@@ -32,7 +32,7 @@ pub async fn gps_ubx_task(mut tx: BufferedUartTx<'static>, mut rx: BufferedUartR
                 let now = TimestampUs(Instant::now().as_micros());
                 for &b in &buf[..n] {
                     if let Some(UbxMessage::NavPvt(fix)) = parser.feed_byte(b, now) {
-                        GPS_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
+                        BUS.gps_rx.fetch_add(1, Ordering::Relaxed);
                         let quality = fix.valid_fix
                             && fix.fix_type >= 3
                             && fix.num_sv >= 6

@@ -44,7 +44,7 @@ pub(crate) async fn rgb_notify_task(
 
     let mut phase: u8 = 0;
     loop {
-        let st = LED_STATE.load(Ordering::Relaxed);
+        let st = STATUS.led_state.load(Ordering::Relaxed);
         match st {
             0 => {
                 match phase % 3 {
@@ -98,28 +98,28 @@ pub(crate) async fn fram_and_spi2_mag_task(
     let mut mag10 = [0u8; 10];
     loop {
         if spi2_rm3100_cs.is_none() {
-            let new_params = FRAM_SAVE_SIGNAL.wait().await;
+            let new_params = STORAGE.fram_save.wait().await;
             match fram_dev.save_params(&new_params) {
                 Ok(rep) => {
-                    FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+                    STORAGE.fram_save_seq.store(rep.seq, Ordering::Relaxed);
                 }
                 Err(_) => rt_loop::push_status_event(3, "FRAM save failed"),
             }
-            let ext = *SHARED_EXT_PARAMS.lock().await;
+            let ext = *PARAMS.ext.lock().await;
             if fram_dev.save_extended_params(&ext).is_err() {
                 rt_loop::push_status_event(3, "FRAM save failed");
             }
         } else {
-            match select(FRAM_SAVE_SIGNAL.wait(), Timer::after_millis(20)).await {
+            match select(STORAGE.fram_save.wait(), Timer::after_millis(20)).await {
                 Either::First(new_params) => {
                     let _ = fram_dev.spi_mut().set_config(&cfg_8m);
                     match fram_dev.save_params(&new_params) {
                         Ok(rep) => {
-                            FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+                            STORAGE.fram_save_seq.store(rep.seq, Ordering::Relaxed);
                         }
                         Err(_) => rt_loop::push_status_event(3, "FRAM save failed"),
                     }
-                    let ext = *SHARED_EXT_PARAMS.lock().await;
+                    let ext = *PARAMS.ext.lock().await;
                     if fram_dev.save_extended_params(&ext).is_err() {
                         rt_loop::push_status_event(3, "FRAM save failed");
                     }
@@ -173,7 +173,9 @@ pub(crate) async fn blackbox_sd_task(
 ) {
     let mut sdmmc = sdlog::create_sdmmc1(sdmmc1, crate::Irqs, pc12, pd2, pc8, pc9, pc10, pc11);
     let mut session = sdlog::SdLogSession::init_default(&mut sdmmc).await;
-    SD_MODE_CARD.store(session.is_sd_ready(), Ordering::Relaxed);
+    STORAGE
+        .sd_mode_card
+        .store(session.is_sd_ready(), Ordering::Relaxed);
 
     // 若成功挂载 FAT32 卡，立即刷出完整开机头（FMT + 248 PARM + MSG）并尝试加载卡上 `/APM/SCRIPTS/MAIN.WSM`
     if session.is_sd_ready() {
@@ -191,7 +193,9 @@ pub(crate) async fn blackbox_sd_task(
             }
         }
         session.sync_metadata_if_dirty().await;
-        SD_MODE_CARD.store(session.is_sd_ready(), Ordering::Relaxed);
+        STORAGE
+            .sd_mode_card
+            .store(session.is_sd_ready(), Ordering::Relaxed);
 
         let mut wasm_buf = [0u8; 4096];
         if let Some(n) = session.try_read_boot_wasm_script(&mut wasm_buf).await {
@@ -246,7 +250,9 @@ pub(crate) async fn blackbox_sd_task(
             if sample_count.is_multiple_of(100) {
                 session.sync_metadata_if_dirty().await;
             }
-            SD_MODE_CARD.store(session.is_sd_ready(), Ordering::Relaxed);
+            STORAGE
+                .sd_mode_card
+                .store(session.is_sd_ready(), Ordering::Relaxed);
         }
     }
 }
@@ -255,8 +261,8 @@ pub(crate) async fn blackbox_sd_task(
 #[embassy_executor::task]
 pub(crate) async fn am32_esc_param_task() -> ! {
     loop {
-        let job = AM32_PARAM_SIGNAL.wait().await;
-        AM32_PARAM_BUSY.store(true, Ordering::Release);
+        let job = ESC4WAY.param_job.wait().await;
+        ESC4WAY.param_busy.store(true, Ordering::Release);
         crate::am32_esc::run_am32_eeprom_job(
             job,
             !rt_loop::read_snapshot().armed
@@ -269,6 +275,6 @@ pub(crate) async fn am32_esc_param_task() -> ! {
             },
         )
         .await;
-        AM32_PARAM_BUSY.store(false, Ordering::Release);
+        ESC4WAY.param_busy.store(false, Ordering::Release);
     }
 }

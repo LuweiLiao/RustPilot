@@ -35,18 +35,21 @@ impl UsbAnnouncer {
         };
 
         // EKF 对齐完成提示（连接后且姿态收敛）
-        if !self.ekf_aligned_sent && tick_idx >= 8 && snap.imu_healthy && snap.p2_loop_count >= 150
+        if !self.ekf_aligned_sent
+            && tick_idx >= 8
+            && snap.attitude_healthy
+            && snap.p2_loop_count >= 150
         {
             self.ekf_aligned_sent = true;
             say(MAV_SEVERITY_INFO, "EKF3 IMU0 tilt alignment complete");
-            if snap.ekf_mag_ok || snap.ekf_gnss_ok {
+            if rt_loop::ekf_mag_aligned() || snap.position_healthy {
                 say(MAV_SEVERITY_INFO, "EKF3 IMU0 yaw alignment complete");
             }
         }
 
         // RC 锁定 / 失控状态变化提示
         if tick_idx >= 12 {
-            let rc_locked = !snap.rc_failsafe && periph::RC_FRAMES_RX.load(Ordering::Relaxed) > 0;
+            let rc_locked = !snap.rc_failsafe && periph::RC.frames_rx.load(Ordering::Relaxed) > 0;
             if self.last_rc_locked != Some(rc_locked) {
                 self.last_rc_locked = Some(rc_locked);
                 if rc_locked {

@@ -31,7 +31,7 @@ pub(super) fn start(
     let driver = UsbDriver::new_fs(usb, Irqs, dp, dm, EP_OUT_BUF.init([0u8; 512]), drv_cfg);
     let mut usb_cfg = UsbConfig::new(0x1209, 0x5740);
     usb_cfg.manufacturer = Some("RustPilot");
-    usb_cfg.product = Some("CUAV-X7Plus");
+    usb_cfg.product = Some(crate::board_generated::BOARD_NAME);
     usb_cfg.serial_number = Some(serial_static.as_str());
     usb_cfg.max_power = 250;
     usb_cfg.max_packet_size_0 = 64;

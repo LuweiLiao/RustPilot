@@ -7,13 +7,13 @@ use embassy_stm32::mode::Blocking;
 use embassy_stm32::usart::Uart;
 use heapless::String;
 
-use super::shared::DIAG_CHANNEL;
+use super::shared::QUEUES;
 
 #[embassy_executor::task]
 pub async fn diag_uart_task(mut uart: Uart<'static, Blocking>) -> ! {
     let mut line: String<240> = String::new();
     loop {
-        let rec = DIAG_CHANNEL.receive().await;
+        let rec = QUEUES.diag.receive().await;
         line.clear();
         let _ = writeln!(
             line,

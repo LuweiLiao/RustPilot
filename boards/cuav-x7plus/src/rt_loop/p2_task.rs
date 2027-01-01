@@ -13,7 +13,7 @@ use super::control::{modify_control_input, read_control_input, read_ext_mag, rea
 use super::executors::{P2_DT_S, P2_FREQ_HZ};
 use super::requests::{push_status_event, try_push_blackbox, try_push_diag};
 use super::shared::*;
-use super::snapshot::{merge_runtime_snapshot, publish_snapshot, read_snapshot};
+use super::snapshot::{apply_x7_wire_values, publish_snapshot, read_snapshot};
 use crate::periph;
 
 #[embassy_executor::task]
@@ -38,7 +38,7 @@ pub async fn p2_eskf_fusion_task(
     let mut last_iwdg_p1_count = 0u32;
 
     loop {
-        let pkt = ESKF_IMU_SIGNAL.wait().await;
+        let pkt = LINK.imu_to_p2.wait().await;
         #[cfg(not(feature = "renode-sim"))]
         if pkt.p1_loop_count != last_iwdg_p1_count {
             rp_hal_stm32::boot::kick_iwdg();
@@ -48,41 +48,41 @@ pub async fn p2_eskf_fusion_task(
         p2_count = p2_count.wrapping_add(1);
 
         // 1. Forward P2 commands and execute the shared slow-loop kernel.
-        if let Some(p) = P2_PARAM_SIGNAL.try_take() {
+        if let Some(p) = CMD.p2_params.try_take() {
             dtcm.slow.apply_params(&p);
             params = p;
         }
-        if BARO_ZERO_REQ.swap(false, Ordering::AcqRel) {
+        if CMD.baro_zero.swap(false, Ordering::AcqRel) {
             dtcm.slow.zero_baro();
         }
-        if let Some(mode) = MODE_CMD_SIGNAL.try_take() {
+        if let Some(mode) = CMD.mode.try_take() {
             switch_mode(&mut dtcm.slow, mode);
         }
-        if let Some((lat, lon, alt)) = HOME_CMD_SIGNAL.try_take() {
+        if let Some((lat, lon, alt)) = CMD.home.try_take() {
             dtcm.slow.set_home(lat, lon, alt);
             push_status_event(6, "EKF3 IMU0 origin set");
         }
-        if let Some(target) = GUIDED_TARGET_SIGNAL.try_take() {
+        if let Some(target) = CMD.guided_target.try_take() {
             dtcm.slow.set_guided_target_ned(target);
         }
-        if let Some(command) = GUIDED_ATTITUDE_SIGNAL.try_take() {
+        if let Some(command) = CMD.guided_attitude.try_take() {
             dtcm.slow.set_guided_attitude(command);
             let state = dtcm.slow.eskf.vehicle_state();
             let _ = dtcm.slow.mode_mgr.set_mode(FlightMode::GuidedNoGps, &state);
         }
-        while let Ok(cmd) = MISSION_CMD_CH.try_receive() {
+        while let Ok(cmd) = QUEUES.mission.try_receive() {
             match cmd {
                 MissionSyncCmd::Clear => dtcm.slow.clear_mission(),
                 MissionSyncCmd::SetItem(item) => dtcm.slow.set_mission_item(item),
             }
         }
-        while let Some((sector, distance)) = OBSTACLE_SECTOR_SIGNAL.try_take() {
+        while let Some((sector, distance)) = CMD.obstacle_sector.try_take() {
             dtcm.slow.update_obstacle_sector(sector, distance);
         }
-        if let Some(observation) = LANDING_TARGET_SIGNAL.try_take() {
+        if let Some(observation) = CMD.landing_target.try_take() {
             dtcm.slow.update_landing_target(observation);
         }
-        if let Some(target) = ADSB_SIGNAL.try_take() {
+        if let Some(target) = CMD.adsb.try_take() {
             dtcm.slow.update_adsb_target(target);
         }
 
@@ -92,8 +92,8 @@ pub async fn p2_eskf_fusion_task(
         if params.batt_monitor != 0 && pwr.timestamp_us != 0 {
             ctrl.battery = pwr.to_battery_status(params.batt_low_volt, params.batt_low_volt + 3.6);
         }
-        let can_ts = periph::DRONECAN_BATTERY_TIMESTAMP_US.load(Ordering::Acquire);
-        let can_mv = periph::DRONECAN_BATTERY_VOLTAGE_MV.load(Ordering::Acquire);
+        let can_ts = periph::CAN_BATTERY.timestamp_us.load(Ordering::Acquire);
+        let can_mv = periph::CAN_BATTERY.voltage_mv.load(Ordering::Acquire);
         if !pwr.batt_healthy
             && can_ts != 0
             && can_mv >= 3000
@@ -101,7 +101,7 @@ pub async fn p2_eskf_fusion_task(
         {
             ctrl.battery.voltage_v = can_mv as f32 * 0.001;
             ctrl.battery.current_a =
-                periph::DRONECAN_BATTERY_CURRENT_MA.load(Ordering::Acquire) as f32 * 0.001;
+                periph::CAN_BATTERY.current_ma.load(Ordering::Acquire) as f32 * 0.001;
             ctrl.battery.healthy = true;
             ctrl.battery.timestamp = TimestampUs(now_us);
         }
@@ -118,19 +118,18 @@ pub async fn p2_eskf_fusion_task(
             p2_exec_us: win_p2_max_exec_us,
             gcs_lost: false,
             crash_detected: false,
-            position_healthy: read_snapshot().imu_healthy,
+            position_healthy: read_snapshot().attitude_healthy,
             baro2_pressure_pa: None,
             baro2_temp_c: 25.0,
         };
         let out = dtcm.slow.step(&slow_input);
-        ESKF_TO_P1.lock(|c| c.set(out.anchor));
-        let mut snap = merge_runtime_snapshot(out.snapshot);
-        // 共享快照里没有这几项（或口径不同），直接取 GNSS 原值与慢环内核状态。
-        snap.gps_pdop = slow_input.gnss.fix.pdop;
-        snap.ekf_baro_ok = dtcm.slow.eskf.baro_initialized();
-        snap.ekf_mag_ok = dtcm.slow.eskf.mag_initialized();
-        snap.mission_seq = dtcm.slow.mode_mgr.mission.current_index() as u16;
-        snap.mission_count = dtcm.slow.mode_mgr.mission.len() as u16;
+        LINK.eskf_to_p1.lock(|c| c.set(out.anchor));
+        let mut snap = out.snapshot;
+        apply_x7_wire_values(
+            &mut snap,
+            slow_input.gnss.fix.pdop,
+            dtcm.slow.eskf.baro_initialized(),
+        );
         publish_snapshot(snap);
         for ev in out.status_events.into_iter().flatten() {
             push_status_event(ev.0, ev.1);
@@ -139,7 +138,7 @@ pub async fn p2_eskf_fusion_task(
             let _ = try_push_blackbox(bb);
         }
         if let Some((mag, ts)) = out.raw_mag_for_cal {
-            RAW_MAG_CAL_SAMPLE.lock(|c| c.set((mag, ts)));
+            CELLS.raw_mag_cal.lock(|c| c.set((mag, ts)));
         }
         if out.auto_disarm_requested {
             modify_control_input(|ci| ci.arm_request = false);
@@ -153,7 +152,7 @@ pub async fn p2_eskf_fusion_task(
             let rad2deg = 180.0 / core::f32::consts::PI;
             let _ = try_push_diag(DiagRecord {
                 uptime_s: p2_count / P2_FREQ_HZ,
-                p1_loops: snap.loop_count,
+                p1_loops: snap.p1_loop_count,
                 p2_loops: p2_count,
                 roll_deg: snap.roll_rad * rad2deg,
                 pitch_deg: snap.pitch_rad * rad2deg,
@@ -162,13 +161,13 @@ pub async fn p2_eskf_fusion_task(
                 pressure_hpa: snap.pressure_pa * 0.01,
                 temp_c: snap.temp_c,
                 active_imu: snap.active_imu,
-                imu_mask: snap.imu_healthy_mask,
-                p1_jit_us: snap.max_jitter_us,
+                imu_mask: snap.healthy_mask,
+                p1_jit_us: snap.p1_max_jitter_us,
                 p1_cpu_us: snap.p1_max_cpu_us,
-                p1_wall_us: snap.max_exec_us,
+                p1_wall_us: snap.p1_max_wall_us,
                 p2_exec_us: win_p2_max_exec_us,
                 armed: snap.armed,
-                usb_connected: USB_CONNECTED_HINT.load(Ordering::Relaxed),
+                usb_connected: QUEUES.usb_connected.load(Ordering::Relaxed),
             });
             win_p2_max_exec_us = 0;
         }

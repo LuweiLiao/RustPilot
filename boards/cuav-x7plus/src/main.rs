@@ -17,6 +17,7 @@
 //! 模块划分：[`bringup`] 上电流程，[`rt_loop`] 实时控制与估计，[`periph`] 外设任务，
 //! [`mavlink_tasks`] 地面站链路与后台任务，[`board_state`] 共享状态，[`gcs_host`] GCS 适配。
 
+mod board_flags;
 mod board_generated;
 // 部分协议常量与计数器由协议完整性要求保留，目前没有读取方。
 #[allow(dead_code)]
@@ -32,8 +33,7 @@ mod periph;
 mod renode_main;
 mod rt_loop;
 
-// bringup 的时钟树仍写死 16 MHz：board.toml 改 HSE 时在此编译失败，提醒同步修改。
-const _: () = assert!(board_generated::HSE_HZ == 16_000_000);
+// 参数默认值里的 `BRD_TYPE` 必须与 board.toml 一致。
 const _: () = assert!(board_generated::BOARD_ID == rp_params::devid::AP_HW_CUAV_X7_PRO);
 
 // ============================================================================

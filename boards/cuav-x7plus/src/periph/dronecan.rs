@@ -13,10 +13,7 @@ use rp_protocols::ubx::GeoOrigin;
 use rp_protocols::CanDeviceProtocol;
 
 use super::compass::publish_ext_mag_priority;
-use super::{
-    CAN_RX_FRAMES, CAN_TX_FRAMES, DRONECAN_BATTERY_CURRENT_MA, DRONECAN_BATTERY_HEALTH,
-    DRONECAN_BATTERY_TIMESTAMP_US, DRONECAN_BATTERY_VOLTAGE_MV,
-};
+use super::{BUS, CAN_BATTERY};
 use crate::rt_loop;
 
 #[embassy_executor::task]
@@ -48,15 +45,21 @@ pub async fn dronecan_task(can: Can<'static>) {
                     timestamp: now,
                 };
                 node.on_rx_frame(&frame);
-                CAN_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                BUS.can_rx.fetch_add(1, Ordering::Relaxed);
                 if let Some(batt) = node.last_battery() {
                     if batt.rx_timestamp == now {
-                        DRONECAN_BATTERY_VOLTAGE_MV
+                        CAN_BATTERY
+                            .voltage_mv
                             .store((batt.voltage_v.max(0.0) * 1000.0) as u32, Ordering::Relaxed);
-                        DRONECAN_BATTERY_CURRENT_MA
+                        CAN_BATTERY
+                            .current_ma
                             .store((batt.current_a * 1000.0) as i32, Ordering::Relaxed);
-                        DRONECAN_BATTERY_TIMESTAMP_US.store(now.as_u64() as u32, Ordering::Relaxed);
-                        DRONECAN_BATTERY_HEALTH.store(batt.state_of_health_pct, Ordering::Relaxed);
+                        CAN_BATTERY
+                            .timestamp_us
+                            .store(now.as_u64() as u32, Ordering::Relaxed);
+                        CAN_BATTERY
+                            .health
+                            .store(batt.state_of_health_pct, Ordering::Relaxed);
                     }
                 }
 
@@ -125,7 +128,7 @@ pub async fn dronecan_task(can: Can<'static>) {
                     {
                         // 带 15 ms 超时发送：桌面未接第二个 CAN 节点时绝不挂起
                         let _ = with_timeout(Duration::from_millis(15), tx.write(&stm_frame)).await;
-                        CAN_TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                        BUS.can_tx.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }

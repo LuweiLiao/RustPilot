@@ -10,6 +10,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8};
 
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+
 mod compass;
 mod dronecan;
 mod gps;
@@ -35,29 +38,82 @@ pub use script::notify_wasm_hot_reload;
 pub use script::script_sandbox_task;
 
 // ============================================================================
-// 外设与脚本沙箱运行遥测原子指标（供控制台与 MAVLink 零锁读取）
+// 外设与脚本沙箱运行状态（供控制台与 MAVLink 零锁读取）
 // ============================================================================
 
-pub static CAN_TX_FRAMES: AtomicU32 = AtomicU32::new(0);
-pub static CAN_RX_FRAMES: AtomicU32 = AtomicU32::new(0);
-pub static RC_FRAMES_RX: AtomicU32 = AtomicU32::new(0);
-pub static RC_RAW_BYTES: AtomicU32 = AtomicU32::new(0);
-/// 0=WAIT, 1=U8_SBUS_INV, 2=U8_SBUS_NORM, 3=U8_CRSF, 4=PB4_SBUS
-pub static RC_LINK_MODE: AtomicU8 = AtomicU8::new(0);
-pub static RC_FAILSAFE_ACTIVE: AtomicBool = AtomicBool::new(true);
+/// 总线收发帧计数。
+pub struct BusStats {
+    pub can_tx: AtomicU32,
+    pub can_rx: AtomicU32,
+    pub gps_rx: AtomicU32,
+    pub osd_tx: AtomicU32,
+}
+pub static BUS: BusStats = BusStats {
+    can_tx: AtomicU32::new(0),
+    can_rx: AtomicU32::new(0),
+    gps_rx: AtomicU32::new(0),
+    osd_tx: AtomicU32::new(0),
+};
 
-pub static GPS_FRAMES_RX: AtomicU32 = AtomicU32::new(0);
-pub static OSD_FRAMES_TX: AtomicU32 = AtomicU32::new(0);
-pub static COMPASS_I2C_KIND: AtomicU8 = AtomicU8::new(0); // 0=None, 1=IST8310, 2=QMC5883L
+pub struct RcStats {
+    pub frames_rx: AtomicU32,
+    pub raw_bytes: AtomicU32,
+    /// 0=WAIT, 1=U8_SBUS_INV, 2=U8_SBUS_NORM, 3=U8_CRSF, 4=PB4_SBUS
+    pub link_mode: AtomicU8,
+    pub failsafe_active: AtomicBool,
+    /// 任意入口最近一帧非 Failsafe RC 帧的启动毫秒数（0 表示尚未收到）。
+    pub last_valid_ms: AtomicU32,
+}
+pub static RC: RcStats = RcStats {
+    frames_rx: AtomicU32::new(0),
+    raw_bytes: AtomicU32::new(0),
+    link_mode: AtomicU8::new(0),
+    failsafe_active: AtomicBool::new(true),
+    last_valid_ms: AtomicU32::new(0),
+};
 
-pub static DRONECAN_BATTERY_VOLTAGE_MV: AtomicU32 = AtomicU32::new(0);
-pub static DRONECAN_BATTERY_CURRENT_MA: AtomicI32 = AtomicI32::new(0);
-pub static DRONECAN_BATTERY_TIMESTAMP_US: AtomicU32 = AtomicU32::new(0);
-pub static DRONECAN_BATTERY_HEALTH: AtomicU8 = AtomicU8::new(0);
+/// 板载 I2C3 罗盘型号与外部磁数据的来源仲裁状态。
+pub struct CompassState {
+    /// 0=None, 1=IST8310, 2=QMC5883L
+    pub i2c_kind: AtomicU8,
+    pub source: AtomicU8,
+    pub timestamp_us: AtomicU32,
+}
+pub static COMPASS: CompassState = CompassState {
+    i2c_kind: AtomicU8::new(0),
+    source: AtomicU8::new(0),
+    timestamp_us: AtomicU32::new(0),
+};
 
-pub static WASM_STEPS: AtomicU32 = AtomicU32::new(0);
-pub static WASM_LAST_FUEL: AtomicU32 = AtomicU32::new(0);
-pub static WASM_FAULTS: AtomicU32 = AtomicU32::new(0);
-pub static WASM_SERVO_MILLE: AtomicI32 = AtomicI32::new(0);
-pub static WASM_ACTIVE_REV: AtomicU32 = AtomicU32::new(0);
-pub static WASM_ACTIVE_BYTES: AtomicU32 = AtomicU32::new(0);
+pub struct CanBattery {
+    pub voltage_mv: AtomicU32,
+    pub current_ma: AtomicI32,
+    pub timestamp_us: AtomicU32,
+    pub health: AtomicU8,
+}
+pub static CAN_BATTERY: CanBattery = CanBattery {
+    voltage_mv: AtomicU32::new(0),
+    current_ma: AtomicI32::new(0),
+    timestamp_us: AtomicU32::new(0),
+    health: AtomicU8::new(0),
+};
+
+pub struct WasmStats {
+    pub steps: AtomicU32,
+    pub last_fuel: AtomicU32,
+    pub faults: AtomicU32,
+    pub servo_mille: AtomicI32,
+    pub active_rev: AtomicU32,
+    pub active_bytes: AtomicU32,
+    /// MAVFTP 上传新脚本后的热加载请求（脚本版本号）。
+    pub reload: Signal<CriticalSectionRawMutex, u32>,
+}
+pub static WASM: WasmStats = WasmStats {
+    steps: AtomicU32::new(0),
+    last_fuel: AtomicU32::new(0),
+    faults: AtomicU32::new(0),
+    servo_mille: AtomicI32::new(0),
+    active_rev: AtomicU32::new(0),
+    active_bytes: AtomicU32::new(0),
+    reload: Signal::new(),
+};

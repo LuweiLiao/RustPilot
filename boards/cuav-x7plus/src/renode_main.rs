@@ -14,9 +14,8 @@ use rp_drivers::ms5611::Ms5611Prom;
 use rp_params::{devid, CoreParams};
 use static_cell::StaticCell;
 
-use crate::board_state::{
-    HwSummary, NotifyLedState, BLACKBOX, HW_SUMMARY, LED_STATE, SHARED_PARAMS,
-};
+use crate::board_generated;
+use crate::board_state::{HwSummary, NotifyLedState, BLACKBOX, PARAMS, STATUS};
 use crate::mavlink_tasks::{rgb_notify_task, telem1_mavlink_task};
 use crate::rt_loop::X7OutputStage;
 use crate::{periph, power_adc, pwm, rt_loop, safety_buzzer, uart_print, Irqs};
@@ -27,7 +26,7 @@ pub(crate) async fn run(spawner: Spawner) {
     unsafe {
         cortex_m::register::basepri::write(0);
         let scb = &*cortex_m::peripheral::SCB::PTR;
-        scb.vtor.write(0x0802_0000);
+        scb.vtor.write(board_generated::VTOR_ADDR);
         cortex_m::asm::dsb();
         cortex_m::asm::isb();
         cortex_m::interrupt::enable();
@@ -66,7 +65,7 @@ pub(crate) async fn run(spawner: Spawner) {
     let baro_ok = baro_prom.verify_crc4();
     let mut boot_params = CoreParams::const_default();
     let uid_words = rp_hal_stm32::boot::read_stm32_uid_words();
-    boot_params.brd_type = devid::AP_HW_CUAV_X7_PRO;
+    boot_params.brd_type = board_generated::BOARD_ID;
     boot_params.brd_serial_num = uid_words.0 & 0x00FF_FFFF;
     boot_params.stat_bootcnt = 1;
     boot_params.sysid_thismav = 1;
@@ -83,7 +82,7 @@ pub(crate) async fn run(spawner: Spawner) {
     } else {
         0
     };
-    *SHARED_PARAMS.lock().await = boot_params;
+    *PARAMS.core.lock().await = boot_params;
     safety_buzzer::set_safety_engaged(false);
     power_adc::publish_power_readings(power_adc::PowerReadings {
         batt_voltage_v: 24.6,
@@ -100,7 +99,7 @@ pub(crate) async fn run(spawner: Spawner) {
     ci.rc.throttle = 0.0;
     ci.rc_channels_us[2] = 1000;
     rt_loop::publish_control_input(ci);
-    HW_SUMMARY.lock(|c| {
+    STATUS.hw_summary.lock(|c| {
         c.set(HwSummary {
             uid_words,
             icm42688_ok,
@@ -166,7 +165,9 @@ pub(crate) async fn run(spawner: Spawner) {
         bb.set_board_info(&rep_str);
         bb.write_boot_header(&boot_params, "RustPilot STM32H743 Renode Co-Sim");
     }
-    LED_STATE.store(NotifyLedState::DisarmedReadyNoGps as u8, Ordering::Relaxed);
+    STATUS
+        .led_state
+        .store(NotifyLedState::DisarmedReadyNoGps as u8, Ordering::Relaxed);
     spawner.spawn(telem1_mavlink_task(telem1_tx, telem1_rx).unwrap());
     spawner.spawn(periph::gps_ubx_task(gps_tx, gps_rx).unwrap());
     spawner.spawn(rt_loop::diag_uart_task(dbg_uart).unwrap());

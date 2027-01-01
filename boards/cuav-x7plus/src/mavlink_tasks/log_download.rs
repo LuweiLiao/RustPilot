@@ -3,7 +3,7 @@
 use rp_ap_compat::mavlink_ardupilot::encode_log_data;
 
 use super::tx_batch::TxBatch;
-use crate::board_state::{BLACKBOX, LOG_DL_JOB};
+use crate::board_state::{BLACKBOX, STORAGE};
 
 /// 每个 50 ms 节拍至多推送的分块数（8×90 B = 720 B）。
 const CHUNKS_PER_TICK: usize = 8;
@@ -11,12 +11,12 @@ const CHUNK_LEN: u32 = 90;
 
 /// 把当前下载任务的下一批分块编码进 `batch`。读到日志末尾时回一个空分块并结束任务。
 pub(super) async fn fill_log_data(sys_id: u8, seq: &mut u8, batch: &mut TxBatch) {
-    if !LOG_DL_JOB.lock(|c| c.get()).active {
+    if !STORAGE.log_dl_job.lock(|c| c.get()).active {
         return;
     }
     let bb = BLACKBOX.lock().await;
     // 拿到锁之后再读任务，避免覆盖等锁期间到达的新请求。
-    let mut job = LOG_DL_JOB.lock(|c| c.get());
+    let mut job = STORAGE.log_dl_job.lock(|c| c.get());
     if !job.active {
         return;
     }
@@ -44,5 +44,5 @@ pub(super) async fn fill_log_data(sys_id: u8, seq: &mut u8, batch: &mut TxBatch)
             break;
         }
     }
-    LOG_DL_JOB.lock(|c| c.set(job));
+    STORAGE.log_dl_job.lock(|c| c.set(job));
 }

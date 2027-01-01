@@ -6,6 +6,7 @@ use embassy_stm32::usart::{BufferedUart, Config as UartConfig, DataBits, Parity,
 use embassy_stm32::{peripherals, Peri};
 use static_cell::StaticCell;
 
+use super::uart_baud;
 use crate::Irqs;
 
 /// `UART8`：初始按 SBUS 反相配置，之后由 `rc_uart8_task` 自适应切换。
@@ -17,7 +18,7 @@ pub(super) fn new_rc_uart(
     static RC_TX_BUF: StaticCell<[u8; 64]> = StaticCell::new();
     static RC_RX_BUF: StaticCell<[u8; 128]> = StaticCell::new();
     let mut cfg = UartConfig::default();
-    cfg.baudrate = 100_000;
+    cfg.baudrate = const { uart_baud("UART8") };
     cfg.data_bits = DataBits::DataBits8;
     cfg.parity = Parity::ParityEven;
     cfg.stop_bits = StopBits::STOP2;
@@ -42,7 +43,7 @@ pub(super) fn new_telem1_uart(
     static TELEM1_TX_BUF: StaticCell<[u8; 256]> = StaticCell::new();
     static TELEM1_RX_BUF: StaticCell<[u8; 256]> = StaticCell::new();
     let mut cfg = UartConfig::default();
-    cfg.baudrate = 57_600;
+    cfg.baudrate = const { uart_baud("USART2") };
     BufferedUart::new(
         uart,
         rx,
@@ -63,7 +64,7 @@ pub(super) fn new_gps_uart(
     static GPS_TX_BUF: StaticCell<[u8; 64]> = StaticCell::new();
     static GPS_RX_BUF: StaticCell<[u8; 256]> = StaticCell::new();
     let mut cfg = UartConfig::default();
-    cfg.baudrate = 115_200;
+    cfg.baudrate = const { uart_baud("USART1") };
     BufferedUart::new(
         uart,
         rx,
@@ -92,6 +93,6 @@ pub(super) fn new_osd_uart(
     tx: Peri<'static, peripherals::PG14>,
 ) -> Uart<'static, Blocking> {
     let mut cfg = UartConfig::default();
-    cfg.baudrate = 115_200;
+    cfg.baudrate = const { uart_baud("USART6") };
     Uart::new_blocking(uart, rx, tx, cfg).unwrap()
 }
