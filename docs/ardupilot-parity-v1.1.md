@@ -1,6 +1,6 @@
 # RustPilot ArduPilot 对齐清单
 
-最后核对：2027-01-01，基线 `ead84da`。文件名里的 `v1.1` 是这份清单最初建立时的版本号。
+最后核对：2027-01-01，基线 `c7d0df9`。文件名里的 `v1.1` 是这份清单最初建立时的版本号。
 
 状态分三档，避免把“有代码”读成“能用”：
 
@@ -21,13 +21,16 @@
 ### 估计与控制
 
 - 三通道 24 态 EKF3（`MultiLaneEskf3<3>`，每路 IMU 一条），气压、磁罗盘和 GNSS 按测量时刻做延迟融合。
-- 控制分配按 `FRAME_CLASS` 选择机型，忽略 `FRAME_TYPE`。X7+ 的主线是 X 构型四旋翼。
-- `ControlAuthorityArbiter`：外部设定值经仲裁进入 `SlowLoopKernel`，摇杆接管、失控保护和租约过期会丢弃外部目标。X7+ 的模式切换直接写 `FlightModeManager`，仲裁器只事后记录。
+- 控制分配按 `FRAME_CLASS` 和 `FRAME_TYPE` 选择机型并支持热更新。X7+ 的主线是 X 构型四旋翼。
+- 参数按分组热更新；CPU 负载按 P1 实测上报。
+- `ControlAuthorityArbiter`：模式请求和 Guided 目标按来源仲裁（RC、地面站、机载计算机、脚本），摇杆接管、失控保护和租约过期会丢弃外部目标。飞手开关停在手动类模式时，地面站的切模式指令被拒绝，这和 ArduPilot 不同。
+- 位置类模式要求 GNSS 有效定位、局部 NED 原点和 1 s 内的新数据。
+- MAVLink v2 签名门禁覆盖全部 v2 入站帧，默认关闭，没有 `SETUP_SIGNING` 和密钥持久化。
 
 ### 飞行模式与安全
 
 - Circle、Drift、Sport、AutoTune、PosHold、Brake、Throw、GuidedNoGps、SmartRTL、FlowHold、Follow、ZigZag、SystemID、Autorotate、Turtle 有统一模式编号。SmartRTL 使用固定容量路径记录器。
-- 分层失控仲裁覆盖急停、撞机、电池、EKF、地形、围栏、RC、地面站和 GPS。X7+ 目前不提供撞机、地面站失联和地形输入。GPS 与电池两路有已知缺陷，见 [上飞准备](cuav-x7plus-quad-flight-readiness.md) 第 2 节。
+- 分层失控仲裁覆盖急停、撞机、电池、EKF、地形、围栏、RC、地面站和 GPS。X7+ 目前不提供撞机、地面站失联和地形输入。GPS 失控只在需要位置的模式下触发。失控保护锁存到上锁为止，和 ArduPilot 不同；CAN 电池路径另有缺口，见 [上飞准备](cuav-x7plus-quad-flight-readiness.md) 第 2 节。
 - 固定翼 Land 的 Approach、Flare、Rollout、Complete 阶段机。
 
 ### MAVLink 外部控制与外设消息
@@ -46,10 +49,9 @@
 
 | 功能 | 实现 | 现状 |
 | :--- | :--- | :--- |
-| `RPP2` 名称哈希追加日志 | `rp_params::journal::V2Journal` | 固件仍用 `RPP1`。迁移、压缩和 ArduPilot FRAM 探测都只在库里 |
-| MAVLink v2 SHA-256 签名 | `rp_ap_compat::mavlink_signing::MavlinkSigner`、`handle_signed_gcs_frame` | 固件不验签，也不处理密钥下发 |
+| `RPP2` 名称哈希追加日志 | `rp_params::journal::V2Journal` | 固件仍用 `RPP1`。迁移、压缩和 ArduPilot FRAM 探测都只在库里，且有已知缺陷，接入前必须修 |
 | `SERIALn_PROTOCOL` 串口管理 | `rp_protocols::serial_mgr::SerialPortManager` | X7+ 串口用途仍在 bringup 代码里固定 |
-| `SERVOn_FUNCTION` 路由 | `rp_control::ServoFunctionMap` | 固件输出走分配器的固定映射 |
+| `SERVOn_FUNCTION` 路由 | `rp_control::ServoFunctionMap` | 固件输出走分配器的固定映射；接入前要先修反向推进通道的缺陷 |
 | 电机失效重构 | `MatrixAllocator`、`motor_health_from_erpm` | 内核支持；固件没有上报电机反馈 |
 | 高速批量记录与回放记录 | `ISBH`/`ISBD`/`RPKI`/`RPKO` | 固件不写 |
 | SD 日志列举与分块读取 | `Fat32Volume::list_log_files`、`read_file_chunk` | 固件没有调用 |
@@ -81,10 +83,11 @@
 
 ## 当前主机验证
 
-2027-01-01，Windows，基线 `ead84da`：
+2027-01-01，Windows，基线 `c7d0df9`：
 
-- `cargo xtask check` 通过：`arch-guard`、6 个 `board.toml`、clippy `-D warnings`、436 项测试。
-- `cargo xtask replay` 通过。
-- `cargo xtask fw --board all` 通过：X7+ 默认固件 Flash 725 KiB / 1920 KiB，`renode-sim` 497 KiB，Pixhawk 6X 247 KiB。
+- `cargo fmt --all -- --check` 通过。
+- `cargo xtask check` 通过：`arch-guard`、6 个 `board.toml`、clippy `-D warnings`、446 项测试。
+- `cargo xtask sitl` 通过。
+- `cargo xtask fw --board all` 通过：X7+ 默认固件 Flash 736 KiB / 1920 KiB，`renode-sim` 508 KiB，Pixhawk 6X 248 KiB。
 
 这次没有运行 Renode，也没有接实板。

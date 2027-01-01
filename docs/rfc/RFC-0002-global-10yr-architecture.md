@@ -249,7 +249,7 @@ flowchart BT
 
 ## 实施进度总账（Waves 1–10 Implementation Ledger）
 
-> 记录日期：2027-01-01。基线：`ead84da`。
+> 记录日期：2027-01-01。基线：`c7d0df9`。
 > 上面的蓝图保留原文，其中的行号、行数和文件名描述的是编写时的代码。现状以本节为准。
 
 状态含义：**完成** = 实现、有测试，且固件或工具链在用。**仅库** = 实现、有测试，固件不调用。**部分** = 只做了一部分。**未做** = 没有实现。实飞记录为 0 小时。
@@ -266,16 +266,16 @@ flowchart BT
 | S0-6 4-Way 256 字节帧 | 完成 | `rp-runtime/src/esc_4way/fourway.rs` |
 | S0-7 `SafetyOutputStage` 去掉 `Copy/Clone` | 完成 | `rp-flight-core/src/lib.rs` |
 | S0-8 Throw 高度累加、FRAM 静态断言 | 完成 | `modes/advanced.rs`、`journal/mod.rs` |
-| S0-8 电池百分比阈值 | **未做** | 固件仍按 `[BATT_LOW_VOLT, +3.6 V]` 推算，21.6 V 即判紧急 |
+| S0-8 电池百分比阈值 | 完成 | `battery_voltage_range`，0% 对应 `BATT_CRT_VOLT`（Wave 10.2）；CAN 电池路径的百分比仍未计算 |
 | `boards/cuav-x7plus` 切换到 `rp-runtime` 和 HAL | 完成 | Wave 3（`ed3d844`、`e4fbaa6`、`09402cd`），Wave 7.1 修复接线回归 |
 
-2027-01-01 另复现一个清单外的缺陷：无 GPS 定位时，手动模式解锁约 0.5 s 后被切到 `Land`。见 [上飞准备](../cuav-x7plus-quad-flight-readiness.md) 第 2 节。
+清单外的缺陷“无 GPS 定位时手动模式解锁约 0.5 s 后被切到 `Land`”已在 Wave 10.2 修复并有单元测试，待台架验证。其余修复和尚存缺口见 [上飞准备](../cuav-x7plus-quad-flight-readiness.md)。
 
 ### 阶段 1：架构门禁与解耦
 
 | 项目 | 状态 | 模块与证据 |
 | :--- | :---: | :--- |
-| 分层与行数门禁 | 完成 | `tools/arch-guard`：522 个 Rust 文件，`legacy LOC ratchets: 0`（Wave 4–7） |
+| 分层与行数门禁 | 完成 | `tools/arch-guard`：523 个 Rust 文件，`legacy LOC ratchets: 0`（Wave 4–7） |
 | CI、`cargo xtask`、固件预算门禁 | 完成 | `.github/workflows/ci.yml`、`tools/xtask`（Wave 4B、10.1） |
 | `cargo-deny` | 部分 | 有 `deny.toml`，CI 没有运行它 |
 | 层级债务清零 | 部分 | 剩 `rp-hal-stm32 -> rp-logger` 一条 |
@@ -284,7 +284,7 @@ flowchart BT
 | 模式拆分 | 部分 | 按文件拆进 `rp-flight-core/src/modes/`；没有 `rp-modes` crate 和 `mode_set!` |
 | `rp-bus` 紧凑主题 | 仅库 | `TopicCell`、`DoubleBuffer`、`SpscQueue`（Wave 8.3） |
 | 参数系统 v2 | 仅库 | `V2Journal`（`RPP2`）、`detect_foreign_nv_layout`（Wave 8.6）；固件用 `RPP1` |
-| 参数分组热更新 | 部分 | `ParamGroupId`/`ParamGenerations` 在内核支持；X7+ 仍调 `apply_params` |
+| 参数分组热更新 | 完成 | `ParamGroupId`/`ParamGenerations`，X7+ P1/P2 使用 `apply_params_with_generations`（Wave 10.2） |
 | 废除 735 项扩展参数 | 未做 | 保留用于 Mission Planner 参数编号连续，飞行算法不读 |
 | DataFlash 回放链路 | 部分 | `ISBH`/`ISBD`/`RPKI`/`RPKO` 与 `replay-bench --eskf3`（Wave 9.2）；固件不写这些记录 |
 | 真机 10 分钟试飞与日志回归 | **未做** | 实飞 0 小时 |
@@ -300,8 +300,8 @@ flowchart BT
 | `SensorBank<K, N>` + Sans-IO 前后端 | 未做 | |
 | 矩阵控制分配与失效重构 | 部分 | `MatrixAllocator<N>`（Wave 8.2、9.1）；固件没有上报电机反馈 |
 | `ServoFunctionMap`、`SerialPortManager` | 仅库 | Wave 8.2、8.5 |
-| MAVLink v2 签名 | 仅库 | `MavlinkSigner`、`handle_signed_gcs_frame`（Wave 8.5、9.1） |
-| 控制权仲裁与租约 | 部分 | `ControlAuthorityArbiter` 已接入内核；X7+ 模式切换不经仲裁，脚本没有独立身份 |
+| MAVLink v2 签名 | 部分 | `MavlinkSigner`、`dispatch_inbound_frame`、`verify_frame_rolling`，X7+ 已接线（Wave 10.2）；默认关闭，无 `SETUP_SIGNING` 和密钥持久化 |
+| 控制权仲裁与租约 | 完成 | `ControlAuthorityArbiter`，X7+ 模式与 Guided 目标按四种来源仲裁（Wave 10.2）；待台架验证 |
 | 故障注入 SITL | 完成 | `rp-sim/src/scenarios/` 六个场景（Wave 9.4）；不经过整套 `rp-runtime` |
 | `SIM_JSON` 对接 | 完成 | `rustpilot-sitl` |
 | `.apj` 打包 | 完成 | `cargo xtask release-apj`（Wave 10.1）；没有经 Bootloader 上传验证 |
@@ -313,16 +313,17 @@ flowchart BT
 
 **Phase B：首飞之前**
 
-1. 修 GPS 失控保护强制 `Land` 和电池紧急阈值两个缺陷。
-2. 接上 X7+ 的电机反馈、地面站失联和撞机输入；模式切换走仲裁器，脚本指令按 `WasmScript` 仲裁；快环按 `FRAME_TYPE` 选分配器。
-3. 首次写 FRAM 前做 `detect_foreign_nv_layout` 检查。
-4. 用当前固件重做无桨台架和 Renode 联合仿真。
-5. 系留悬停，取得第一批实飞小时和真机日志，纳入 `replay-bench` 回归。
+1. 用当前固件重做无桨台架和 Renode 联合仿真。
+2. 评审两项飞行中处置行为：地面站不能接管飞手的手动模式；失控保护锁存到上锁为止。
+3. 修 CAN 电池路径的剩余电量百分比。
+4. 接上 X7+ 的电机反馈、地面站失联和撞机输入。
+5. 首次写 FRAM 前做 `detect_foreign_nv_layout` 检查。
+6. 系留悬停，取得第一批实飞小时和真机日志，纳入 `replay-bench` 回归。
 
 **Phase C：功能落到固件**
 
 1. 清掉 `rp-hal-stm32 -> rp-logger` 这条债务。
-2. 固件启用 `RPP2`、MAVLink 签名、`SerialPortManager`、`ServoFunctionMap` 和高速记录。
+2. 修 `V2Journal` 和 `ServoFunctionMap` 的已知缺陷后接入固件；补 `SETUP_SIGNING` 和密钥持久化；启用 `SerialPortManager` 和高速记录。
 3. HAL 引脚参数化；Pixhawk 6X 补齐 IMU、气压、GPS、输出（含 IOMCU）、存储和安全开关。
 4. 故障注入场景改为驱动整套 `FastLoopKernel` + `SlowLoopKernel`。
 

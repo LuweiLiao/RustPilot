@@ -190,6 +190,9 @@ Pixhawk 6X（FMUv6X，`board_id = 53`）工程一共 279 行 Rust：
 - [ ] 气压计、磁罗盘、GPS，填进 `SlowLoopInput`。
 - [ ] DShot/PWM 输出。Pixhawk 6X 的 MAIN 1..8 由 IOMCU 输出，仓库里没有 IOMCU 支持。
 - [ ] 双向 DShot 回传时调用 `FastLoopKernel::update_actuator_feedback`（X7+ 目前也没有接）。
+- [ ] 模式请求和外部目标带来源走 `submit_mode_request_from` / `request_guided_from`，不要直接写 `mode_mgr`。
+- [ ] 位置健康按 GNSS 定位和新鲜度判断；入站帧经 `dispatch_inbound_frame` 过签名门禁。
+- [ ] 电池百分比用 `battery_voltage_range` 换算。
 - [ ] FRAM 参数存储和 SD 日志。首次写 FRAM 前检查原有内容（见下）。
 - [ ] 硬件安全开关、急停、RC 输入、电源监测。
 - [ ] 无桨台架门禁，清单见 [CUAV X7+ 上飞准备](cuav-x7plus-quad-flight-readiness.md)。
@@ -213,6 +216,6 @@ cargo xtask fw --board <name>
 cargo xtask release-apj --board <name> --out target/release-artifacts/<name>.apj
 ```
 
-`fw` 会检查 `.vector_table` 的地址等于 VTOR 和 Flash 起点，并要求 Flash、DTCM、AXI SRAM、SRAM4 各自不超过预算的 90%。作为参照，Pixhawk 6X 启动固件约占 Flash 247 KiB / 1920 KiB、DTCM 34.2 KiB / 128 KiB、AXI SRAM 5.3 KiB / 512 KiB。
+`fw` 会检查 `.vector_table` 的地址等于 VTOR 和 Flash 起点，并要求 Flash、DTCM、AXI SRAM、SRAM4 各自不超过预算的 90%。作为参照，Pixhawk 6X 启动固件约占 Flash 248 KiB / 1920 KiB、DTCM 34.2 KiB / 128 KiB、AXI SRAM 5.3 KiB / 512 KiB。
 
 仓库里没有 `.apj` 经 Bootloader 上传验证的记录，第一次刷写请保留 SWD 作为恢复手段。

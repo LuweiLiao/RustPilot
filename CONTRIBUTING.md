@@ -44,7 +44,7 @@ cargo xtask replay         # replay-bench tests
 cargo xtask fw --board all # X7+ (default and renode-sim) and Pixhawk 6X, with size budgets
 ```
 
-`cargo fmt --check` currently reports one pre-existing difference in `crates/rp-flight-core/src/advanced_modes.rs`. CI tolerates exactly that one. Do not add others.
+CI runs `cargo fmt --all -- --check` with no exemptions.
 
 ## Evidence declaration
 

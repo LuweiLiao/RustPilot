@@ -4,15 +4,13 @@
 
 > [!CAUTION]
 > **实飞验证为 0 小时。不要装桨飞行。**
-> Wave 8–9 改动了估计器、控制权仲裁和执行器反馈，之后的固件还没有做过任何实板验证。当前代码还有两个已复现、未修复的问题：
-> - 没有 GPS 定位时，手动模式解锁约 0.5 s 后会被失控保护强制切到 `Land`。
-> - 默认参数下电池降到 21.6 V 就触发紧急降落，设定的紧急电压是 20.4 V。
+> Wave 8–10 改动了估计器、控制权仲裁、失控保护和执行器反馈，之后的固件还没有做过任何实板验证。装桨前必须用当前固件完整做一遍无桨台架。
 >
-> 详情和上机前的门禁见 [CUAV X7+ 四旋翼上飞准备](docs/cuav-x7plus-quad-flight-readiness.md)。
+> 门禁清单和尚存缺口见 [CUAV X7+ 四旋翼上飞准备](docs/cuav-x7plus-quad-flight-readiness.md)。
 
 ## 成熟度矩阵
 
-五级由低到高。✅ 表示有证据；◐ 表示只覆盖了一部分；历史表示证据来自 Wave 8–9 之前的固件，当前固件要重做；— 表示没有。
+五级由低到高。✅ 表示有证据；◐ 表示只覆盖了一部分；历史表示证据来自 Wave 8–10 之前的固件，当前固件要重做；— 表示没有。
 
 - **L1 编译通过 (Compiled)**：能为目标平台构建。
 - **L2 单元与集成测试 (Unit/Integration)**：主机上有自动化测试。
@@ -23,13 +21,13 @@
 | 子系统 | L1 | L2 | L3 | L4 | L5 | 当前固件里的状态 |
 | :--- | :-: | :-: | :-: | :-: | :-: | :--- |
 | 24 态延迟融合 EKF3、`MultiLaneEskf3<3>` | ✅ | ✅ | ✅ | — | — | 经 `EkfLanes` 接入 `SlowLoopKernel` |
-| `ControlAuthorityArbiter` 控制权仲裁 | ✅ | ✅ | ◐ | — | — | 已接入；X7+ 的模式切换不经仲裁；场景不经过 `rp-runtime` |
+| `ControlAuthorityArbiter` 控制权仲裁 | ✅ | ✅ | ◐ | — | — | X7+ 的模式和 Guided 目标按来源仲裁；场景不经过 `rp-runtime` |
 | `MatrixAllocator` 电机失效重构 | ✅ | ✅ | ✅ | — | — | 场景直接置健康掩码；固件没有上报电机健康，不会触发 |
 | DShot eRPM 反馈、eRPM 谐波陷波 | ✅ | ✅ | — | — | — | 内核接口就绪；板级没有调用 `update_actuator_feedback` |
 | DShot600 输出、SBUS/CRSF、UBX | ✅ | ✅ | — | 历史 | — | X7+ 已接线 |
 | 核心参数 FRAM 持久化（`RPP1`） | ✅ | ✅ | — | 历史 | — | X7+ 使用的格式 |
 | `RPP2` 追加日志（`V2Journal`） | ✅ | ✅ | — | — | — | 仅库，固件未启用 |
-| MAVLink v2 签名（`MavlinkSigner`） | ✅ | ✅ | — | — | — | 仅库，固件不验签 |
+| MAVLink v2 签名（`MavlinkSigner`） | ✅ | ✅ | — | — | — | X7+ 入站门禁已接线，默认关闭 |
 | `SerialPortManager`、`ServoFunctionMap` | ✅ | ✅ | — | — | — | 仅库，固件未启用 |
 | SD 卡 FAT32 黑匣子写入 | ✅ | ✅ | — | 历史 | — | X7+ 已接线 |
 | `ISBH`/`ISBD`/`RPKI`/`RPKO`、SD 日志读取 | ✅ | ✅ | — | — | — | 固件不写这些记录；日志下载读 RAM 缓冲 |
@@ -44,6 +42,7 @@
 
 - 六个故障注入场景是简化对象上的回归测试，各自直接调用被测模块，没有跑整套 `rp-runtime` 内核。
 - 交互式 `rustpilot-sitl` 使用 15 态 `EskfCore` 和自己的装配，与固件的 EKF3 路径不同。它的结果不能当作固件证据。
+- `◐`、`✅` 只说明对应层级有证据。控制权仲裁、GNSS 位置门和签名门禁的板级接线只有 `rp-runtime` 侧的单元测试，`boards/` 里的代码没有主机测试。
 - 历史台架与 Renode 记录见 [ArduPilot 对齐清单](docs/ardupilot-parity-v1.1.md)。
 
 ## 架构
@@ -68,7 +67,7 @@ HAL 只允许依赖 L0–L1。当前还剩一条登记在案的例外：`rp-hal-
 
 控制权按 `EmergencyStop > HardwareSafety > Failsafe > PilotRc > GcsCommand > CompanionOffboard > WasmScript` 七级仲裁，租约最长 5 s，仲裁事件记入 32 条环形缓冲。
 
-X7+ 目前只接了一部分：RC、地面站和脚本的模式切换直接写 `FlightModeManager`，仲裁器只事后记录。外部设定值经过仲裁，但脚本和地面站走同一入口（位置按 `GcsCommand`，姿态按 `CompanionOffboard`），分不出脚本。
+X7+ 的模式请求和 Guided 目标都经仲裁，来源分别是 RC 开关（`PilotRc`）、地面站（`GcsCommand`）、`SET_ATTITUDE_TARGET`（`CompanionOffboard`）和脚本（`WasmScript`）。一个后果要提前知道：**飞手开关停在手动类模式时，地面站切返航、降落等模式的指令会被拒绝。**
 
 参数方面有一点要说清楚：`ExtendedParams` 里有 735 项扩展目录参数，是为了让 Mission Planner 的参数编号保持连续。它们能读写和掉电保存，但飞行算法不读取它们。
 
