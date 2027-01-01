@@ -11,16 +11,7 @@ jobs:
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy
-      - name: Check formatting
-        run: |
-          if ! cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.diff"; then
-            cat "$RUNNER_TEMP/fmt.diff"
-            # Only the unchanged pre-existing target_with_heading signature is exempt.
-            file=crates/rp-flight-core/src/advanced_modes.rs
-            test "$(git rev-parse HEAD:$file)" = 7dce7c5065aca6f93201cb365405e47b1ca841de
-            test "$(grep '^Diff in ' "$RUNNER_TEMP/fmt.diff")" = "Diff in $PWD/$file:131:"
-            echo "::warning file=$file,line=131::Existing rustfmt difference in target_with_heading"
-          fi
+      - run: cargo fmt --all -- --check
       - run: cargo xtask check
       - run: cargo xtask sitl
       - run: cargo xtask replay

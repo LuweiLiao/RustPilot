@@ -172,7 +172,7 @@ pub fn release(name: &str, renode: bool, skip: bool, out: &Path) -> Result<(), S
         if renode { " renode-sim" } else { "" }
     );
     let json = apj::package(id, &summary, version, sha, build_time, &image);
-    if let Some(dir) = out.parent() {
+    if let Some(dir) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     fs::write(out, &json).map_err(|e| format!("{}: {e}", out.display()))?;

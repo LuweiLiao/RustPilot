@@ -131,7 +131,12 @@ impl BrakeController {
         self.target_with_heading(position_ned, velocity_ned, [1.0, 0.0])
     }
 
-    pub fn target_with_heading(&self, position_ned: [f32; 3], velocity_ned: [f32; 3], heading_ne: [f32; 2]) -> GuidanceTarget {
+    pub fn target_with_heading(
+        &self,
+        position_ned: [f32; 3],
+        velocity_ned: [f32; 3],
+        heading_ne: [f32; 2],
+    ) -> GuidanceTarget {
         let decel = self.decel_mps2.max(0.1);
         let vx = clamp_f32(velocity_ned[0], -self.max_speed_mps, self.max_speed_mps);
         let vy = clamp_f32(velocity_ned[1], -self.max_speed_mps, self.max_speed_mps);
