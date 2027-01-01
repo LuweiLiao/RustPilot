@@ -159,9 +159,11 @@ pub async fn p1_fast_control_task(
 }
 
 fn apply_pending_commands(kernel: &mut FastLoopKernel, tick_start_us: u64) {
-    if let Some(new_params) = CMD.p1_params.try_take() {
-        kernel.apply_params(&new_params);
-        configure_kernel(kernel, &new_params);
+    if let Some((new_params, gens)) = CMD.p1_params.try_take() {
+        kernel.apply_params_with_generations(&new_params, &gens);
+        // 用实际生效的参数（未变分组的字段保持旧值）配置陷波与舵机通道。
+        let applied = kernel.params;
+        configure_kernel(kernel, &applied);
     }
     if let Some(cmd) = CMD.calibration.try_take() {
         if let Some(ev) = kernel.handle_cal_command(cmd) {

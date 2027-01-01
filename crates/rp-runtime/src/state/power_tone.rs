@@ -44,6 +44,26 @@ impl PowerReadings {
         }
     }
 }
+/// `(empty, full)` voltages for the voltage derived remaining percentage.
+///
+/// Empty is `BATT_CRT_VOLT`, so 0 % only appears at the critical threshold and the
+/// percentage never escalates a low battery to critical early. Full is the LiPo charge
+/// voltage (4.2 V per cell) for the cell count implied by `BATT_LOW_VOLT` (3.6 V per cell).
+pub fn battery_voltage_range(low_volt: f32, crt_volt: f32) -> (f32, f32) {
+    let low = if low_volt.is_finite() && low_volt > 0.0 {
+        low_volt
+    } else {
+        21.6
+    };
+    let empty = if crt_volt.is_finite() && crt_volt > 0.0 && crt_volt < low {
+        crt_volt
+    } else {
+        low
+    };
+    let cells = libm::roundf(low / 3.6).max(1.0);
+    let full = (cells * 4.2).max(low + 0.1).max(empty + 0.1);
+    (empty, full)
+}
 impl Default for PowerReadings {
     fn default() -> Self {
         Self::zeroed()

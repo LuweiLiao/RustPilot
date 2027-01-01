@@ -72,7 +72,7 @@ impl RcStickHandler {
             rt_loop::set_arm_request(arm);
         }
         if let Some(mode) = actions.mode_switch {
-            rt_loop::request_mode_switch(mode);
+            rt_loop::request_mode_switch_from(rp_flight_core::AuthoritySource::PilotRc, mode);
         }
     }
 }

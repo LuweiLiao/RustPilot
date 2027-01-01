@@ -28,12 +28,17 @@ pub enum VerifyResult {
 pub struct MavlinkSigner<const MAX_LINKS: usize = 8> {
     pub config: MavlinkSigningConfig,
     links: [(u8, u64, bool); MAX_LINKS],
+    /// Signing clock learnt from authenticated frames: `(timestamp, local time then)`.
+    clock: Option<(u64, u64)>,
 }
+/// Frames older than the signing clock by more than this (10 us ticks, one minute) are stale.
+pub const SIGNING_SKEW_10US: u64 = 6_000_000;
 impl<const N: usize> MavlinkSigner<N> {
     pub const fn new(config: MavlinkSigningConfig) -> Self {
         Self {
             config,
             links: [(0, 0, false); N],
+            clock: None,
         }
     }
     pub fn sign_v2_frame(
@@ -68,7 +73,37 @@ impl<const N: usize> MavlinkSigner<N> {
         frame[base + 7..base + 13].copy_from_slice(&digest[..6]);
         Some(base + 13)
     }
+    /// Verifies against `now` with a symmetric one minute window (both clocks share an epoch).
     pub fn verify_frame(&mut self, frame: &[u8], now: u64) -> VerifyResult {
+        self.verify_inner(frame, now, true)
+    }
+
+    /// Verifies against a signing clock that follows the newest authenticated timestamp, as
+    /// the MAVLink 2 signing spec and ArduPilot do. A GCS stamps frames in 10 us ticks since
+    /// 2015-01-01 while `local_10us` counts from boot, so the symmetric window of
+    /// [`Self::verify_frame`] would reject every real GCS. Here only a frame more than a
+    /// minute behind the clock is `TimestampSkew`; a newer authenticated one moves the clock
+    /// forward, and the clock keeps running with `local_10us` in between. Replays stay
+    /// refused per link. The clock is not persisted, so after a reboot the per link replay
+    /// window starts empty (boards should persist or GNSS seed it).
+    pub fn verify_frame_rolling(&mut self, frame: &[u8], local_10us: u64) -> VerifyResult {
+        let now = match self.clock {
+            Some((ts, at)) => ts.saturating_add(local_10us.saturating_sub(at)),
+            None => 0,
+        }
+        .max(local_10us);
+        let r = self.verify_inner(frame, now, false);
+        if r == VerifyResult::Valid {
+            if let Some(ts) = signed_timestamp(frame) {
+                if ts > now {
+                    self.clock = Some((ts, local_10us));
+                }
+            }
+        }
+        r
+    }
+
+    fn verify_inner(&mut self, frame: &[u8], now: u64, symmetric: bool) -> VerifyResult {
         if !self.config.enabled {
             return VerifyResult::Disabled;
         }
@@ -101,7 +136,12 @@ impl<const N: usize> MavlinkSigner<N> {
         for i in 0..6 {
             ts |= (frame[base + 1 + i] as u64) << (8 * i);
         }
-        if ts.abs_diff(now) > 6_000_000 {
+        let stale = if symmetric {
+            ts.abs_diff(now) > SIGNING_SKEW_10US
+        } else {
+            ts.saturating_add(SIGNING_SKEW_10US) < now
+        };
+        if stale {
             return VerifyResult::TimestampSkew;
         }
         let mut h = Sha256::new();
@@ -141,6 +181,15 @@ impl<const N: usize> MavlinkSigner<N> {
         }
         VerifyResult::Valid
     }
+}
+/// 48 bit signing timestamp of a well formed signed v2 frame.
+fn signed_timestamp(frame: &[u8]) -> Option<u64> {
+    let len = *frame.get(1)? as usize;
+    let base = 12 + len;
+    if frame.len() != base + 13 || frame[2] & 1 == 0 {
+        return None;
+    }
+    Some((0..6).fold(0u64, |ts, i| ts | (frame[base + 1 + i] as u64) << (8 * i)))
 }
 fn x25(data: &[u8], extra: u8) -> u16 {
     let mut c = 0xffff;

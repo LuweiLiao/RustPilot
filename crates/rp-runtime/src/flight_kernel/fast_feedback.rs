@@ -46,7 +46,19 @@ impl FastLoopKernel {
         if self.feedback_fresh() {
             let mc = self.allocator.multicopter_motor_count().min(16);
             let instant = motor_health_from_erpm(&self.last_motor_cmd, &fb.motor_rpm, mc, true);
+            let all = if mc == 0 {
+                0
+            } else {
+                (((1u32 << mc) - 1) & 0xFFFF) as u16
+            };
+            // Every motor "stalled" at once is a telemetry outage (ESC without bidirectional
+            // DShot, broken telemetry path), not proof of thrust loss: latching it would cut
+            // all motors to idle in flight. It adds no stall evidence.
+            let outage = mc > 0 && instant & all == 0;
             for (k, ticks) in self.stall_ticks.iter_mut().enumerate().take(mc) {
+                if outage {
+                    break;
+                }
                 if *ticks >= confirm {
                     continue;
                 }

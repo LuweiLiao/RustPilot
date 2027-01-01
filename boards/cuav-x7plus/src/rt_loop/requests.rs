@@ -3,8 +3,8 @@
 use core::sync::atomic::Ordering;
 
 use rp_flight_core::{
-    LandingTargetObservation, MotorTestController, MotorTestRejectReason, MotorTestRequest,
-    TrafficTarget,
+    AuthoritySource, LandingTargetObservation, MotorTestController, MotorTestRejectReason,
+    MotorTestRequest, TrafficTarget,
 };
 use rp_runtime::state::{
     Am32DirectionRequest, BlackboxSample, CalCommand, CalEvent, DiagRecord, GuidedAttitudeCommand,
@@ -16,9 +16,14 @@ use super::shared::*;
 use super::snapshot::read_snapshot;
 use crate::safety_buzzer;
 
+/// 按来源提交模式请求；P2 经 `ControlAuthorityArbiter` 仲裁后才切换。
 #[inline]
-pub fn request_mode_switch(mode: FlightMode) {
-    CMD.mode.signal(mode);
+pub fn request_mode_switch_from(source: AuthoritySource, mode: FlightMode) {
+    if source == AuthoritySource::PilotRc {
+        CMD.pilot_mode.signal(mode);
+    } else {
+        CMD.mode.signal((source, mode));
+    }
 }
 
 #[inline]
@@ -26,14 +31,16 @@ pub fn request_set_home(lat_e7: i32, lon_e7: i32, alt_m: f32) {
     CMD.home.signal((lat_e7, lon_e7, alt_m));
 }
 
+/// Guided 位置目标；P2 以 `source` 身份申请进入 Guided 并装载目标，两步都要过仲裁。
 #[inline]
-pub fn request_guided_target_ned(target_ned: [f32; 3]) {
-    CMD.guided_target.signal(target_ned);
+pub fn request_guided_target_ned_from(source: AuthoritySource, target_ned: [f32; 3]) {
+    CMD.guided_target.signal((source, target_ned));
 }
 
+/// Guided 姿态目标；需要时以 `source` 身份申请 GuidedNoGps，绝不越过飞手或失效保护。
 #[inline]
-pub fn request_guided_attitude(command: GuidedAttitudeCommand) {
-    CMD.guided_attitude.signal(command);
+pub fn request_guided_attitude_from(source: AuthoritySource, command: GuidedAttitudeCommand) {
+    CMD.guided_attitude.signal((source, command));
 }
 
 #[inline]

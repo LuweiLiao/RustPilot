@@ -9,8 +9,8 @@ use embassy_sync::blocking_mutex::CriticalSectionMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use rp_bus::{BatteryStatus, RcInput, TimestampUs};
-use rp_flight_core::{LandingTargetObservation, TrafficTarget};
-use rp_params::CoreParams;
+use rp_flight_core::{AuthoritySource, LandingTargetObservation, TrafficTarget};
+use rp_params::{CoreParams, ParamGenerations};
 use rp_protocols::ubx::GnssFix;
 use rp_runtime::state::{
     Am32DirectionRequest, BlackboxSample, CalCommand, CalEvent, DiagRecord, EskfToP1Anchor,
@@ -149,6 +149,8 @@ pub(super) fn init_spi_dma_buffers() -> (&'static mut AxiSpiDmaBuf, &'static mut
 
 /// 最新值单元：写方覆盖，读方按值拷贝。
 pub(super) struct RtCells {
+    /// 板上参数分组代号，随 `notify_param_update*` 递增。
+    pub(super) param_gens: CriticalSectionMutex<Cell<ParamGenerations>>,
     pub(super) ctrl_in: CriticalSectionMutex<Cell<RtControlInput>>,
     pub(super) params: CriticalSectionMutex<Cell<CoreParams>>,
     pub(super) ext_mag: CriticalSectionMutex<Cell<ExtMagSample>>,
@@ -157,6 +159,7 @@ pub(super) struct RtCells {
     pub(super) aux_servo: CriticalSectionMutex<Cell<[u16; 4]>>,
 }
 pub(super) static CELLS: RtCells = RtCells {
+    param_gens: CriticalSectionMutex::new(Cell::new(ParamGenerations::new())),
     ctrl_in: CriticalSectionMutex::new(Cell::new(RtControlInput {
         rc: RcInput {
             timestamp: TimestampUs(0),
@@ -227,13 +230,17 @@ type Cmd<T> = Signal<CriticalSectionRawMutex, T>;
 
 /// 发给实时环的命令，每项只保留最新一条。
 pub(super) struct RtCommands {
-    pub(super) p1_params: Cmd<CoreParams>,
-    pub(super) p2_params: Cmd<CoreParams>,
+    /// 参数与各分组的代号（generation），P1 / P2 只重建代号变化的分组。
+    pub(super) p1_params: Cmd<(CoreParams, ParamGenerations)>,
+    pub(super) p2_params: Cmd<(CoreParams, ParamGenerations)>,
     pub(super) baro_zero: AtomicBool,
-    pub(super) mode: Cmd<FlightMode>,
+    /// 遥控模式开关单独一路，避免同一拍里被地面站或脚本请求覆盖。
+    pub(super) pilot_mode: Cmd<FlightMode>,
+    /// 非飞手来源的模式请求，带来源交给控制权仲裁。
+    pub(super) mode: Cmd<(AuthoritySource, FlightMode)>,
     pub(super) home: Cmd<(i32, i32, f32)>,
-    pub(super) guided_target: Cmd<[f32; 3]>,
-    pub(super) guided_attitude: Cmd<GuidedAttitudeCommand>,
+    pub(super) guided_target: Cmd<(AuthoritySource, [f32; 3])>,
+    pub(super) guided_attitude: Cmd<(AuthoritySource, GuidedAttitudeCommand)>,
     pub(super) obstacle_sector: Cmd<(usize, f32)>,
     pub(super) landing_target: Cmd<LandingTargetObservation>,
     pub(super) adsb: Cmd<TrafficTarget>,
@@ -247,6 +254,7 @@ pub(super) static CMD: RtCommands = RtCommands {
     p1_params: Signal::new(),
     p2_params: Signal::new(),
     baro_zero: AtomicBool::new(false),
+    pilot_mode: Signal::new(),
     mode: Signal::new(),
     home: Signal::new(),
     guided_target: Signal::new(),

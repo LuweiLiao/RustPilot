@@ -1,6 +1,7 @@
 //! Slow loop integration tests: per IMU EKF3 lane failover and control authority.
 
 use super::*;
+use crate::flight_kernel::ModeRequestError;
 use rp_bus::{ImuFiltered, TimestampUs};
 use rp_flight_core::{AuthoritySource, DenyReason};
 use rp_math::Vec3;
@@ -132,6 +133,10 @@ fn imu0_gyro_fault_switches_ekf3_to_a_healthy_lane() {
     assert_eq!(k.last_lane_reset(), Some(ev));
     assert_eq!(o.active_ekf_lane, ev.to_lane);
     assert_eq!(o.snapshot.active_ekf_lane, ev.to_lane);
+    assert_eq!(
+        o.anchor.active_ekf_lane, ev.to_lane,
+        "P1 anchor follows the lane"
+    );
     assert_eq!(o.ekf_lane_switches, 1);
     assert!(o
         .status_events
@@ -275,4 +280,75 @@ fn entering_guided_never_resumes_an_old_target() {
     let o = run(&mut k, &mut i, &mut t, 1);
     assert_eq!(o.anchor.mode, FlightMode::Guided);
     assert!(k.mode_mgr.guided_pose_se3().translation().raw[0].abs() < 5.0);
+}
+
+fn level_attitude() -> OffboardTarget {
+    OffboardTarget::Attitude(crate::state::GuidedAttitudeCommand {
+        target_att: rp_math::Quat::identity(),
+        collective_thrust: 0.9,
+        attitude_mode: rp_control::AttitudeControlMode::GeometricSo3,
+    })
+}
+
+#[test]
+fn companion_attitude_cannot_hijack_a_pilot_held_manual_mode() {
+    let p = CoreParams::default();
+    let mut k = SlowLoopKernel::new(&p, DT);
+    let mut i = armed_input(); // RC switch in slot 0 = Stabilize
+    let mut t = 1_000_000;
+    run(&mut k, &mut i, &mut t, 20);
+    assert_eq!(k.mode_mgr.mode(), FlightMode::Stabilize);
+    let src = AuthoritySource::CompanionOffboard;
+    let r = k.request_guided_from(src, level_attitude(), t);
+    assert_eq!(
+        r,
+        Err(ModeRequestError::Denied(DenyReason::PilotModeHeld)),
+        "SET_ATTITUDE_TARGET must not force GuidedNoGps"
+    );
+    let o = run(&mut k, &mut i, &mut t, 10);
+    assert_eq!(o.anchor.mode, FlightMode::Stabilize);
+    assert_eq!(k.setpoint_owner(), None);
+    // A script asking for a manual mode is refused too.
+    let r = k.submit_mode_request_from(AuthoritySource::WasmScript, FlightMode::Acro, t);
+    assert!(r.is_err());
+    assert_eq!(k.mode_mgr.mode(), FlightMode::Stabilize);
+}
+
+#[test]
+fn gcs_position_target_is_arbitrated_with_its_guided_entry() {
+    let (mut k, mut i, mut t) = guided_kernel();
+    k.submit_mode_request_from(AuthoritySource::GcsCommand, FlightMode::Loiter, t)
+        .expect("GCS selects Loiter");
+    run(&mut k, &mut i, &mut t, 5);
+    // A GCS target re-enters Guided and is flown.
+    let target = OffboardTarget::PositionNed([8.0, 0.0, -10.0]);
+    k.request_guided_from(AuthoritySource::GcsCommand, target, t)
+        .expect("GCS target");
+    let o = run(&mut k, &mut i, &mut t, 2);
+    assert_eq!(o.anchor.mode, FlightMode::Guided);
+    assert_eq!(o.setpoint_owner, Some(AuthoritySource::GcsCommand));
+    // While the pilot holds the sticks, a new target (and its mode change) is refused.
+    i.ctrl.rc.pitch = 0.5;
+    run(&mut k, &mut i, &mut t, 1);
+    let far = OffboardTarget::PositionNed([200.0, 0.0, -10.0]);
+    let r = k.request_guided_from(AuthoritySource::GcsCommand, far, t);
+    assert_eq!(
+        r,
+        Err(ModeRequestError::Denied(DenyReason::PilotSticksActive))
+    );
+    assert!(k.mode_mgr.guided_pose_se3().translation().raw[0] < 100.0);
+}
+
+#[test]
+fn guided_entry_needs_a_healthy_position_estimate() {
+    let p = CoreParams::default();
+    let mut k = SlowLoopKernel::new(&p, DT);
+    let mut i = armed_input();
+    i.position_healthy = false; // board gate: no GNSS fix
+    let mut t = 1_000_000;
+    run(&mut k, &mut i, &mut t, 20);
+    let target = OffboardTarget::PositionNed([1.0, 0.0, -5.0]);
+    let r = k.request_guided_from(AuthoritySource::GcsCommand, target, t);
+    assert_eq!(r, Err(ModeRequestError::PrerequisitesNotMet));
+    assert_eq!(k.mode_mgr.mode(), FlightMode::Stabilize);
 }

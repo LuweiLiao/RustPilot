@@ -5,15 +5,19 @@ use core::sync::atomic::Ordering;
 use embassy_time::Instant;
 use rp_bus::TimestampUs;
 use rp_drivers::ms5611::Ms5611Prom;
+use rp_flight_core::{AuthoritySource, DenyReason};
 use rp_params::CoreParams;
-use rp_runtime::state::{mode_change_banner, DiagRecord, MissionSyncCmd};
+use rp_runtime::flight_kernel::{ModeRequestError, OffboardTarget, SlowLoopKernel};
+use rp_runtime::state::{
+    battery_voltage_range, mode_change_banner, DiagRecord, GnssSnapshot, MissionSyncCmd,
+};
 use rp_vehicles::{FlightMode, VehicleClass};
 
 use super::control::{modify_control_input, read_control_input, read_ext_mag, read_gnss_fix};
 use super::executors::{P2_DT_S, P2_FREQ_HZ};
 use super::requests::{push_status_event, try_push_blackbox, try_push_diag};
 use super::shared::*;
-use super::snapshot::{apply_x7_wire_values, publish_snapshot, read_snapshot};
+use super::snapshot::{apply_x7_wire_values, publish_snapshot};
 use crate::periph;
 
 #[embassy_executor::task]
@@ -48,27 +52,32 @@ pub async fn p2_eskf_fusion_task(
         p2_count = p2_count.wrapping_add(1);
 
         // 1. Forward P2 commands and execute the shared slow-loop kernel.
-        if let Some(p) = CMD.p2_params.try_take() {
-            dtcm.slow.apply_params(&p);
+        if let Some((p, gens)) = CMD.p2_params.try_take() {
+            dtcm.slow.apply_params_with_generations(&p, &gens);
             params = p;
         }
         if CMD.baro_zero.swap(false, Ordering::AcqRel) {
             dtcm.slow.zero_baro();
         }
-        if let Some(mode) = CMD.mode.try_take() {
-            switch_mode(&mut dtcm.slow, mode);
+        // 所有模式与 Guided 目标都经 `ControlAuthorityArbiter`：飞手开关先于地面站 / 机载计算机 / 脚本。
+        let now_req_us = Instant::now().as_micros();
+        if let Some(mode) = CMD.pilot_mode.try_take() {
+            switch_mode(&mut dtcm.slow, AuthoritySource::PilotRc, mode, now_req_us);
+        }
+        if let Some((source, mode)) = CMD.mode.try_take() {
+            switch_mode(&mut dtcm.slow, source, mode, now_req_us);
         }
         if let Some((lat, lon, alt)) = CMD.home.try_take() {
             dtcm.slow.set_home(lat, lon, alt);
             push_status_event(6, "EKF3 IMU0 origin set");
         }
-        if let Some(target) = CMD.guided_target.try_take() {
-            dtcm.slow.set_guided_target_ned(target);
+        if let Some((source, target)) = CMD.guided_target.try_take() {
+            let t = OffboardTarget::PositionNed(target);
+            guided_request(&mut dtcm.slow, source, t, now_req_us);
         }
-        if let Some(command) = CMD.guided_attitude.try_take() {
-            dtcm.slow.set_guided_attitude(command);
-            let state = dtcm.slow.eskf.vehicle_state();
-            let _ = dtcm.slow.mode_mgr.set_mode(FlightMode::GuidedNoGps, &state);
+        if let Some((source, command)) = CMD.guided_attitude.try_take() {
+            let t = OffboardTarget::Attitude(command);
+            guided_request(&mut dtcm.slow, source, t, now_req_us);
         }
         while let Ok(cmd) = QUEUES.mission.try_receive() {
             match cmd {
@@ -90,7 +99,9 @@ pub async fn p2_eskf_fusion_task(
         let now_us = Instant::now().as_micros();
         let mut ctrl = read_control_input();
         if params.batt_monitor != 0 && pwr.timestamp_us != 0 {
-            ctrl.battery = pwr.to_battery_status(params.batt_low_volt, params.batt_low_volt + 3.6);
+            // 0 % 对应 BATT_CRT_VOLT：旧的“BATT_LOW_VOLT = 0 %”在 21.6 V 直接触发 BatteryCritical 降落。
+            let (empty, full) = battery_voltage_range(params.batt_low_volt, params.batt_crt_volt);
+            ctrl.battery = pwr.to_battery_status(empty, full);
         }
         let can_ts = periph::CAN_BATTERY.timestamp_us.load(Ordering::Acquire);
         let can_mv = periph::CAN_BATTERY.voltage_mv.load(Ordering::Acquire);
@@ -106,19 +117,20 @@ pub async fn p2_eskf_fusion_task(
             ctrl.battery.timestamp = TimestampUs(now_us);
         }
         modify_control_input(|ci| ci.battery = ctrl.battery);
+        let gnss = read_gnss_fix();
         let slow_input = rp_runtime::flight_kernel::SlowLoopInput {
             timestamp_us: pkt.timestamp_us,
             pkt,
             baro_prom,
             baro_ok,
             ext_mag: read_ext_mag(),
-            gnss: read_gnss_fix(),
+            gnss,
             ctrl,
             power: to_runtime_power(pwr),
             p2_exec_us: win_p2_max_exec_us,
             gcs_lost: false,
             crash_detected: false,
-            position_healthy: read_snapshot().attitude_healthy,
+            position_healthy: gnss_position_gate(&gnss, now_us),
             baro2_pressure_pa: None,
             baro2_temp_c: 25.0,
         };
@@ -174,13 +186,62 @@ pub async fn p2_eskf_fusion_task(
     }
 }
 
-/// 执行地面站或遥控器请求的模式切换，并播报结果。
-fn switch_mode(slow: &mut rp_runtime::flight_kernel::SlowLoopKernel, mode: FlightMode) {
-    let state = slow.eskf.vehicle_state();
+/// GNSS 最新定位距今超过此值即不再放行位置类模式（10 Hz 接收机漏 10 帧）。
+const GNSS_GATE_STALE_US: u64 = 1_000_000;
+
+/// 板级位置门：GNSS 有效 3D 定位、已建立局部 NED 原点（`gps.rs` 连续 5 帧达标后才给）、
+/// 且数据新鲜。室内无星时恒为 `false`，EKF 自身的 GNSS 融合状态再与它相与。
+fn gnss_position_gate(g: &GnssSnapshot, now_us: u64) -> bool {
+    let ts = g.fix.timestamp.as_u64();
+    g.fix.valid_fix
+        && g.local_ned.is_some()
+        && ts != 0
+        && now_us.saturating_sub(ts) <= GNSS_GATE_STALE_US
+}
+
+/// 按来源切换模式（经控制权仲裁），并播报结果。
+fn switch_mode(slow: &mut SlowLoopKernel, source: AuthoritySource, mode: FlightMode, now_us: u64) {
     let prev = slow.mode_mgr.mode();
-    if !slow.mode_mgr.set_mode(mode, &state) {
-        push_status_event(4, "Mode change rejected: sensor not ready");
-    } else if slow.mode_mgr.mode() != prev {
-        push_status_event(6, mode_change_banner(slow.mode_mgr.mode()));
+    match slow.submit_mode_request_from(source, mode, now_us) {
+        Ok(()) if slow.mode_mgr.mode() != prev => {
+            push_status_event(6, mode_change_banner(slow.mode_mgr.mode()))
+        }
+        Ok(()) => {}
+        Err(e) => push_status_event(4, mode_reject_text(e)),
+    }
+}
+
+/// Guided 目标连同它隐含的模式切换一起仲裁；被拒时播报原因，不装载目标。
+fn guided_request(
+    slow: &mut SlowLoopKernel,
+    source: AuthoritySource,
+    target: OffboardTarget,
+    now_us: u64,
+) {
+    let prev = slow.mode_mgr.mode();
+    match slow.request_guided_from(source, target, now_us) {
+        Ok(()) if slow.mode_mgr.mode() != prev => {
+            push_status_event(6, mode_change_banner(slow.mode_mgr.mode()))
+        }
+        Ok(()) => {}
+        Err(e) => push_status_event(4, mode_reject_text(e)),
+    }
+}
+
+const fn mode_reject_text(e: ModeRequestError) -> &'static str {
+    match e {
+        ModeRequestError::PrerequisitesNotMet => "Mode change rejected: sensor not ready",
+        ModeRequestError::Denied(r) => match r {
+            DenyReason::EmergencyStopActive => "Mode change denied: emergency stop",
+            DenyReason::SafetySwitchEngaged => "Mode change denied: safety switch",
+            DenyReason::FailsafeActive => "Mode change denied: failsafe active",
+            DenyReason::PilotSticksActive => "Mode change denied: pilot sticks",
+            DenyReason::PilotModeHeld | DenyReason::ModeHeld => "Mode change denied: mode held",
+            DenyReason::PilotLockout => "Mode change denied: pilot override lockout",
+            DenyReason::ModeRejectsSetpoints => "Setpoint denied: mode not Guided",
+            DenyReason::HigherPriorityLease => "Mode change denied: higher priority lease",
+            DenyReason::ManualModeRequiresHuman => "Mode change denied: manual needs pilot",
+            DenyReason::NotLeasable | DenyReason::SwitchUnchanged => "Mode change denied",
+        },
     }
 }
