@@ -59,6 +59,7 @@ fn layer(name: &str) -> Option<u8> {
             || n.starts_with("rustpilot-")
             || n.ends_with("-gen")
             || n == "replay-bench"
+            || n == "xtask"
             || n == "arch-guard" =>
         {
             Some(5)

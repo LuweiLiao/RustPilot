@@ -2,6 +2,7 @@
 resolver = "2"
 exclude = [
     "boards/cuav-x7plus",
+    "boards/stm32-pixhawk6x",
 ]
 members = [
     "crates/rp-math",
@@ -27,6 +28,7 @@ members = [
     "tools/param-meta-gen",
     "tools/replay-bench",
     "tools/arch-guard",
+    "tools/xtask",
 ]
 
 [workspace.package]
