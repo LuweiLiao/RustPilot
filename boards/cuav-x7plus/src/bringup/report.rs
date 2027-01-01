@@ -9,7 +9,9 @@ use heapless::String;
 use rp_params::CoreParams;
 
 use super::sensors::ProbeReport;
-use crate::board_state::{NotifyLedState, BLACKBOX, BOOT_REPORT, FRAM_SAVE_SEQ, LED_STATE};
+use super::uart_baud;
+use crate::board_generated::BOARD_NAME;
+use crate::board_state::{NotifyLedState, BLACKBOX, BOOT_REPORT, STATUS, STORAGE};
 use crate::power_adc::PowerReadings;
 use crate::uart_print;
 
@@ -37,20 +39,21 @@ pub(super) fn build(input: &ReportInput<'_>) -> String<896> {
     let mut rep_str: String<896> = String::new();
     let _ = writeln!(
         rep_str,
-        "\r\n=== RustPilot v1.0.0 | CUAV X7+ (Euler-Free SO3/SE3 | 248 Params | 4kHz P1 + 500Hz ESKF) ===\r\n\
+        "\r\n=== RustPilot v1.0.0 | {} (Euler-Free SO3/SE3 | 248 Params | 4kHz P1 + 500Hz ESKF) ===\r\n\
          UID={} | BRD={} | BOOT={} | FRAM={} ({}, seq={}, PARAMS={})\r\n\
          [IMU ] ICM42688P=0x{:02X}(ID={}) | ICM20689#1=0x{:02X}(ID={}) | ICM20689#2=0x{:02X}(ID={})\r\n\
          [BARO] MS5611#1 crc4={}(ID={}) | MS5611#2 crc4={}(ID={})\r\n\
          [MAG ] SPI1_RM3100=0x{:02X} | SPI2_RM3100=0x{:02X} | I2C3={} | DEV_ID={}\r\n\
          [PWR ] 5V={:.2}V | 3V3={:.2}V | VServo={:.2}V | Batt={:.2}V ({}) | Safe={} | Buzz={}\r\n\
-         [BUS ] RCIN=PB4(TIM3+DMA2)+UART8 | USART2=TELEM1_57k | USART1=UBX_115k | FDCAN1=1M | SDMMC1=FAT32\r\n\
+         [BUS ] RCIN=PB4(TIM3+DMA2)+UART8 | USART2=TELEM1_{}k | USART1=UBX_{}k | FDCAN1=1M | SDMMC1=FAT32\r\n\
          [OUT ] {}\r",
+        BOARD_NAME,
         uid_str,
         params.brd_type,
         params.stat_bootcnt,
         if fram_ok { "FM25V02A" } else { "SPI2_FRAM" },
         fram_load_tag,
-        FRAM_SAVE_SEQ.load(Ordering::Relaxed),
+        STORAGE.fram_save_seq.load(Ordering::Relaxed),
         CoreParams::param_count(),
         imu.icm42688_id,
         params.ins_acc_id,
@@ -73,6 +76,8 @@ pub(super) fn build(input: &ReportInput<'_>) -> String<896> {
         if power.batt_healthy { "BATT" } else { "USB" },
         params.brd_safety_deflt as u8,
         params.ntf_buzz_types,
+        const { uart_baud("USART2") / 1000 },
+        const { uart_baud("USART1") / 1000 },
         output_desc,
     );
     rep_str
@@ -101,5 +106,5 @@ pub(super) async fn publish(
     } else {
         NotifyLedState::PreArmWarn
     };
-    LED_STATE.store(led as u8, Ordering::Relaxed);
+    STATUS.led_state.store(led as u8, Ordering::Relaxed);
 }

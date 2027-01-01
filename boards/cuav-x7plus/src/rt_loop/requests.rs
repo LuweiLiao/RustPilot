@@ -18,61 +18,63 @@ use crate::safety_buzzer;
 
 #[inline]
 pub fn request_mode_switch(mode: FlightMode) {
-    MODE_CMD_SIGNAL.signal(mode);
+    CMD.mode.signal(mode);
 }
 
 #[inline]
 pub fn request_set_home(lat_e7: i32, lon_e7: i32, alt_m: f32) {
-    HOME_CMD_SIGNAL.signal((lat_e7, lon_e7, alt_m));
+    CMD.home.signal((lat_e7, lon_e7, alt_m));
 }
 
 #[inline]
 pub fn request_guided_target_ned(target_ned: [f32; 3]) {
-    GUIDED_TARGET_SIGNAL.signal(target_ned);
+    CMD.guided_target.signal(target_ned);
 }
 
 #[inline]
 pub fn request_guided_attitude(command: GuidedAttitudeCommand) {
-    GUIDED_ATTITUDE_SIGNAL.signal(command);
+    CMD.guided_attitude.signal(command);
 }
 
 #[inline]
 pub fn request_obstacle_sector(sector: usize, distance_m: f32) {
-    OBSTACLE_SECTOR_SIGNAL.signal((sector, distance_m));
+    CMD.obstacle_sector.signal((sector, distance_m));
 }
 
 #[inline]
 pub fn request_landing_target(observation: LandingTargetObservation) {
-    LANDING_TARGET_SIGNAL.signal(observation);
+    CMD.landing_target.signal(observation);
 }
 
 #[inline]
 pub fn request_adsb_target(target: TrafficTarget) {
-    ADSB_SIGNAL.signal(target);
+    CMD.adsb.signal(target);
 }
 
 #[inline]
 pub fn push_status_event(severity: u8, text: &'static str) {
-    let _ = STATUS_EVENT_CH.try_send((severity, text));
+    let _ = QUEUES.status_events.try_send((severity, text));
 }
 
 #[inline]
 pub fn try_recv_status_event() -> Option<(u8, &'static str)> {
-    STATUS_EVENT_CH.try_receive().ok()
+    QUEUES.status_events.try_receive().ok()
 }
 
 #[inline]
 pub fn request_calibration(cmd: CalCommand) {
     if matches!(cmd, CalCommand::BaroZero) {
-        BARO_ZERO_REQ.store(true, Ordering::Release);
-        let _ = CAL_EVENT_CH.try_send(CalEvent::StatusMsg("Baro ground zeroed"));
+        CMD.baro_zero.store(true, Ordering::Release);
+        let _ = QUEUES
+            .cal_events
+            .try_send(CalEvent::StatusMsg("Baro ground zeroed"));
     } else {
-        CAL_CMD_SIGNAL.signal(cmd);
+        CMD.calibration.signal(cmd);
     }
 }
 
 pub async fn recv_cal_event() -> CalEvent {
-    CAL_EVENT_CH.receive().await
+    QUEUES.cal_events.receive().await
 }
 
 /// 先用一次性控制器校验解锁/安全开关/参数范围，通过后才交给 P1 执行。
@@ -81,13 +83,13 @@ pub fn validate_and_start_motor_test(req: MotorTestRequest) -> Result<(), MotorT
     let safety = safety_buzzer::is_safety_engaged();
     let mut probe = MotorTestController::new();
     probe.start(req, snap.armed, safety, snap.timestamp_us)?;
-    MOTOR_TEST_SIGNAL.signal(MotorTestCmd::Start(req));
+    CMD.motor_test.signal(MotorTestCmd::Start(req));
     Ok(())
 }
 
 #[allow(dead_code)]
 pub fn stop_motor_test() {
-    MOTOR_TEST_SIGNAL.signal(MotorTestCmd::Stop);
+    CMD.motor_test.signal(MotorTestCmd::Stop);
 }
 
 pub fn request_am32_direction(motor_mask: u8, reversed: bool) -> bool {
@@ -95,7 +97,7 @@ pub fn request_am32_direction(motor_mask: u8, reversed: bool) -> bool {
     if mask == 0 {
         return false;
     }
-    AM32_DIRECTION_SIGNAL.signal(Am32DirectionRequest {
+    CMD.am32_direction.signal(Am32DirectionRequest {
         motor_mask: mask,
         reversed,
     });
@@ -105,43 +107,43 @@ pub fn request_am32_direction(motor_mask: u8, reversed: bool) -> bool {
 #[cfg(not(feature = "renode-sim"))]
 #[inline]
 pub fn set_esc_passthrough_request(active: bool) {
-    ESC_PASSTHROUGH_REQ.store(active, Ordering::Release);
+    CMD.passthrough_req.store(active, Ordering::Release);
     if !active {
-        ESC_PASSTHROUGH_ACK.store(false, Ordering::Release);
+        CMD.passthrough_ack.store(false, Ordering::Release);
     }
 }
 
 #[inline]
 pub fn is_esc_passthrough_active() -> bool {
-    ESC_PASSTHROUGH_ACK.load(Ordering::Acquire)
+    CMD.passthrough_ack.load(Ordering::Acquire)
 }
 
 #[inline]
 pub fn push_mission_sync(cmd: MissionSyncCmd) {
-    let _ = MISSION_CMD_CH.try_send(cmd);
+    let _ = QUEUES.mission.try_send(cmd);
 }
 
 #[inline]
 pub fn set_usb_connected_hint(connected: bool) {
-    USB_CONNECTED_HINT.store(connected, Ordering::Relaxed);
+    QUEUES.usb_connected.store(connected, Ordering::Relaxed);
 }
 
 /// 队列满时丢弃并计数，绝不阻塞 P2。
 #[inline]
 pub fn try_push_diag(rec: DiagRecord) -> bool {
-    if DIAG_CHANNEL.try_send(rec).is_ok() {
+    if QUEUES.diag.try_send(rec).is_ok() {
         true
     } else {
-        DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+        QUEUES.diag_dropped.fetch_add(1, Ordering::Relaxed);
         false
     }
 }
 
 #[inline]
 pub fn try_push_blackbox(sample: BlackboxSample) -> bool {
-    LOG_CHANNEL.try_send(sample).is_ok()
+    QUEUES.blackbox.try_send(sample).is_ok()
 }
 
 pub async fn recv_blackbox() -> BlackboxSample {
-    LOG_CHANNEL.receive().await
+    QUEUES.blackbox.receive().await
 }

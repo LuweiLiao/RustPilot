@@ -14,16 +14,16 @@ use crate::{periph, power_adc, rt_loop, safety_buzzer, sdlog};
 /// 参数变更的统一收尾：通知实时环并排队写 FRAM。
 fn commit_core_params(params: CoreParams) {
     rt_loop::notify_param_update(params);
-    FRAM_SAVE_SIGNAL.signal(params);
+    STORAGE.fram_save.signal(params);
 }
 
 /// 把 AM32 EEPROM 任务交给 `am32_esc_param_task`；上一个任务未完成或掩码为空时拒绝。
 #[cfg(not(feature = "renode-sim"))]
 fn queue_am32_job(mask: u8, job: am32_esc::Am32ParamJob) -> bool {
-    if AM32_PARAM_BUSY.load(Ordering::Acquire) || mask & 0x0F == 0 {
+    if ESC4WAY.param_busy.load(Ordering::Acquire) || mask & 0x0F == 0 {
         return false;
     }
-    AM32_PARAM_SIGNAL.signal(job);
+    ESC4WAY.param_job.signal(job);
     true
 }
 
@@ -48,8 +48,7 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     fn read_snapshot(&self) -> rp_runtime::state::RtSnapshot {
-        let battery = rt_loop::read_control_input().battery;
-        rt_loop::read_snapshot().runtime_view(&self.read_power(), battery.remaining_pct)
+        rt_loop::read_snapshot()
     }
 
     fn read_control_input(&self) -> rp_runtime::state::RtControlInput {
@@ -93,10 +92,10 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     fn mark_banner_sent(&mut self, sink: MavLinkSink) -> bool {
-        match sink {
-            MavLinkSink::Usb => USB_BANNER_SENT.swap(true, Ordering::AcqRel),
-            MavLinkSink::Telem1 => TELEM1_BANNER_SENT.swap(true, Ordering::AcqRel),
-        }
+        TELEMETRY
+            .link(sink)
+            .banner_sent
+            .swap(true, Ordering::AcqRel)
     }
 
     fn play_tone(&mut self, tone: rp_runtime::state::TonePattern) {
@@ -104,16 +103,16 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     async fn get_core_params(&mut self) -> CoreParams {
-        *SHARED_PARAMS.lock().await
+        *PARAMS.core.lock().await
     }
 
     async fn get_ext_params(&mut self) -> ExtendedParams {
-        *SHARED_EXT_PARAMS.lock().await
+        *PARAMS.ext.lock().await
     }
 
     async fn set_core_param(&mut self, name: &str, value: f32) -> Option<(usize, CoreParams)> {
         let (idx, params) = {
-            let mut p = SHARED_PARAMS.lock().await;
+            let mut p = PARAMS.core.lock().await;
             let idx = p.set_ap_by_name(name, value).ok()?;
             (idx, *p)
         };
@@ -122,19 +121,15 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     async fn set_ext_param(&mut self, name: &str, value: f32) -> Option<usize> {
-        let idx = SHARED_EXT_PARAMS
-            .lock()
-            .await
-            .set_ap_by_name(name, value)
-            .ok()?;
+        let idx = PARAMS.ext.lock().await.set_ap_by_name(name, value).ok()?;
         // FRAM 任务收到核心参数信号时会一并保存扩展参数。
-        FRAM_SAVE_SIGNAL.signal(*SHARED_PARAMS.lock().await);
+        STORAGE.fram_save.signal(*PARAMS.core.lock().await);
         Some(idx)
     }
 
     async fn reset_params_to_defaults(&mut self) {
         let params = {
-            let mut p = SHARED_PARAMS.lock().await;
+            let mut p = PARAMS.core.lock().await;
             p.reset_preserving_hw_ids();
             *p
         };
@@ -142,21 +137,21 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     async fn save_params_to_nv(&mut self) {
-        FRAM_SAVE_SIGNAL.signal(*SHARED_PARAMS.lock().await)
+        STORAGE.fram_save.signal(*PARAMS.core.lock().await)
     }
 
     fn schedule_param_dump(&mut self, sink: MavLinkSink) {
-        match sink {
-            MavLinkSink::Usb => PENDING_PARAM_DUMP.store(true, Ordering::Relaxed),
-            MavLinkSink::Telem1 => TELEM1_PARAM_DUMP.store(true, Ordering::Relaxed),
-        }
+        TELEMETRY
+            .link(sink)
+            .param_dump
+            .store(true, Ordering::Relaxed)
     }
 
     fn schedule_param_echo(&mut self, sink: MavLinkSink, idx: usize) {
-        match sink {
-            MavLinkSink::Usb => PENDING_PARAM_IDX.store(idx as u16, Ordering::Relaxed),
-            MavLinkSink::Telem1 => TELEM1_PARAM_IDX.store(idx as u16, Ordering::Relaxed),
-        }
+        TELEMETRY
+            .link(sink)
+            .param_idx
+            .store(idx as u16, Ordering::Relaxed)
     }
 
     /// 实时环通知与落盘已在 `set_core_param` 完成，这里只同步板级外设。
@@ -247,27 +242,27 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     fn take_pending_accel_face(&mut self) -> u8 {
-        PENDING_ACCEL_FACE.swap(0, Ordering::Relaxed)
+        CAL.pending_accel_face.swap(0, Ordering::Relaxed)
     }
 
     fn request_mag_cal_start(&mut self, autosave: bool) {
-        MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Start { autosave })
+        CAL.mag_cmd.signal(MagCalCmd::Start { autosave })
     }
 
     fn request_mag_cal_accept(&mut self) {
-        MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Accept)
+        CAL.mag_cmd.signal(MagCalCmd::Accept)
     }
 
     fn request_mag_cal_cancel(&mut self) {
-        MAG_CAL_CMD_SIGNAL.signal(MagCalCmd::Cancel)
+        CAL.mag_cmd.signal(MagCalCmd::Cancel)
     }
 
     fn request_reboot(&mut self, mode: u8) {
-        PENDING_REBOOT_MODE.store(mode, Ordering::Relaxed)
+        STATUS.reboot_mode.store(mode, Ordering::Relaxed)
     }
 
     fn trigger_camera(&mut self) {
-        CAMERA_TRIGGER_SEQ.fetch_add(1, Ordering::Relaxed);
+        STATUS.camera_trigger_seq.fetch_add(1, Ordering::Relaxed);
     }
 
     fn request_am32_direction(&mut self, mask: u8, reversed: bool) -> bool {
@@ -324,11 +319,11 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     fn set_log_download_job(&mut self, job: rp_runtime::state::LogDownloadJob) {
-        LOG_DL_JOB.lock(|c| c.set(job))
+        STORAGE.log_dl_job.lock(|c| c.set(job))
     }
 
     fn stop_log_download_job(&mut self) {
-        LOG_DL_JOB.lock(|c| {
+        STORAGE.log_dl_job.lock(|c| {
             let mut job = c.get();
             job.active = false;
             c.set(job);
@@ -336,7 +331,7 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     async fn erase_logs(&mut self) {
-        let params = *SHARED_PARAMS.lock().await;
+        let params = *PARAMS.core.lock().await;
         BLACKBOX
             .lock()
             .await

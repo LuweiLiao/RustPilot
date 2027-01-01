@@ -29,7 +29,7 @@ pub(crate) async fn cal_commit_task() -> ! {
 
     loop {
         let wait_rt = rt_loop::recv_cal_event();
-        let wait_mag_cmd = MAG_CAL_CMD_SIGNAL.wait();
+        let wait_mag_cmd = CAL.mag_cmd.wait();
 
         if mag_cal.is_active() {
             match select(select(wait_rt, wait_mag_cmd), Timer::after_millis(25)).await {
@@ -84,12 +84,12 @@ pub(crate) async fn cal_commit_task() -> ! {
 
 async fn commit_params_update(mutate: impl FnOnce(&mut CoreParams)) {
     let new_params = {
-        let mut p = SHARED_PARAMS.lock().await;
+        let mut p = PARAMS.core.lock().await;
         mutate(&mut p);
         *p
     };
     rt_loop::notify_param_update(new_params);
-    FRAM_SAVE_SIGNAL.signal(new_params);
+    STORAGE.fram_save.signal(new_params);
 }
 
 async fn handle_rt_cal_event(ev: CalEvent) {
@@ -105,7 +105,8 @@ async fn handle_rt_cal_event(ev: CalEvent) {
             push_statustext(MAV_SEVERITY_INFO, "Gyro cal complete, saved to FRAM");
         }
         CalEvent::AccelFacePrompt(face) => {
-            PENDING_ACCEL_FACE.store(face.mavlink_pos(), Ordering::Relaxed);
+            CAL.pending_accel_face
+                .store(face.mavlink_pos(), Ordering::Relaxed);
             // Mission Planner 六面加计校准向导要求飞控主动下发 COMMAND_LONG(42429, p1=1..6) 触发 "Click when Done"
             let sys_id = active_sys_id();
             let mut buf = [0u8; 280];
@@ -121,12 +122,12 @@ async fn handle_rt_cal_event(ev: CalEvent) {
                 &mut buf,
             ) {
                 push_reply(buf, n);
-                let _ = TELEM1_REPLY_CH.try_send(MavReplyFrame { buf, len: n });
+                let _ = REPLY.telem1.try_send(MavReplyFrame { buf, len: n });
             }
             push_statustext(MAV_SEVERITY_INFO, face_prompt_text(face));
         }
         CalEvent::AccelSolveFaces(faces) => {
-            PENDING_ACCEL_FACE.store(0, Ordering::Relaxed);
+            CAL.pending_accel_face.store(0, Ordering::Relaxed);
             let mut solver = AccelCalibrator::new();
             for (idx, avg) in faces.iter().enumerate() {
                 if let Some(f) = AccelFace::from_index(idx as u8) {
@@ -173,7 +174,7 @@ async fn handle_rt_cal_event(ev: CalEvent) {
             push_statustext(MAV_SEVERITY_INFO, msg);
         }
         CalEvent::Failed(msg) => {
-            PENDING_ACCEL_FACE.store(0, Ordering::Relaxed);
+            CAL.pending_accel_face.store(0, Ordering::Relaxed);
             safety_buzzer::play_tone(BuzzerTonePattern::CalFail);
             push_statustext(MAV_SEVERITY_WARNING, msg);
         }
@@ -185,7 +186,7 @@ async fn handle_mag_cal_cmd(cmd: MagCalCmd, mag_cal: &mut MagCalibrator, autosav
         MagCalCmd::Start { autosave: save } => {
             *autosave = save;
             mag_cal.start();
-            MAG_CAL_ACTIVE.store(true, Ordering::Relaxed);
+            CAL.mag_active.store(true, Ordering::Relaxed);
             push_statustext(MAV_SEVERITY_INFO, "Mag 3D cal started: rotate in all axes");
         }
         MagCalCmd::Accept => {
@@ -193,7 +194,7 @@ async fn handle_mag_cal_cmd(cmd: MagCalCmd, mag_cal: &mut MagCalibrator, autosav
         }
         MagCalCmd::Cancel => {
             mag_cal.stop();
-            MAG_CAL_ACTIVE.store(false, Ordering::Relaxed);
+            CAL.mag_active.store(false, Ordering::Relaxed);
             push_statustext(MAV_SEVERITY_INFO, "Mag cal cancelled");
         }
     }
@@ -201,7 +202,7 @@ async fn handle_mag_cal_cmd(cmd: MagCalCmd, mag_cal: &mut MagCalibrator, autosav
 
 async fn finish_mag_cal(mag_cal: &mut MagCalibrator, save: bool) {
     mag_cal.stop();
-    MAG_CAL_ACTIVE.store(false, Ordering::Relaxed);
+    CAL.mag_active.store(false, Ordering::Relaxed);
     match mag_cal.solve() {
         Ok(res) => {
             if save {

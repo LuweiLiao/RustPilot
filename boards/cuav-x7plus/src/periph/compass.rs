@@ -1,6 +1,6 @@
 //! 板载 I2C3 磁罗盘（IST8310 @ 0x0E / QMC5883L @ 0x0D，50 Hz）与多来源磁数据仲裁。
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::Ordering;
 
 use embassy_stm32::i2c::I2c;
 use embassy_stm32::mode::Blocking;
@@ -8,11 +8,8 @@ use embassy_time::{Instant, Timer};
 use rp_drivers::ext_sensors::{ist8310, qmc5883l};
 use rp_drivers::SensorRotation;
 
-use super::COMPASS_I2C_KIND;
+use super::COMPASS;
 use crate::rt_loop;
-
-static EXT_MAG_SOURCE: AtomicU8 = AtomicU8::new(0);
-static EXT_MAG_TIMESTAMP_US: AtomicU32 = AtomicU32::new(0);
 
 /// 外部磁罗盘优先级 Can > I2C3 > SPI2，旧数据超过 1 秒后允许低优先级源接管。
 pub(super) fn publish_ext_mag_priority(
@@ -21,14 +18,16 @@ pub(super) fn publish_ext_mag_priority(
     mag_mgauss: [i16; 3],
     timestamp_us: u64,
 ) {
-    let old_source = EXT_MAG_SOURCE.load(Ordering::Acquire);
-    let old_ts = EXT_MAG_TIMESTAMP_US.load(Ordering::Acquire);
+    let old_source = COMPASS.source.load(Ordering::Acquire);
+    let old_ts = COMPASS.timestamp_us.load(Ordering::Acquire);
     let age_us = (timestamp_us as u32).wrapping_sub(old_ts);
     if old_source != 0 && age_us < 1_000_000 && source < old_source {
         return;
     }
-    EXT_MAG_SOURCE.store(source, Ordering::Release);
-    EXT_MAG_TIMESTAMP_US.store(timestamp_us as u32, Ordering::Release);
+    COMPASS.source.store(source, Ordering::Release);
+    COMPASS
+        .timestamp_us
+        .store(timestamp_us as u32, Ordering::Release);
     rt_loop::publish_ext_mag(mag_ut, mag_mgauss, timestamp_us);
 }
 
@@ -62,7 +61,7 @@ pub fn probe_i2c_compass(
         for cmd in ist8310::INIT_SEQ {
             let _ = i2c.blocking_write(ist8310::I2C_ADDR, &[cmd.reg, cmd.val]);
         }
-        COMPASS_I2C_KIND.store(1, Ordering::Relaxed);
+        COMPASS.i2c_kind.store(1, Ordering::Relaxed);
         return I2cCompassKind::Ist8310;
     }
 
@@ -75,11 +74,11 @@ pub fn probe_i2c_compass(
         for cmd in qmc5883l::INIT_SEQ_8G_100HZ {
             let _ = i2c.blocking_write(qmc5883l::I2C_ADDR, &[cmd.reg, cmd.val]);
         }
-        COMPASS_I2C_KIND.store(2, Ordering::Relaxed);
+        COMPASS.i2c_kind.store(2, Ordering::Relaxed);
         return I2cCompassKind::Qmc5883l;
     }
 
-    COMPASS_I2C_KIND.store(0, Ordering::Relaxed);
+    COMPASS.i2c_kind.store(0, Ordering::Relaxed);
     I2cCompassKind::None
 }
 

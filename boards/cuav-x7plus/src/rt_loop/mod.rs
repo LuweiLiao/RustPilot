@@ -34,9 +34,9 @@ pub use rp_runtime::state::*;
 #[cfg(feature = "renode-sim")]
 pub use control::publish_control_input;
 pub use control::{
-    mark_rc_failsafe, modify_control_input, notify_param_update, publish_ext_mag, publish_gnss_fix,
-    publish_rc_input, read_control_input, read_current_params, read_raw_mag_for_cal,
-    set_arm_request, set_aux_servo_override, set_emergency_stop,
+    ekf_mag_aligned, mark_rc_failsafe, modify_control_input, notify_param_update, publish_ext_mag,
+    publish_gnss_fix, publish_rc_input, read_control_input, read_current_params,
+    read_raw_mag_for_cal, set_arm_request, set_aux_servo_override, set_emergency_stop,
 };
 pub use diag::diag_uart_task;
 pub use executors::start_rt_executors;

@@ -8,7 +8,7 @@ use embassy_time::Timer;
 use rp_ap_compat::osd::{render_displayport_frame, OsdTelemetry};
 use rp_runtime::state::flight_mode_short_name;
 
-use super::OSD_FRAMES_TX;
+use super::BUS;
 use crate::rt_loop;
 
 #[embassy_executor::task]
@@ -29,12 +29,12 @@ pub async fn osd_displayport_task(mut uart: Uart<'static, Blocking>) {
             },
             current_a: pwr.batt_current_a,
             alt_m: snap.alt_m,
-            groundspeed_mps: snap.gps_groundspeed_mps,
+            groundspeed_mps: f32::from(snap.gps_vel_cms) * 0.01,
             roll_deg: snap.roll_rad * rad2deg,
             pitch_deg: snap.pitch_rad * rad2deg,
             gps_sats: snap.gps_sats,
             rssi_pct: snap.rc_rssi,
-            warning: if !snap.imu_healthy {
+            warning: if !snap.attitude_healthy {
                 Some("IMU FAULT")
             } else if crate::safety_buzzer::is_safety_engaged() {
                 Some("SAFETY ON")
@@ -45,7 +45,7 @@ pub async fn osd_displayport_task(mut uart: Uart<'static, Blocking>) {
         let n = render_displayport_frame(&telem, &mut frame_buf);
         if n > 0 {
             let _ = uart.blocking_write(&frame_buf[..n]);
-            OSD_FRAMES_TX.fetch_add(1, Ordering::Relaxed);
+            BUS.osd_tx.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

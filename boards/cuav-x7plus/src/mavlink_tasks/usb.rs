@@ -51,13 +51,13 @@ pub(crate) async fn usb_mavlink_task(
     loop {
         join(tx.wait_connection(), rx.wait_connection()).await;
         rt_loop::set_usb_connected_hint(true);
-        USB_BANNER_SENT.store(false, Ordering::Relaxed);
+        TELEMETRY.usb.banner_sent.store(false, Ordering::Relaxed);
 
         select(tx_loop(&mut tx, &mut seq), rx_loop(&mut rx)).await;
         #[cfg(not(feature = "renode-sim"))]
         {
-            USB_4WAY_MUTE_MAVLINK.store(false, Ordering::Release);
-            USB_4WAY_SESSION.lock().await.abort_if_active().await;
+            ESC4WAY.mute_mavlink.store(false, Ordering::Release);
+            ESC4WAY.session.lock().await.abort_if_active().await;
         }
         rt_loop::set_usb_connected_hint(false);
     }
@@ -72,7 +72,7 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
 
     loop {
         // 优先零延迟排空全部 COMMAND_ACK / STATUSTEXT / AUTOPILOT_VERSION / MISSION / MAVFTP 回复帧
-        while let Ok(reply) = MAV_REPLY_CH.try_receive() {
+        while let Ok(reply) = REPLY.usb.try_receive() {
             if write_usb_frame(tx, &reply.buf[..reply.len]).await.is_err() {
                 return;
             }
@@ -80,7 +80,7 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
 
         reboot_if_requested().await;
 
-        match select(MAV_REPLY_CH.receive(), Timer::at(next_tick)).await {
+        match select(REPLY.usb.receive(), Timer::at(next_tick)).await {
             Either::First(reply) => {
                 if write_usb_frame(tx, &reply.buf[..reply.len]).await.is_err() {
                     return;
@@ -97,7 +97,7 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
         }
 
         #[cfg(not(feature = "renode-sim"))]
-        if USB_4WAY_MUTE_MAVLINK.load(Ordering::Acquire) {
+        if ESC4WAY.mute_mavlink.load(Ordering::Acquire) {
             continue;
         }
 
@@ -112,7 +112,7 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
         }
 
         // 连接后 200 ms 自动下发 ArduPilot 风格 8 行完整硬件与版本横幅（若 GCS 尚未触发）
-        if tick_idx == 4 && !USB_BANNER_SENT.swap(true, Ordering::AcqRel) {
+        if tick_idx == 4 && !TELEMETRY.usb.banner_sent.swap(true, Ordering::AcqRel) {
             send_ardupilot_banner(MavLinkSink::Usb, sys_id, seq);
         }
 
@@ -142,9 +142,9 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
             return;
         }
 
-        if PENDING_PARAM_DUMP.swap(false, Ordering::Relaxed) {
-            let core = *SHARED_PARAMS.lock().await;
-            let ext = *SHARED_EXT_PARAMS.lock().await;
+        if TELEMETRY.usb.param_dump.swap(false, Ordering::Relaxed) {
+            let core = *PARAMS.core.lock().await;
+            let ext = *PARAMS.ext.lock().await;
             for idx in 0..rp_params::CoreParams::param_count() + ext.count() {
                 batch.clear();
                 telemetry::emit_param_by_combined_index(sys_id, seq, &core, &ext, idx, |f| {
@@ -155,7 +155,7 @@ async fn tx_loop(tx: &mut UsbTx, seq: &mut u8) {
                 }
             }
         }
-        echo_pending_param(&PENDING_PARAM_IDX, MavLinkSink::Usb, sys_id, seq).await;
+        echo_pending_param(&TELEMETRY.usb.param_idx, MavLinkSink::Usb, sys_id, seq).await;
 
         tick_idx = tick_idx.wrapping_add(1);
     }
@@ -177,7 +177,9 @@ async fn rx_loop(rx: &mut UsbRx) {
                     frames.reset();
                 }
                 last_rx = now;
-                USB_RX_BYTES.fetch_add(n as u32, Ordering::Relaxed);
+                TELEMETRY
+                    .usb_rx_bytes
+                    .fetch_add(n as u32, Ordering::Relaxed);
 
                 for &b in &rx_buf[..n] {
                     #[cfg(not(feature = "renode-sim"))]
@@ -186,7 +188,12 @@ async fn rx_loop(rx: &mut UsbRx) {
                         continue;
                     }
                     frames
-                        .feed(b, &mut reply_seq, MavLinkSink::Usb, &USB_RX_FRAMES)
+                        .feed(
+                            b,
+                            &mut reply_seq,
+                            MavLinkSink::Usb,
+                            &TELEMETRY.usb.rx_frames,
+                        )
                         .await;
                 }
             }
@@ -198,7 +205,7 @@ async fn rx_loop(rx: &mut UsbRx) {
 /// 4-Way 会话进行中时把字节交给它；返回 `true` 表示该字节已被认领。
 #[cfg(not(feature = "renode-sim"))]
 async fn feed_fourway(b: u8) -> bool {
-    let mut fw = USB_4WAY_SESSION.lock().await;
+    let mut fw = ESC4WAY.session.lock().await;
     if !fw.is_fourway_active() {
         return false;
     }
@@ -207,15 +214,17 @@ async fn feed_fourway(b: u8) -> bool {
         .feed_byte(b, |reply| {
             if !was_muted {
                 // 清空此前积压的 MAVLink 回复帧，确保首包 MSP $M> 纯净
-                while MAV_REPLY_CH.try_receive().is_ok() {}
+                while REPLY.usb.try_receive().is_ok() {}
             }
-            USB_4WAY_MUTE_MAVLINK.store(true, Ordering::Release);
+            ESC4WAY.mute_mavlink.store(true, Ordering::Release);
             let mut frame = [0u8; 280];
             let rlen = reply.len().min(frame.len());
             frame[..rlen].copy_from_slice(&reply[..rlen]);
             push_reply(frame, rlen);
         })
         .await;
-    USB_4WAY_MUTE_MAVLINK.store(fw.is_muting_mavlink(), Ordering::Release);
+    ESC4WAY
+        .mute_mavlink
+        .store(fw.is_muting_mavlink(), Ordering::Release);
     consumed
 }

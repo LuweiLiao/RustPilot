@@ -10,7 +10,7 @@ use embassy_time::Instant;
 use rp_params::{devid, CoreParams, ExtendedParams};
 
 use super::sensors::ProbeReport;
-use crate::board_state::{HwSummary, FRAM_SAVE_SEQ, HW_SUMMARY, SHARED_EXT_PARAMS, SHARED_PARAMS};
+use crate::board_state::{HwSummary, PARAMS, STATUS, STORAGE};
 use crate::power_adc::{self, X7PowerAdc};
 use crate::{fram, periph, rt_loop, safety_buzzer};
 
@@ -41,15 +41,15 @@ pub(super) async fn load_from_fram(
     let mut boot_params = CoreParams::const_default();
     let load_tag = match dev.load_params(&mut boot_params) {
         Ok(rep) => {
-            FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
+            STORAGE.fram_save_seq.store(rep.seq, Ordering::Relaxed);
             "LOADED"
         }
         Err(_) => "DEFAULTS",
     };
-    *SHARED_PARAMS.lock().await = boot_params;
+    *PARAMS.core.lock().await = boot_params;
     let mut boot_ext_params = ExtendedParams::default();
     let _ = dev.load_extended_params(&mut boot_ext_params);
-    *SHARED_EXT_PARAMS.lock().await = boot_ext_params;
+    *PARAMS.ext.lock().await = boot_ext_params;
     (
         FramStore {
             dev,
@@ -102,7 +102,7 @@ pub(super) fn stamp_hardware_ids(
         }
     };
     let imu = &probe.imu;
-    params.brd_type = devid::AP_HW_CUAV_X7_PRO;
+    params.brd_type = crate::board_generated::BOARD_ID;
     params.brd_serial_num = uid_words.0 & 0x00FF_FFFF;
     params.stat_bootcnt = params.stat_bootcnt.saturating_add(1);
     if params.sysid_thismav == 0 {
@@ -154,10 +154,10 @@ pub(super) async fn persist_and_publish(
     probe: &ProbeReport,
     uid_words: (u32, u32, u32),
 ) {
-    *SHARED_PARAMS.lock().await = *params;
+    *PARAMS.core.lock().await = *params;
     let saved_ok = if let Ok(rep) = fram.dev.save_params(params) {
-        FRAM_SAVE_SEQ.store(rep.seq, Ordering::Relaxed);
-        let ext = *SHARED_EXT_PARAMS.lock().await;
+        STORAGE.fram_save_seq.store(rep.seq, Ordering::Relaxed);
+        let ext = *PARAMS.ext.lock().await;
         let _ = fram.dev.save_extended_params(&ext);
         true
     } else {
@@ -165,7 +165,7 @@ pub(super) async fn persist_and_publish(
         false
     };
     let fram_working = fram.id_ok || fram.load_tag == "LOADED" || saved_ok;
-    HW_SUMMARY.lock(|c| {
+    STATUS.hw_summary.lock(|c| {
         c.set(HwSummary {
             uid_words,
             icm42688_ok: probe.imu.icm42688_ok,

@@ -15,9 +15,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use embassy_time::Timer;
 use rp_ap_compat::telemetry;
 
-use crate::board_state::{
-    push_reply_slice, MavLinkSink, PENDING_REBOOT_MODE, SHARED_EXT_PARAMS, SHARED_PARAMS,
-};
+use crate::board_state::{push_reply_slice, MavLinkSink, PARAMS, STATUS};
 
 #[cfg(not(feature = "renode-sim"))]
 pub(crate) use cal::cal_commit_task;
@@ -34,7 +32,7 @@ pub(crate) use usb::{usb_device_task, usb_mavlink_task};
 
 /// GCS 请求重启（模式 1 / 3）时，留 120 ms 发完 ACK 后复位。
 async fn reboot_if_requested() {
-    let reboot_mode = PENDING_REBOOT_MODE.swap(0, Ordering::Relaxed);
+    let reboot_mode = STATUS.reboot_mode.swap(0, Ordering::Relaxed);
     if reboot_mode == 1 || reboot_mode == 3 {
         Timer::after_millis(120).await;
         cortex_m::peripheral::SCB::sys_reset();
@@ -45,8 +43,8 @@ async fn reboot_if_requested() {
 async fn echo_pending_param(slot: &AtomicU16, sink: MavLinkSink, sys_id: u8, seq: &mut u8) {
     let single_idx = slot.swap(u16::MAX, Ordering::Relaxed);
     if single_idx != u16::MAX {
-        let core = *SHARED_PARAMS.lock().await;
-        let ext = *SHARED_EXT_PARAMS.lock().await;
+        let core = *PARAMS.core.lock().await;
+        let ext = *PARAMS.ext.lock().await;
         let _ = telemetry::emit_param_by_combined_index(
             sys_id,
             seq,

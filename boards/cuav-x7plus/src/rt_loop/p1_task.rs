@@ -31,7 +31,7 @@ pub async fn p1_fast_control_task(
     mut output: X7OutputStage<'static>,
     initial_params: CoreParams,
 ) -> ! {
-    RT_PARAMS_CACHE.lock(|c| c.set(initial_params));
+    CELLS.params.lock(|c| c.set(initial_params));
 
     // 全部高频控制/滤波/标定核心结构驻留 480 MHz 零等待 DTCM (0x2000_0000)
     let dtcm = init_p1_dtcm(P1DtcmState {
@@ -102,7 +102,7 @@ pub async fn p1_fast_control_task(
             accel: raw_imus[0]
                 .map(|x| x.accel.raw)
                 .unwrap_or([0.0, 0.0, -STANDARD_GRAVITY_MPS2]),
-            anchor: ESKF_TO_P1.lock(|c| c.get()),
+            anchor: LINK.eskf_to_p1.lock(|c| c.get()),
             ctrl,
             safety_engaged,
             board_5v: pwr.vdd_5v_v,
@@ -146,7 +146,7 @@ pub async fn p1_fast_control_task(
         let wall_us = Instant::now().as_micros().saturating_sub(tick_start_us) as u32;
         win_max_wall_us = win_max_wall_us.max(wall_us);
         if let Some(pkt) = out.decim_pkt {
-            ESKF_IMU_SIGNAL.signal(pkt);
+            LINK.imu_to_p2.signal(pkt);
             // 抖动与耗时峰值按 1 s 窗口统计；本窗末值已随上面的包送给 P2。
             if loop_count.wrapping_sub(win_start_loop) >= P1_FREQ_HZ as u32 {
                 win_start_loop = loop_count;
@@ -159,16 +159,16 @@ pub async fn p1_fast_control_task(
 }
 
 fn apply_pending_commands(kernel: &mut FastLoopKernel, tick_start_us: u64) {
-    if let Some(new_params) = P1_PARAM_SIGNAL.try_take() {
+    if let Some(new_params) = CMD.p1_params.try_take() {
         kernel.apply_params(&new_params);
         configure_kernel(kernel, &new_params);
     }
-    if let Some(cmd) = CAL_CMD_SIGNAL.try_take() {
+    if let Some(cmd) = CMD.calibration.try_take() {
         if let Some(ev) = kernel.handle_cal_command(cmd) {
-            let _ = CAL_EVENT_CH.try_send(ev);
+            let _ = QUEUES.cal_events.try_send(ev);
         }
     }
-    if let Some(cmd) = MOTOR_TEST_SIGNAL.try_take() {
+    if let Some(cmd) = CMD.motor_test.try_take() {
         match cmd {
             MotorTestCmd::Start(req) => {
                 let _ =
@@ -191,7 +191,7 @@ fn publish_kernel_events(out: &FastLoopOutput) {
         safety_buzzer::play_tone(to_hal_tone(tone));
     }
     if let Some(ev) = out.cal_event {
-        let _ = CAL_EVENT_CH.try_send(ev);
+        let _ = QUEUES.cal_events.try_send(ev);
     }
     for ev in out.status_events.into_iter().flatten() {
         push_status_event(ev.0, ev.1);
@@ -205,7 +205,7 @@ fn accept_am32_request(
     safety_engaged: bool,
     dshot_rate_khz: u16,
 ) -> Option<Am32DirectionJob> {
-    let req = AM32_DIRECTION_SIGNAL.try_take()?;
+    let req = CMD.am32_direction.try_take()?;
     if !armed && !safety_engaged && dshot_rate_khz > 0 {
         kernel.motor_test.stop();
         Some(Am32DirectionJob {
@@ -234,18 +234,18 @@ async fn dispatch_outputs(
     safety_engaged: bool,
     test_pwm16: &[u16; 16],
 ) {
-    let passthrough_active = ESC_PASSTHROUGH_REQ.load(Ordering::Acquire)
+    let passthrough_active = CMD.passthrough_req.load(Ordering::Acquire)
         && !act_cmd.armed
         && !mtest_active
         && !safety_engaged;
     if passthrough_active {
         *am32_job = None;
-        ESC_PASSTHROUGH_ACK.store(true, Ordering::Release);
+        CMD.passthrough_ack.store(true, Ordering::Release);
         return;
     }
-    ESC_PASSTHROUGH_ACK.store(false, Ordering::Release);
+    CMD.passthrough_ack.store(false, Ordering::Release);
     let aux_ov = if !act_cmd.armed && !safety_engaged {
-        AUX_SERVO_OVERRIDE.lock(|c| c.get())
+        CELLS.aux_servo.lock(|c| c.get())
     } else {
         [0u16; 4]
     };

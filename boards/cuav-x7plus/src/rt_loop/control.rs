@@ -5,10 +5,7 @@ use rp_params::CoreParams;
 use rp_protocols::ubx::GnssFix;
 use rp_runtime::state::{ExtMagSample, GnssSnapshot, RtControlInput};
 
-use super::shared::{
-    AUX_SERVO_OVERRIDE, EXT_MAG_STATE, GNSS_STATE, P1_PARAM_SIGNAL, P2_PARAM_SIGNAL,
-    RAW_MAG_CAL_SAMPLE, RT_CTRL_IN, RT_PARAMS_CACHE,
-};
+use super::shared::{CELLS, CMD, LINK};
 use super::snapshot::read_snapshot;
 use crate::safety_buzzer;
 
@@ -21,7 +18,7 @@ pub fn set_aux_servo_override(ch_1based: u8, pwm_us: u16) -> bool {
     if snap.armed || safety_buzzer::is_safety_engaged() {
         return false;
     }
-    AUX_SERVO_OVERRIDE.lock(|c| {
+    CELLS.aux_servo.lock(|c| {
         let mut cur = c.get();
         cur[(ch_1based - 5) as usize] = pwm_us;
         c.set(cur);
@@ -32,12 +29,12 @@ pub fn set_aux_servo_override(ch_1based: u8, pwm_us: u16) -> bool {
 #[allow(dead_code)]
 #[inline]
 pub fn publish_control_input(input: RtControlInput) {
-    RT_CTRL_IN.lock(|c| c.set(input));
+    CELLS.ctrl_in.lock(|c| c.set(input));
 }
 
 #[inline]
 pub fn read_control_input() -> RtControlInput {
-    RT_CTRL_IN.lock(|c| c.get())
+    CELLS.ctrl_in.lock(|c| c.get())
 }
 
 /// Thread Mode and the P1 executor share control requests through one atomic
@@ -45,7 +42,7 @@ pub fn read_control_input() -> RtControlInput {
 /// request.
 #[inline]
 pub fn modify_control_input<F: FnOnce(&mut RtControlInput)>(f: F) {
-    RT_CTRL_IN.lock(|c| {
+    CELLS.ctrl_in.lock(|c| {
         let mut input = c.get();
         f(&mut input);
         c.set(input);
@@ -59,7 +56,7 @@ pub fn set_emergency_stop(active: bool) {
 
 #[inline]
 pub fn publish_rc_input(rc: RcInput, ch_us: [u16; 16]) {
-    RT_CTRL_IN.lock(|c| {
+    CELLS.ctrl_in.lock(|c| {
         let mut cur = c.get();
         cur.rc = rc;
         cur.rc_channels_us = ch_us;
@@ -69,7 +66,7 @@ pub fn publish_rc_input(rc: RcInput, ch_us: [u16; 16]) {
 
 #[inline]
 pub fn set_arm_request(arm: bool) {
-    RT_CTRL_IN.lock(|c| {
+    CELLS.ctrl_in.lock(|c| {
         let mut cur = c.get();
         cur.arm_request = arm;
         c.set(cur);
@@ -78,7 +75,7 @@ pub fn set_arm_request(arm: bool) {
 
 #[inline]
 pub fn mark_rc_failsafe() {
-    RT_CTRL_IN.lock(|c| {
+    CELLS.ctrl_in.lock(|c| {
         let mut cur = c.get();
         cur.rc.failsafe = true;
         cur.rc.link_quality = 0;
@@ -86,9 +83,15 @@ pub fn mark_rc_failsafe() {
     });
 }
 
+/// EKF 是否已用磁罗盘完成初始化（取自 P2 下发给 P1 的锚点）。
+#[inline]
+pub fn ekf_mag_aligned() -> bool {
+    LINK.eskf_to_p1.lock(|c| c.get()).mag_ok
+}
+
 #[inline]
 pub fn publish_ext_mag(mag_ut: [f32; 3], mag_mgauss: [i16; 3], timestamp_us: u64) {
-    EXT_MAG_STATE.lock(|c| {
+    CELLS.ext_mag.lock(|c| {
         c.set(ExtMagSample {
             mag_ut,
             mag_mgauss,
@@ -99,32 +102,32 @@ pub fn publish_ext_mag(mag_ut: [f32; 3], mag_mgauss: [i16; 3], timestamp_us: u64
 
 #[inline]
 pub fn read_ext_mag() -> ExtMagSample {
-    EXT_MAG_STATE.lock(|c| c.get())
+    CELLS.ext_mag.lock(|c| c.get())
 }
 
 #[inline]
 pub fn read_raw_mag_for_cal() -> ([f32; 3], u64) {
-    RAW_MAG_CAL_SAMPLE.lock(|c| c.get())
+    CELLS.raw_mag_cal.lock(|c| c.get())
 }
 
 #[inline]
 pub fn publish_gnss_fix(fix: GnssFix, local_ned: Option<[f32; 3]>) {
-    GNSS_STATE.lock(|c| c.set(GnssSnapshot { fix, local_ned }));
+    CELLS.gnss.lock(|c| c.set(GnssSnapshot { fix, local_ned }));
 }
 
 #[inline]
 pub fn read_gnss_fix() -> GnssSnapshot {
-    GNSS_STATE.lock(|c| c.get())
+    CELLS.gnss.lock(|c| c.get())
 }
 
 #[inline]
 pub fn notify_param_update(params: CoreParams) {
-    RT_PARAMS_CACHE.lock(|c| c.set(params));
-    P1_PARAM_SIGNAL.signal(params);
-    P2_PARAM_SIGNAL.signal(params);
+    CELLS.params.lock(|c| c.set(params));
+    CMD.p1_params.signal(params);
+    CMD.p2_params.signal(params);
 }
 
 #[inline]
 pub fn read_current_params() -> CoreParams {
-    RT_PARAMS_CACHE.lock(|c| c.get())
+    CELLS.params.lock(|c| c.get())
 }

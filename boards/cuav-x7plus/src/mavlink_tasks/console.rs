@@ -12,7 +12,7 @@ use rp_vehicles::to_ardupilot_custom_mode;
 
 use super::usb::write_usb_frame;
 #[cfg(not(feature = "renode-sim"))]
-use crate::board_state::USB_4WAY_SESSION;
+use crate::board_state::ESC4WAY;
 use crate::{periph, power_adc, rt_loop, sdlog};
 
 #[embassy_executor::task]
@@ -39,7 +39,7 @@ pub(crate) async fn usb_secondary_console_task(
                         {
                             let mut reply_len: usize = 0;
                             let consumed = {
-                                let mut fw = USB_4WAY_SESSION.lock().await;
+                                let mut fw = ESC4WAY.session.lock().await;
                                 fw.feed_byte(b, |reply| {
                                     let rlen = reply.len().min(reply_buf.len());
                                     reply_buf[..rlen].copy_from_slice(&reply[..rlen]);
@@ -70,7 +70,7 @@ pub(crate) async fn usb_secondary_console_task(
 
                         rc_tag.clear();
                         let rc_mode = periph::rc_link_mode_str();
-                        let rc_frames = periph::RC_FRAMES_RX.load(Ordering::Relaxed);
+                        let rc_frames = periph::RC.frames_rx.load(Ordering::Relaxed);
                         if rc_frames > 0 {
                             let _ = write!(
                                 rc_tag,
@@ -90,7 +90,7 @@ pub(crate) async fn usb_secondary_console_task(
                                 rc_mode,
                                 rp_hal_stm32::rcin_tim3_dma::PB4_EDGES_RX.load(Ordering::Relaxed),
                                 rp_hal_stm32::rcin_tim3_dma::PB4_BYTES_RX.load(Ordering::Relaxed),
-                                periph::RC_RAW_BYTES.load(Ordering::Relaxed)
+                                periph::RC.raw_bytes.load(Ordering::Relaxed)
                             );
                         }
 
@@ -125,23 +125,23 @@ pub(crate) async fn usb_secondary_console_task(
                         let _ = writeln!(
                             line,
                             "[X7+ v1.1] P1={} P2={} mode={} rpy=({:+.2},{:+.2},{:+.2}) alt={:+.2}m EKF3(w={:+.1},{:+.1},t={:+.1},L{}) 5V={:.2}V arm={} prearm=0x{:02X} jit={}us p1={}/{}us p2={}us rc={} sd={}\r",
-                            snap.loop_count,
+                            snap.p1_loop_count,
                             snap.p2_loop_count,
                             to_ardupilot_custom_mode(snap.vehicle_class, snap.mode),
                             snap.roll_rad * rad2deg,
                             snap.pitch_rad * rad2deg,
                             snap.yaw_rad * rad2deg,
                             snap.alt_m,
-                            snap.ekf3_wind_ne_mps[0],
-                            snap.ekf3_wind_ne_mps[1],
-                            snap.ekf3_terrain_height_m,
-                            snap.ekf3_active_lane,
+                            snap.wind_ne_mps[0],
+                            snap.wind_ne_mps[1],
+                            snap.terrain_height_m,
+                            snap.active_ekf_lane,
                             pwr.vdd_5v_v,
                             snap.armed as u8,
                             snap.prearm_mask,
-                            snap.max_jitter_us,
+                            snap.p1_max_jitter_us,
                             snap.p1_max_cpu_us,
-                            snap.max_exec_us,
+                            snap.p1_max_wall_us,
                             snap.p2_max_exec_us,
                             rc_tag,
                             sd_tag
@@ -156,7 +156,7 @@ pub(crate) async fn usb_secondary_console_task(
         }
         #[cfg(not(feature = "renode-sim"))]
         {
-            USB_4WAY_SESSION.lock().await.abort_if_active().await;
+            ESC4WAY.session.lock().await.abort_if_active().await;
         }
     }
 }

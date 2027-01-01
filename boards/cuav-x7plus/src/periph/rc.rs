@@ -1,6 +1,6 @@
 //! 遥控接收：UART8 协议自适应（SBUS 反相/正相、CRSF）、摇杆逻辑、链路 Failsafe 与 PB4 RCIN。
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use embassy_stm32::usart::{BufferedUartRx, Config as UartConfig, DataBits, Parity, StopBits};
 use embassy_stm32::{pac, peripherals, Peri};
@@ -12,14 +12,11 @@ use rp_protocols::rc::{CrsfParser, RcFailsafeWatchdog, SbusParser, SoftSerialSbu
 use rp_protocols::RcReceiverParser;
 use rp_runtime::rc::{apply_rc_calibration, decode_rc_options, RcSwitchEvents};
 
-use super::{RC_FAILSAFE_ACTIVE, RC_FRAMES_RX, RC_LINK_MODE, RC_RAW_BYTES};
+use super::RC;
 use crate::rt_loop;
 
-/// 最近一次任意入口（PB4 RCIN 或 UART8）收到非 Failsafe 合法 RC 帧的启动毫秒数（0 表示尚未收到）
-static RC_LAST_VALID_MS: AtomicU32 = AtomicU32::new(0);
-
 pub fn rc_link_mode_str() -> &'static str {
-    match RC_LINK_MODE.load(Ordering::Relaxed) {
+    match RC.link_mode.load(Ordering::Relaxed) {
         1 => "SBUS_INV",
         2 => "SBUS_NORM",
         3 => "CRSF",
@@ -29,11 +26,11 @@ pub fn rc_link_mode_str() -> &'static str {
 }
 
 pub fn mark_rc_valid_now() {
-    RC_LAST_VALID_MS.store(
+    RC.last_valid_ms.store(
         (Instant::now().as_millis() as u32).max(1),
         Ordering::Release,
     );
-    RC_FAILSAFE_ACTIVE.store(false, Ordering::Release);
+    RC.failsafe_active.store(false, Ordering::Release);
 }
 
 pub struct RcStickHandler {
@@ -90,12 +87,12 @@ pub fn on_valid_rc_frame(
 ) {
     let params = rt_loop::read_current_params();
     let rc = apply_rc_calibration(&ch_us, raw_rc, &params);
-    RC_LINK_MODE.store(mode_code, Ordering::Relaxed);
-    RC_FRAMES_RX.fetch_add(1, Ordering::Relaxed);
-    RC_FAILSAFE_ACTIVE.store(rc.failsafe, Ordering::Relaxed);
+    RC.link_mode.store(mode_code, Ordering::Relaxed);
+    RC.frames_rx.fetch_add(1, Ordering::Relaxed);
+    RC.failsafe_active.store(rc.failsafe, Ordering::Relaxed);
     if !rc.failsafe {
         let ms = (now_inst.as_millis() as u32).max(1);
-        RC_LAST_VALID_MS.store(ms, Ordering::Relaxed);
+        RC.last_valid_ms.store(ms, Ordering::Relaxed);
     }
     rt_loop::publish_rc_input(rc, ch_us);
     stick_handler.update(&rc, &ch_us, now_inst);
@@ -103,10 +100,10 @@ pub fn on_valid_rc_frame(
 
 /// 统一检查全系统 RC 链路 500 ms 超时 Failsafe（防止空闲口覆盖活跃口状态）
 pub fn check_shared_rc_failsafe(now_inst: Instant) {
-    let last_ms = RC_LAST_VALID_MS.load(Ordering::Relaxed);
+    let last_ms = RC.last_valid_ms.load(Ordering::Relaxed);
     let now_ms = now_inst.as_millis() as u32;
     if last_ms == 0 || now_ms.wrapping_sub(last_ms) > 500 {
-        RC_FAILSAFE_ACTIVE.store(true, Ordering::Relaxed);
+        RC.failsafe_active.store(true, Ordering::Relaxed);
         rt_loop::mark_rc_failsafe();
     }
 }
@@ -198,7 +195,7 @@ pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, rc_protocols: u16) {
     loop {
         match with_timeout(Duration::from_millis(100), rx.read(&mut buf)).await {
             Ok(Ok(n)) if n > 0 => {
-                RC_RAW_BYTES.fetch_add(n as u32, Ordering::Relaxed);
+                RC.raw_bytes.fetch_add(n as u32, Ordering::Relaxed);
                 let now_inst = Instant::now();
                 let now = TimestampUs(now_inst.as_micros());
                 for &b in &buf[..n] {
@@ -253,8 +250,8 @@ pub async fn rc_uart8_task(mut rx: BufferedUartRx<'static>, rc_protocols: u16) {
         if should_rotate {
             locked = false;
             probe_valid_streak = 0;
-            if RC_LINK_MODE.load(Ordering::Relaxed) != 4 {
-                RC_LINK_MODE.store(0, Ordering::Relaxed);
+            if RC.link_mode.load(Ordering::Relaxed) != 4 {
+                RC.link_mode.store(0, Ordering::Relaxed);
             }
             prof_idx = (prof_idx + 1) % profile_len;
             active_prof = profiles[prof_idx];

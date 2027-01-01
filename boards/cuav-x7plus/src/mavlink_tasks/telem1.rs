@@ -40,11 +40,11 @@ async fn tx_loop(mut tx: BufferedUartTx<'static>) {
     let mut batch = TxBatch::new();
 
     loop {
-        while let Ok(reply) = TELEM1_REPLY_CH.try_receive() {
+        while let Ok(reply) = REPLY.telem1.try_receive() {
             let _ = tx.write_all(&reply.buf[..reply.len]).await;
         }
 
-        match select(TELEM1_REPLY_CH.receive(), Timer::at(next_tick)).await {
+        match select(REPLY.telem1.receive(), Timer::at(next_tick)).await {
             Either::First(reply) => {
                 let _ = tx.write_all(&reply.buf[..reply.len]).await;
                 continue;
@@ -66,10 +66,10 @@ async fn tx_loop(mut tx: BufferedUartTx<'static>) {
         while let Some((sev, msg)) = rt_loop::try_recv_status_event() {
             push_statustext_to(MavLinkSink::Telem1, sys_id, &mut seq, sev, msg);
         }
-        if tick_idx == 2 && !TELEM1_BANNER_SENT.swap(true, Ordering::AcqRel) {
+        if tick_idx == 2 && !TELEMETRY.telem1.banner_sent.swap(true, Ordering::AcqRel) {
             send_ardupilot_banner(MavLinkSink::Telem1, sys_id, &mut seq);
         }
-        if !ekf_aligned_sent && tick_idx >= 5 && snap.imu_healthy {
+        if !ekf_aligned_sent && tick_idx >= 5 && snap.attitude_healthy {
             ekf_aligned_sent = true;
             push_statustext_to(
                 MavLinkSink::Telem1,
@@ -103,9 +103,9 @@ async fn tx_loop(mut tx: BufferedUartTx<'static>) {
         );
         let _ = tx.write_all(batch.as_bytes()).await;
 
-        if TELEM1_PARAM_DUMP.swap(false, Ordering::Relaxed) {
-            let core = *SHARED_PARAMS.lock().await;
-            let ext = *SHARED_EXT_PARAMS.lock().await;
+        if TELEMETRY.telem1.param_dump.swap(false, Ordering::Relaxed) {
+            let core = *PARAMS.core.lock().await;
+            let ext = *PARAMS.ext.lock().await;
             for idx in 0..rp_params::CoreParams::param_count() + ext.count() {
                 batch.clear();
                 telemetry::emit_param_by_combined_index(sys_id, &mut seq, &core, &ext, idx, |f| {
@@ -119,7 +119,13 @@ async fn tx_loop(mut tx: BufferedUartTx<'static>) {
         }
 
         reboot_if_requested().await;
-        echo_pending_param(&TELEM1_PARAM_IDX, MavLinkSink::Telem1, sys_id, &mut seq).await;
+        echo_pending_param(
+            &TELEMETRY.telem1.param_idx,
+            MavLinkSink::Telem1,
+            sys_id,
+            &mut seq,
+        )
+        .await;
 
         tick_idx = tick_idx.wrapping_add(1);
     }
@@ -142,7 +148,12 @@ async fn rx_loop(mut rx: BufferedUartRx<'static>) {
                 last_rx = now;
                 for &b in &rx_buf[..n] {
                     frames
-                        .feed(b, &mut reply_seq, MavLinkSink::Telem1, &TELEM1_RX_FRAMES)
+                        .feed(
+                            b,
+                            &mut reply_seq,
+                            MavLinkSink::Telem1,
+                            &TELEMETRY.telem1.rx_frames,
+                        )
                         .await;
                 }
             }

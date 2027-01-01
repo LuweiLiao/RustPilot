@@ -19,18 +19,43 @@ use embassy_stm32::Peripherals;
 use embassy_time::Timer;
 use heapless::String;
 
+use crate::board_generated::{self, BOARD_NAME, HSE_HZ, M7_CORE_HZ};
 use crate::mavlink_tasks::{
     blackbox_sd_task, cal_commit_task, fram_and_spi2_mag_task, rgb_notify_task, telem1_mavlink_task,
 };
 use crate::safety_buzzer::TonePattern as BuzzerTonePattern;
 use crate::{periph, power_adc, rt_loop, safety_buzzer, uart_print};
 
-/// SYSCLK 480 MHz（HSE 16 MHz），USB 48 MHz 与 ADC 36 MHz 取自 PLL3。
+// 下面 PLL 分频系数只对这组 HSE / 内核频率成立：board.toml 改动时在此编译失败。
+const _: () = assert!(HSE_HZ / 2 * 120 / 2 == M7_CORE_HZ); // PLL1_P = SYSCLK
+const _: () = assert!(HSE_HZ / 4 * 72 / 6 == 48_000_000); // PLL3_Q = USB
+
+/// `board.toml` 中某串口的 `default_baud`；在常量上下文求值，缺失即编译失败。
+const fn uart_baud(periph: &str) -> u32 {
+    let mut i = 0;
+    while i < board_generated::UARTS.len() {
+        let uart = &board_generated::UARTS[i];
+        let (a, b) = (uart.periph.as_bytes(), periph.as_bytes());
+        let mut n = 0;
+        while n < a.len() && n < b.len() && a[n] == b[n] {
+            n += 1;
+        }
+        if n == a.len() && n == b.len() {
+            if let Some(baud) = uart.default_baud {
+                return baud;
+            }
+        }
+        i += 1;
+    }
+    panic!("board.toml: no default_baud for this UART");
+}
+
+/// SYSCLK 取 `M7_CORE_HZ`（480 MHz），USB 48 MHz 与 ADC 36 MHz 取自 PLL3。
 pub(crate) fn clock_config() -> embassy_stm32::Config {
     let mut config = embassy_stm32::Config::default();
     config.rcc.voltage_scale = VoltageScale::Scale0;
     config.rcc.hse = Some(Hse {
-        freq: Hertz(16_000_000),
+        freq: Hertz(HSE_HZ),
         mode: HseMode::Oscillator,
     });
     config.rcc.pll1 = Some(Pll {
@@ -93,14 +118,13 @@ pub(crate) async fn start(spawner: Spawner, p: Peripherals) {
     let _usb_fs_sel = Output::new(p.PH15, Level::High, Speed::Low);
     let _can1_silent = Output::new(p.PH2, Level::Low, Speed::Low);
     let mut uart_cfg = UartConfig::default();
-    uart_cfg.baudrate = 115_200;
+    uart_cfg.baudrate = const { uart_baud("UART7") };
     let mut dbg_uart = Uart::new_blocking(p.UART7, p.PF6, p.PE8, uart_cfg).unwrap();
     let mut uid_str: String<32> = String::new();
     rp_hal_stm32::boot::format_stm32_uid(&mut uid_str);
-    uart_print(
-        &mut dbg_uart,
-        "\r\n=== RustPilot v1.0.0 | CUAV X7+ (Euler-Free SO3/SE3 + 248 Params) ===\r\n",
-    );
+    uart_print(&mut dbg_uart, "\r\n=== RustPilot v1.0.0 | ");
+    uart_print(&mut dbg_uart, BOARD_NAME);
+    uart_print(&mut dbg_uart, " (Euler-Free SO3/SE3 + 248 Params) ===\r\n");
     Timer::after_millis(80).await;
 
     // SPI 总线 → FRAM 参数 → 电源监测 → 输出级 → 传感器探测（顺序与时序相关，勿调换）

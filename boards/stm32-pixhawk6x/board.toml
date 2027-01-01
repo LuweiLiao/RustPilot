@@ -1,12 +1,26 @@
+# Holybro Pixhawk 6X（FMUv6X，首版传感器组合）板级事实来源。
+# 引脚取自 ArduPilot hwdef/Pixhawk6X。当前固件只驱动 USART2 发送端，其余为硬件登记。
+
 [board]
 name = "stm32-pixhawk6x"
+display_name = "Pixhawk-6X"
 arch = "stm32h753"
 topology = "single-core"
+board_id = 1053
 hse_hz = 16_000_000
+
+[flash]
+# 0x08000000..0x08020000 留给 Bootloader。
+flash_origin = 0x0802_0000
+flash_kb = 1920
+vtor_offset = 0x0802_0000
 
 [memory]
 itcm_kb = 64
 dtcm_kb = 128
+axi_sram_kb = 512
+sram123_kb = 288
+sram4_kb = 64
 dma_nocache_kb = 64
 script_arena_kb = 256
 
@@ -16,39 +30,58 @@ m7_core_hz = 480_000_000
 [[imu]]
 id = 0
 driver = "icm42688p"
-bus = "SPI1"
-cs_pin = "PI9"
-drdy_pin = "PB2"
-dma_tx = "DMA1_CH0"
-dma_rx = "DMA1_CH1"
-rotation = "ROTATION_NONE"
+bus = "SPI2"
+cs_pin = "PH5"
+rotation = "ROTATION_PITCH_180_YAW_90"
 sample_rate_hz = 4000
 
 [[imu]]
 id = 1
 driver = "bmi088"
-bus = "SPI2"
-cs_pin = "PI4"
-drdy_pin = "PC13"
-dma_tx = "DMA1_CH2"
-dma_rx = "DMA1_CH3"
-rotation = "ROTATION_YAW_90"
+bus = "SPI3"
+cs_pin = "PI4" # 加计片选；陀螺片选为 PI8
+rotation = "ROTATION_PITCH_180"
 sample_rate_hz = 2000
+
+[[imu]]
+id = 2
+driver = "icm42670"
+bus = "SPI1"
+cs_pin = "PI9"
+rotation = "ROTATION_YAW_90"
+sample_rate_hz = 1600
 
 [[uart]]
 ap_serial_index = 0
 periph = "USB_OTG_FS"
 default_protocol = "mavlink2"
 
+# 机壳丝印 TELEM1
 [[uart]]
 ap_serial_index = 1
+periph = "UART7"
+tx_pin = "PE8"
+rx_pin = "PF6"
+default_protocol = "mavlink2"
+default_baud = 57600
+
+# GPS1
+[[uart]]
+ap_serial_index = 3
+periph = "USART1"
+tx_pin = "PB6"
+rx_pin = "PB7"
+default_protocol = "gps"
+default_baud = 115200
+
+# 本固件的 MAVLink 遥测口（机壳丝印 TELEM3）
+[[uart]]
+ap_serial_index = 5
 periph = "USART2"
 tx_pin = "PD5"
-rx_pin = "PD6"
-dma_tx = "DMA1_CH4"
-dma_rx = "DMA1_CH5"
+rx_pin = "PA3"
 default_protocol = "mavlink2"
-default_baud = 921600
+default_baud = 57600
 
 [[can]]
 index = 0
@@ -56,21 +89,40 @@ periph = "FDCAN1"
 tx_pin = "PD1"
 rx_pin = "PD0"
 fd_capable = true
+driven = false
 
+[[can]]
+index = 1
+periph = "FDCAN2"
+tx_pin = "PB13"
+rx_pin = "PB12"
+fd_capable = true
+driven = false
+
+# FMU 直出（AUX）；MAIN 1..=8 由 IOMCU 输出。
 [[pwm_group]]
 group = 0
-timer = "TIM1"
-channels = [1, 2, 3, 4]
-pins = ["PE14", "PE13", "PE11", "PE9"]
+timer = "TIM5"
+channels = [9, 10, 11, 12]
+pins = ["PI0", "PH12", "PH11", "PH10"]
 dshot_capable = true
+driven = false
 
 [[pwm_group]]
 group = 1
 timer = "TIM4"
-channels = [5, 6, 7, 8]
-pins = ["PD13", "PD14", "PH6", "PH9"]
-dshot_capable = false
+channels = [13, 14]
+pins = ["PD13", "PD14"]
+dshot_capable = true
+driven = false
+
+[[pwm_group]]
+group = 2
+timer = "TIM12"
+channels = [15, 16]
+pins = ["PH6", "PH9"]
+driven = false
 
 [storage]
-param_backend = "fram_spi"
-log_backend = "sdmmc"
+param_backend = "fram_spi5"
+log_backend = "sdmmc2"
