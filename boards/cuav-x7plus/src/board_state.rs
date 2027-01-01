@@ -302,7 +302,7 @@ impl TelemetrySnapshotExt for rt_loop::RtSnapshot {
 
 pub(crate) const FW_BANNER: &str = "ArduCopter V4.6.0-RustPilot (v1.0.0)";
 pub(crate) const PLATFORM_BANNER: &str = "ChibiOS-compat: RustPilot STM32H743 RevV 480MHz";
-pub(crate) const BOARD_NAME: &str = "CUAV-X7Plus";
+pub(crate) use crate::board_generated::BOARD_NAME;
 
 pub(crate) fn build_telemetry_board_info() -> rp_ap_compat::telemetry::TelemetryBoardInfo {
     let sd_ready = sdlog::SD_MODE_CODE.load(Ordering::Relaxed) == 1;

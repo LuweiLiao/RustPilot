@@ -1,59 +1,109 @@
+# CUAV X7+ 板级事实来源：build.rs 据此校验硬件资源并生成 board_gen.rs 与 memory.x。
+# 引脚、DMA、波特率以 src/bringup/ 的实际初始化代码为准。
+# driven = false 表示硬件上有该资源，但固件尚未初始化。
+
 [board]
 name = "cuav-x7plus"
-arch = "stm32h743ii"
+display_name = "CUAV-X7Plus"
+arch = "stm32h743bi"
 topology = "single-core"
+board_id = 1010
 hse_hz = 16_000_000
+
+[flash]
+# 出厂 ArduPilot Bootloader 占用 0x08000000..0x08020000。
+flash_origin = 0x0802_0000
+flash_kb = 1920
+vtor_offset = 0x0802_0000
 
 [memory]
 itcm_kb = 64
 dtcm_kb = 128
+axi_sram_kb = 512
+sram123_kb = 288
+sram4_kb = 64
+# 预算值；固件目前没有配置 MPU non-cacheable 区域。
 dma_nocache_kb = 64
 script_arena_kb = 256
 
 [clocks]
 m7_core_hz = 480_000_000
 
+# 三路 IMU 由 4 kHz 的 P1 环轮询读取，固件不使用 DRDY 中断，drdy_pin 仅用于占用检查。
+# ICM-20689 内部陀螺 8 kHz，sample_rate_hz 记录的是读取频率。
+# 原始 Rust IMU 轴与原始驱动使用同一板级旋转；
+# ArduPilot Invensense 内部采用 (y, x, -z)，是另一套约定。
 [[imu]]
 id = 0
 driver = "icm42688p"
 bus = "SPI4"
 cs_pin = "PA15"
+dma_tx = "DMA1_CH1"
+dma_rx = "DMA1_CH2"
 rotation = "ROTATION_PITCH_180_YAW_270"
-sample_rate_hz = 1000
+sample_rate_hz = 4000
 
 [[imu]]
 id = 1
 driver = "icm20689"
 bus = "SPI1"
 cs_pin = "PG6"
-drdy_pin = "PJ0"
-# Raw Rust IMU axes require the same board transform used by the raw driver.
-# ArduPilot Invensense internally uses (y, x, -z), which is a separate convention.
+drdy_pin = "PJ0" # 硬件连线，固件未使用
+dma_tx = "DMA1_CH3"
+dma_rx = "DMA1_CH4"
 rotation = "ROTATION_PITCH_180_YAW_270"
-sample_rate_hz = 1000
+sample_rate_hz = 4000
 
 [[imu]]
 id = 2
 driver = "icm20689"
 bus = "SPI6"
 cs_pin = "PE15"
-# Raw Rust IMU axes require the same board transform used by the raw driver.
-# ArduPilot Invensense internally uses (y, x, -z), which is a separate convention.
+dma_tx = "BDMA_CH0"
+dma_rx = "BDMA_CH1"
 rotation = "ROTATION_PITCH_180_YAW_270"
-sample_rate_hz = 1000
+sample_rate_hz = 4000
 
 [[uart]]
 ap_serial_index = 0
 periph = "USB_OTG_FS"
 default_protocol = "mavlink2"
 
+# TELEM1
 [[uart]]
 ap_serial_index = 1
 periph = "USART2"
 tx_pin = "PD5"
 rx_pin = "PD6"
 default_protocol = "mavlink2"
-default_baud = 921600
+default_baud = 57600
+
+# GPS
+[[uart]]
+ap_serial_index = 3
+periph = "USART1"
+tx_pin = "PB6"
+rx_pin = "PB7"
+default_protocol = "gps"
+default_baud = 115200
+
+# OSD；串口号与固件默认参数 SERIAL3 = GPS、SERIAL4 = OSD、SERIAL5 = RCIN 对应。
+[[uart]]
+ap_serial_index = 4
+periph = "USART6"
+tx_pin = "PG14"
+rx_pin = "PG9"
+default_protocol = "msp_displayport"
+default_baud = 115200
+
+# 遥控接收：上电按 SBUS 反相配置，之后由 rc_uart8_task 自适应切换。
+[[uart]]
+ap_serial_index = 5
+periph = "UART8"
+tx_pin = "PE1"
+rx_pin = "PE0"
+default_protocol = "rcin"
+default_baud = 100000
 
 [[uart]]
 ap_serial_index = 6
@@ -76,6 +126,7 @@ periph = "FDCAN2"
 tx_pin = "PB13"
 rx_pin = "PB12"
 fd_capable = true
+driven = false
 
 [[pwm_group]]
 group = 0
@@ -83,20 +134,23 @@ timer = "TIM5"
 channels = [1, 2, 3, 4]
 pins = ["PH10", "PH11", "PH12", "PI0"]
 dshot_capable = true
+dma_up = "DMA1_CH0"
 
+# 固件只支持在 TIM5 组输出 DShot，本组固定为 PWM。
 [[pwm_group]]
 group = 1
 timer = "TIM4"
 channels = [5, 6, 7, 8]
 pins = ["PD12", "PD13", "PD14", "PD15"]
-dshot_capable = true
+dshot_capable = false
 
 [[pwm_group]]
 group = 2
 timer = "TIM1"
 channels = [9, 10, 11, 12]
 pins = ["PE9", "PE11", "PA10", "PE14"]
-dshot_capable = true
+dshot_capable = false
+driven = false
 
 [[pwm_group]]
 group = 3
@@ -104,6 +158,7 @@ timer = "TIM12"
 channels = [13, 14]
 pins = ["PH6", "PH9"]
 dshot_capable = false
+driven = false
 
 [storage]
 param_backend = "fram_spi2"
