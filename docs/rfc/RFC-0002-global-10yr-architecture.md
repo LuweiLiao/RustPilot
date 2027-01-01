@@ -40,14 +40,14 @@
 
 | 编号 | 缺陷位置 | 致命后果 | 根治方案 |
 | :--- | :--- | :--- | :--- |
-| **S0-1** | [modes.rs:228-235](crates/rp-flight-core/src/modes.rs#L228-L235) | `apply_failsafe_action` 在 500 Hz 每周期无条件调用 `enter_mode_unchecked`，导致 **失控 RTL 每 2ms 重置爬升阶段永远原地悬停**，**失控 Land 每 2ms 清零着陆检测器永远无法自动上锁**！ | 改为**边沿/升级触发**：仅当新失控动作高于当前已生效动作或首次进入时切换目标模式，且允许飞手链路恢复后主动切模式接管。 |
-| **S0-2** | [failsafe.rs:243-245](crates/rp-flight-core/src/failsafe.rs#L243-L245) | `action_from_param` 将参数值 `3` 映射为 `DisarmKill`。按 ArduPilot 标准设置 `BATT_FS_LOW_ACT=3`（SmartRTL）或 `FS_EKF_ACTION=3`（Land）会触发 **空中直接停桨坠机**！且 `select()` 首命中即返回，当高优先级项设为 `0`（仅告警）时会**屏蔽后续 RC 失控保护**！ | 按参数独立映射表严格对齐 ArduPilot 语义（禁止任何普通失效保护参数映射到 `DisarmKill`）；多故障源独立去抖并按**动作严重度**合并，严禁 `Action::None` 遮蔽其他源。 |
-| **S0-3** | [gcs.rs:685-695](crates/rp-runtime/src/gcs.rs#L685-L695), [main.rs:3137](boards/cuav-x7plus/src/main.rs#L3137) | **解锁状态仍接受 `PreflightRebootShutdown` 导致空中重启**；`gcs.rs:291` 将 `SetPositionTargetGlobalInt` 误路由成 `request_set_home`；`MissionCount` 上传围栏会清空航线；关键命令未过滤 `target_system`。 | 解锁状态强制拒绝重启（除非带 ArduPilot 魔数强制标志）；修正 `SetPositionTargetGlobalInt` 路由；`MissionCount` 按 `mission_type` 隔离；统一校验 `target_system`。 |
-| **S0-4** | [flight_kernel.rs:156](crates/rp-runtime/src/flight_kernel.rs#L156), [flight_kernel.rs:206-212](crates/rp-runtime/src/flight_kernel.rs#L206-L212) | `FastLoopKernel::new` 创建 `BootGyroCalibrator::new()` 后**从未调用 `.start_boot_cal(...)`**，接入实机后 `boot_gyro_cal_done` 永远为 `false` 导致无法解锁；`apply_params` 改任意无关参数都会无条件重置 IMU LPF 与陷波滤波器状态；未阻止 ESC 直通期间解锁。 | 在 `new()` 中启动 `boot_gyro_cal.start_boot_cal(f as u32)`；仅当滤波/陷波参数实际变化时重建滤波器；`FastLoopInput` 增加 `esc_passthrough_active` 互斥门禁。 |
-| **S0-5** | [rc.rs:19](crates/rp-runtime/src/rc.rs#L19), [periph/rc.rs](boards/cuav-x7plus/src/periph/rc.rs) | **急停开关（`RCx_OPTION = 31`）极性与 ArduPilot 相反**（ArduPilot 是 HIGH ≥ 1700μs 触发急停，此处写成 ≤ 1300μs 且未判断 RC failsafe，接收机失控输出低电平将直接空中停桨！）。 | 严格对齐 ArduPilot：`!rc_failsafe && pwm >= 1700` 触发急停。 |
-| **S0-6** | [esc_4way.rs](crates/rp-runtime/src/esc_4way.rs) | BLHeli 4-Way 线协议规定 `param_len == 0` 表示 **256 字节**；若按 0 字节解析会导致大包读写帧失步。 | 修正 `wire_len = if raw_len == 0 { 256 } else { raw_len as usize }` 并补齐 256B 帧回归测试。 |
-| **S0-7** | [rp-flight-core/src/lib.rs:137](crates/rp-flight-core/src/lib.rs#L137) | `SafetyOutputStage<State>` 派生了 `Copy, Clone`，破坏线性所有权——上锁后旧 `Armed` 令牌副本仍可调用 `build_armed_frame`；且 `ActuatorCommand` 字段全 `pub`。 | 移除 `SafetyOutputStage` 的 `Copy, Clone`，收紧 `Armed` 令牌构造可见性。 |
-| **S0-8** | [modes.rs](crates/rp-flight-core/src/modes.rs), [failsafe.rs](crates/rp-flight-core/src/failsafe.rs), [journal.rs](crates/rp-params/src/journal.rs) | `Throw` 模式目标高度每拍累加 5m；电池百分比从 `[low, low+3.6]` 推算导致 21.73V 即提前触发严重低电量降落；FRAM 核心槽与扩展槽地址存在潜在重叠缺静态断言；`Eskf3Core` 扩展协方差未参与联合传播、`DelayBuffer` 只写不读、`MultiLaneEskf3` 假冗余。 | 本轮 S0 补丁先修 `Throw`、电池百分比阈值与 FRAM 静态断言；估计器多 Lane 真冗余与延迟融合纳入 Phase B 专项重构。 |
+| **S0-1** | `modes.rs:228-235` | `apply_failsafe_action` 在 500 Hz 每周期无条件调用 `enter_mode_unchecked`，导致 **失控 RTL 每 2ms 重置爬升阶段永远原地悬停**，**失控 Land 每 2ms 清零着陆检测器永远无法自动上锁**！ | 改为**边沿/升级触发**：仅当新失控动作高于当前已生效动作或首次进入时切换目标模式，且允许飞手链路恢复后主动切模式接管。 |
+| **S0-2** | `failsafe.rs:243-245` | `action_from_param` 将参数值 `3` 映射为 `DisarmKill`。按 ArduPilot 标准设置 `BATT_FS_LOW_ACT=3`（SmartRTL）或 `FS_EKF_ACTION=3`（Land）会触发 **空中直接停桨坠机**！且 `select()` 首命中即返回，当高优先级项设为 `0`（仅告警）时会**屏蔽后续 RC 失控保护**！ | 按参数独立映射表严格对齐 ArduPilot 语义（禁止任何普通失效保护参数映射到 `DisarmKill`）；多故障源独立去抖并按**动作严重度**合并，严禁 `Action::None` 遮蔽其他源。 |
+| **S0-3** | `gcs.rs:685-695`, `main.rs:3137` | **解锁状态仍接受 `PreflightRebootShutdown` 导致空中重启**；`gcs.rs:291` 将 `SetPositionTargetGlobalInt` 误路由成 `request_set_home`；`MissionCount` 上传围栏会清空航线；关键命令未过滤 `target_system`。 | 解锁状态强制拒绝重启（除非带 ArduPilot 魔数强制标志）；修正 `SetPositionTargetGlobalInt` 路由；`MissionCount` 按 `mission_type` 隔离；统一校验 `target_system`。 |
+| **S0-4** | `flight_kernel.rs:156`, `flight_kernel.rs:206-212` | `FastLoopKernel::new` 创建 `BootGyroCalibrator::new()` 后**从未调用 `.start_boot_cal(...)`**，接入实机后 `boot_gyro_cal_done` 永远为 `false` 导致无法解锁；`apply_params` 改任意无关参数都会无条件重置 IMU LPF 与陷波滤波器状态；未阻止 ESC 直通期间解锁。 | 在 `new()` 中启动 `boot_gyro_cal.start_boot_cal(f as u32)`；仅当滤波/陷波参数实际变化时重建滤波器；`FastLoopInput` 增加 `esc_passthrough_active` 互斥门禁。 |
+| **S0-5** | `rc.rs:19`, `periph/rc.rs` | **急停开关（`RCx_OPTION = 31`）极性与 ArduPilot 相反**（ArduPilot 是 HIGH ≥ 1700μs 触发急停，此处写成 ≤ 1300μs 且未判断 RC failsafe，接收机失控输出低电平将直接空中停桨！）。 | 严格对齐 ArduPilot：`!rc_failsafe && pwm >= 1700` 触发急停。 |
+| **S0-6** | `esc_4way.rs` | BLHeli 4-Way 线协议规定 `param_len == 0` 表示 **256 字节**；若按 0 字节解析会导致大包读写帧失步。 | 修正 `wire_len = if raw_len == 0 { 256 } else { raw_len as usize }` 并补齐 256B 帧回归测试。 |
+| **S0-7** | `rp-flight-core/src/lib.rs:137` | `SafetyOutputStage<State>` 派生了 `Copy, Clone`，破坏线性所有权——上锁后旧 `Armed` 令牌副本仍可调用 `build_armed_frame`；且 `ActuatorCommand` 字段全 `pub`。 | 移除 `SafetyOutputStage` 的 `Copy, Clone`，收紧 `Armed` 令牌构造可见性。 |
+| **S0-8** | `modes.rs`, `failsafe.rs`, `journal.rs` | `Throw` 模式目标高度每拍累加 5m；电池百分比从 `[low, low+3.6]` 推算导致 21.73V 即提前触发严重低电量降落；FRAM 核心槽与扩展槽地址存在潜在重叠缺静态断言；`Eskf3Core` 扩展协方差未参与联合传播、`DelayBuffer` 只写不读、`MultiLaneEskf3` 假冗余。 | 本轮 S0 补丁先修 `Throw`、电池百分比阈值与 FRAM 静态断言；估计器多 Lane 真冗余与延迟融合纳入 Phase B 专项重构。 |
 
 *(注：500 Hz 失控去抖计时器每拍清零的 S0 缺陷已在本轮提交 `1429155` 中修复并加入 500 Hz 回归测试。)*
 
@@ -220,28 +220,116 @@ flowchart BT
 
 ## 附录：20 位三模型架构军团完整原始专题报告索引
 
-所有 20 份独立深度专题报告（共 12,224 行，均含精确源码行号证据、Rust 代码骨架、单文件职责表与路线图）均已留存，可点击直达：
+所有 20 份独立深度专题报告（共 12,224 行，均含精确源码行号证据、Rust 代码骨架、单文件职责表与路线图）原件已归档到仓库外：
 
 | 编号 | 专题 | 负责模型 | 行数 | 报告文件 |
 | :---: | :--- | :--- | ---: | :--- |
-| 01 | 六层无环依赖 DAG 与单文件单一职责 | Claude Opus 5.5 (`high`) | 836 | [01-layering-dag.md](The 20 raw council transcripts are archived off-repo.) |
-| 02 | 高内聚低耦合实时数据流与 IPC | GPT-6.3-Astra (`high`) | 294 | [02-high-cohesion-low-coupling.md](The 20 raw council transcripts are archived off-repo.) |
-| 03 | 执行器无关实时调度（Embassy/RTIC/Linux-RT） | Claude Sonnet 5.6 (`high`) | 515 | [03-concurrency-rtos-vs-embassy.md](The 20 raw council transcripts are archived off-repo.) |
-| 04 | ArduPilot 前后台（Frontend/Backend）Rust 重塑 | Claude Opus 5.5 (`high`) | 1,261 | [04-frontend-backend-rust.md](The 20 raw council transcripts are archived off-repo.) |
-| 05 | OOP 类继承与多态 vs 零成本 Rust 量化裁决 | GPT-6.3-Astra (`high`) | 276 | [05-oop-inheritance-vs-rust.md](The 20 raw council transcripts are archived off-repo.) |
-| 06 | 多机型与单文件飞行模式插件架构 | Claude Sonnet 5.6 (`high`) | 661 | [06-vehicle-mode-plugin-design.md](The 20 raw council transcripts are archived off-repo.) |
-| 07 | ArduPilot 4.6 功能对等与防腐适配层 | GPT-6.3-Astra (`high`) | 341 | [07-ardupilot-parity-gap.md](The 20 raw council transcripts are archived off-repo.) |
-| 08 | 去中心化类型安全参数系统 v2（1000+ 参数） | Claude Opus 5.5 (`high`) | 1,439 | [08-param-system-v2.md](The 20 raw council transcripts are archived off-repo.) |
-| 09 | 多协议通信（MAVLink2/DroneCAN/CRSF/ROS 2） | Claude Sonnet 5.6 (`high`) | 694 | [09-comms-mavlink-dronecan-ros2.md](The 20 raw council transcripts are archived off-repo.) |
-| 10 | 多通道可插拔状态估计器（EKF3 + VIO） | Claude Opus 5.5 (`high`) | 1,021 | [10-estimator-ekf-modularity.md](The 20 raw council transcripts are archived off-repo.) |
-| 11 | 控制回路、控制分配与执行器输出后端 | GPT-6.3-Astra (`high`) | 274 | [11-control-allocator-motors.md](The 20 raw council transcripts are archived off-repo.) |
-| 12 | 安全关键架构、故障隔离与适航认证 | Claude Sonnet 5.6 (`high`) | 596 | [12-safety-certification-assurance.md](The 20 raw council transcripts are archived off-repo.) |
-| 13 | 跨 MCU / 跨 OS 硬件抽象层战略 | GPT-6.3-Astra (`high`) | 267 | [13-hal-multi-mcu-portability.md](The 20 raw council transcripts are archived off-repo.) |
-| 14 | 声明式 `board.toml` 与 1 天移植新板卡 | Claude Opus 5.5 (`high`) | 1,027 | [14-declarative-board-manifest.md](The 20 raw council transcripts are archived off-repo.) |
-| 15 | 零拷贝飞行黑匣子与位精确确定性回放 | Claude Sonnet 5.6 (`high`) | 471 | [15-logging-replay-diagnostics.md](The 20 raw council transcripts are archived off-repo.) |
-| 16 | 安全运行时扩展（WASM/Lua + 机载 AI SDK） | Claude Sonnet 5.6 (`high`) | 580 | [16-scripting-wasm-ai-extensibility.md](The 20 raw council transcripts are archived off-repo.) |
-| 17 | 世界级仿真（SITL/HITL/Renode/Gazebo）与 DX | GPT-6.3-Astra (`high`) | 353 | [17-sim-sitl-hitl-ci-dx.md](The 20 raw council transcripts are archived off-repo.) |
-| 18 | 2026–2036 全球市场战略、治理与无情红队审视 | Claude Opus 5.5 (`high`) | 486 | [18-global-10yr-strategy-redteam.md](The 20 raw council transcripts are archived off-repo.) |
-| 19 | STM32H7/F7/RP2350 Flash/RAM/DTCM 与编译预算 | GPT-6.3-Astra (`high`) | 282 | [19-flash-ram-compile-budget.md](The 20 raw council transcripts are archived off-repo.) |
-| 20 | 全球 OEM 接入、`.apj` 打包与现代 Web 配置生态 | Claude Sonnet 5.6 (`high`) | 550 | [20-global-tooling-oem-gcs.md](The 20 raw council transcripts are archived off-repo.) |
+| 01 | 六层无环依赖 DAG 与单文件单一职责 | Claude Opus 5.5 (`high`) | 836 | `01-layering-dag.md` |
+| 02 | 高内聚低耦合实时数据流与 IPC | GPT-6.3-Astra (`high`) | 294 | `02-high-cohesion-low-coupling.md` |
+| 03 | 执行器无关实时调度（Embassy/RTIC/Linux-RT） | Claude Sonnet 5.6 (`high`) | 515 | `03-concurrency-rtos-vs-embassy.md` |
+| 04 | ArduPilot 前后台（Frontend/Backend）Rust 重塑 | Claude Opus 5.5 (`high`) | 1,261 | `04-frontend-backend-rust.md` |
+| 05 | OOP 类继承与多态 vs 零成本 Rust 量化裁决 | GPT-6.3-Astra (`high`) | 276 | `05-oop-inheritance-vs-rust.md` |
+| 06 | 多机型与单文件飞行模式插件架构 | Claude Sonnet 5.6 (`high`) | 661 | `06-vehicle-mode-plugin-design.md` |
+| 07 | ArduPilot 4.6 功能对等与防腐适配层 | GPT-6.3-Astra (`high`) | 341 | `07-ardupilot-parity-gap.md` |
+| 08 | 去中心化类型安全参数系统 v2（1000+ 参数） | Claude Opus 5.5 (`high`) | 1,439 | `08-param-system-v2.md` |
+| 09 | 多协议通信（MAVLink2/DroneCAN/CRSF/ROS 2） | Claude Sonnet 5.6 (`high`) | 694 | `09-comms-mavlink-dronecan-ros2.md` |
+| 10 | 多通道可插拔状态估计器（EKF3 + VIO） | Claude Opus 5.5 (`high`) | 1,021 | `10-estimator-ekf-modularity.md` |
+| 11 | 控制回路、控制分配与执行器输出后端 | GPT-6.3-Astra (`high`) | 274 | `11-control-allocator-motors.md` |
+| 12 | 安全关键架构、故障隔离与适航认证 | Claude Sonnet 5.6 (`high`) | 596 | `12-safety-certification-assurance.md` |
+| 13 | 跨 MCU / 跨 OS 硬件抽象层战略 | GPT-6.3-Astra (`high`) | 267 | `13-hal-multi-mcu-portability.md` |
+| 14 | 声明式 `board.toml` 与 1 天移植新板卡 | Claude Opus 5.5 (`high`) | 1,027 | `14-declarative-board-manifest.md` |
+| 15 | 零拷贝飞行黑匣子与位精确确定性回放 | Claude Sonnet 5.6 (`high`) | 471 | `15-logging-replay-diagnostics.md` |
+| 16 | 安全运行时扩展（WASM/Lua + 机载 AI SDK） | Claude Sonnet 5.6 (`high`) | 580 | `16-scripting-wasm-ai-extensibility.md` |
+| 17 | 世界级仿真（SITL/HITL/Renode/Gazebo）与 DX | GPT-6.3-Astra (`high`) | 353 | `17-sim-sitl-hitl-ci-dx.md` |
+| 18 | 2026–2036 全球市场战略、治理与无情红队审视 | Claude Opus 5.5 (`high`) | 486 | `18-global-10yr-strategy-redteam.md` |
+| 19 | STM32H7/F7/RP2350 Flash/RAM/DTCM 与编译预算 | GPT-6.3-Astra (`high`) | 282 | `19-flash-ram-compile-budget.md` |
+| 20 | 全球 OEM 接入、`.apj` 打包与现代 Web 配置生态 | Claude Sonnet 5.6 (`high`) | 550 | `20-global-tooling-oem-gcs.md` |
+
+---
+
+## 实施进度总账（Waves 1–10 Implementation Ledger）
+
+> 记录日期：2027-01-01。基线：`c7d0df9`。
+> 上面的蓝图保留原文，其中的行号、行数和文件名描述的是编写时的代码。现状以本节为准。
+
+状态含义：**完成** = 实现、有测试，且固件或工具链在用。**仅库** = 实现、有测试，固件不调用。**部分** = 只做了一部分。**未做** = 没有实现。实飞记录为 0 小时。
+
+### 阶段 0：S0 安全清零与 Wave 3
+
+| 项目 | 状态 | 模块与证据 |
+| :--- | :---: | :--- |
+| S0-1 失控动作边沿触发 | 完成 | `FlightModeManager::apply_failsafe_action`（`rp-flight-core/src/modes/mod.rs`） |
+| S0-2 失效保护参数不映射到 `DisarmKill` | 完成 | `rp-flight-core/src/failsafe.rs`，测试 `param_value_3_maps_safely_never_disarm_kill` |
+| S0-3 解锁拒绝重启、`target_system`、任务类型隔离 | 完成 | `rp-runtime/src/gcs/{commands,offboard,mission}.rs` |
+| S0-4 开机陀螺校准、ESC 直通互斥、滤波器按变化重建 | 完成 | `rp-runtime/src/flight_kernel/{fast_loop,fast_arm,kernel_params}.rs` |
+| S0-5 急停开关极性 | 完成 | `rp-runtime/src/rc.rs` |
+| S0-6 4-Way 256 字节帧 | 完成 | `rp-runtime/src/esc_4way/fourway.rs` |
+| S0-7 `SafetyOutputStage` 去掉 `Copy/Clone` | 完成 | `rp-flight-core/src/lib.rs` |
+| S0-8 Throw 高度累加、FRAM 静态断言 | 完成 | `modes/advanced.rs`、`journal/mod.rs` |
+| S0-8 电池百分比阈值 | 完成 | `battery_voltage_range`，0% 对应 `BATT_CRT_VOLT`（Wave 10.2）；CAN 电池路径的百分比仍未计算 |
+| `boards/cuav-x7plus` 切换到 `rp-runtime` 和 HAL | 完成 | Wave 3（`ed3d844`、`e4fbaa6`、`09402cd`），Wave 7.1 修复接线回归 |
+
+清单外的缺陷“无 GPS 定位时手动模式解锁约 0.5 s 后被切到 `Land`”已在 Wave 10.2 修复并有单元测试，待台架验证。其余修复和尚存缺口见 [上飞准备](../cuav-x7plus-quad-flight-readiness.md)。
+
+### 阶段 1：架构门禁与解耦
+
+| 项目 | 状态 | 模块与证据 |
+| :--- | :---: | :--- |
+| 分层与行数门禁 | 完成 | `tools/arch-guard`：523 个 Rust 文件，`legacy LOC ratchets: 0`（Wave 4–7） |
+| CI、`cargo xtask`、固件预算门禁 | 完成 | `.github/workflows/ci.yml`、`tools/xtask`（Wave 4B、10.1） |
+| `cargo-deny` | 部分 | 有 `deny.toml`，CI 没有运行它 |
+| 层级债务清零 | 部分 | 剩 `rp-hal-stm32 -> rp-logger` 一条 |
+| 单函数 ≤100 行、禁止 `pub use *` | 部分 | 没有工具检查，仍有通配导出 |
+| `rp-safety` 独立安全微核 | 未做 | 安全状态机仍在 `rp-flight-core` |
+| 模式拆分 | 部分 | 按文件拆进 `rp-flight-core/src/modes/`；没有 `rp-modes` crate 和 `mode_set!` |
+| `rp-bus` 紧凑主题 | 仅库 | `TopicCell`、`DoubleBuffer`、`SpscQueue`（Wave 8.3） |
+| 参数系统 v2 | 仅库 | `V2Journal`（`RPP2`）、`detect_foreign_nv_layout`（Wave 8.6）；固件用 `RPP1` |
+| 参数分组热更新 | 完成 | `ParamGroupId`/`ParamGenerations`，X7+ P1/P2 使用 `apply_params_with_generations`（Wave 10.2） |
+| 废除 735 项扩展参数 | 未做 | 保留用于 Mission Planner 参数编号连续，飞行算法不读 |
+| DataFlash 回放链路 | 部分 | `ISBH`/`ISBD`/`RPKI`/`RPKO` 与 `replay-bench --eskf3`（Wave 9.2）；固件不写这些记录 |
+| 真机 10 分钟试飞与日志回归 | **未做** | 实飞 0 小时 |
+
+### 阶段 2：硬件生态与开发者工具
+
+| 项目 | 状态 | 模块与证据 |
+| :--- | :---: | :--- |
+| `board.toml` → `build.rs` → `board_gen.rs` + `memory.x` | 完成 | `tools/board-gen`，12 条规则（Wave 8.4）；没有 `board.lock` 和自动 DMA/PLL 求解 |
+| 通用化 `hal/rp-hal-stm32` | 部分 | 多个驱动仍写死 X7+ 引脚 |
+| 第二块异厂板卡 | 部分 | `boards/stm32-pixhawk6x` 启动固件 279 行（Wave 9.5），不驱动传感器和输出，无实板记录 |
+| 24 态联合协方差、延迟缓冲、真多通道 | 完成 | `Eskf3Core`、`DelayBuffer`、`OutputPredictor`、`MultiLaneEskf3<3>`、`EkfLanes`（Wave 8.1、9.1） |
+| `SensorBank<K, N>` + Sans-IO 前后端 | 未做 | |
+| 矩阵控制分配与失效重构 | 部分 | `MatrixAllocator<N>`（Wave 8.2、9.1）；固件没有上报电机反馈 |
+| `ServoFunctionMap`、`SerialPortManager` | 仅库 | Wave 8.2、8.5 |
+| MAVLink v2 签名 | 部分 | `MavlinkSigner`、`dispatch_inbound_frame`、`verify_frame_rolling`，X7+ 已接线（Wave 10.2）；默认关闭，无 `SETUP_SIGNING` 和密钥持久化 |
+| 控制权仲裁与租约 | 完成 | `ControlAuthorityArbiter`，X7+ 模式与 Guided 目标按四种来源仲裁（Wave 10.2）；待台架验证 |
+| 故障注入 SITL | 完成 | `rp-sim/src/scenarios/` 六个场景（Wave 9.4）；不经过整套 `rp-runtime` |
+| `SIM_JSON` 对接 | 完成 | `rustpilot-sitl` |
+| `.apj` 打包 | 完成 | `cargo xtask release-apj`（Wave 10.1）；没有经 Bootloader 上传验证 |
+| Web Serial 刷写工具、mdBook 文档站 | 未做 | |
+
+### 剩余事项（Phase B / C / D）
+
+按建议顺序排列。这里的分期是本总账的归类，原蓝图用“阶段 0–3”。
+
+**Phase B：首飞之前**
+
+1. 用当前固件重做无桨台架和 Renode 联合仿真。
+2. 评审两项飞行中处置行为：地面站不能接管飞手的手动模式；失控保护锁存到上锁为止。
+3. 修 CAN 电池路径的剩余电量百分比。
+4. 接上 X7+ 的电机反馈、地面站失联和撞机输入。
+5. 首次写 FRAM 前做 `detect_foreign_nv_layout` 检查。
+6. 系留悬停，取得第一批实飞小时和真机日志，纳入 `replay-bench` 回归。
+
+**Phase C：功能落到固件**
+
+1. 清掉 `rp-hal-stm32 -> rp-logger` 这条债务。
+2. 修 `V2Journal` 和 `ServoFunctionMap` 的已知缺陷后接入固件；补 `SETUP_SIGNING` 和密钥持久化；启用 `SerialPortManager` 和高速记录。
+3. HAL 引脚参数化；Pixhawk 6X 补齐 IMU、气压、GPS、输出（含 IOMCU）、存储和安全开关。
+4. 故障注入场景改为驱动整套 `FastLoopKernel` + `SlowLoopKernel`。
+
+**Phase D：生态与认证**
+
+1. 评估 `wasmi`（Flash、RAM、WCET、OOM 四道门禁），通过后替换自研 VM。
+2. 更多 MCU 家族实机（H7R/N6、i.MX RT117x、RP2350、Linux PREEMPT_RT）。
+3. `rp-safety` 微核、SORA 2.5 / ASTM F3201 证据包。
 
