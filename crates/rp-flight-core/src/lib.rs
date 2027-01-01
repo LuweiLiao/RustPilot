@@ -3,32 +3,34 @@
 
 //! RustPilot 核心安全状态机：Type-State 解锁门禁、Failsafe 仲裁、控制权仲裁器、任务/围栏与全机型飞行模式管理器。
 
+pub mod adsb;
+pub mod advanced_modes;
+pub mod authority;
+pub mod avoidance;
+pub mod camera;
+pub mod failsafe;
 pub mod mission;
 pub mod modes;
 pub mod motor_test;
 pub mod nav;
-pub mod advanced_modes;
-pub mod failsafe;
-pub mod terrain;
-pub mod avoidance;
-pub mod precision_land;
 pub mod parachute;
-pub mod adsb;
-pub mod camera;
+pub mod precision_land;
+pub mod terrain;
 
+pub use adsb::{AdsbThreat, AdsbTracker, TrafficTarget, ADSB_TRACKS};
 pub use advanced_modes::{
     BrakeController, CircleController, FollowController, GuidanceTarget, SmartRtlPath,
     SystemIdExcitation, ThrowDetector, ThrowState,
 };
+pub use authority::*;
+pub use avoidance::{AvoidanceDecision, ObstacleAvoidance, AVOIDANCE_SECTORS};
+pub use camera::{CameraTriggerScheduler, GimbalTarget};
 pub use failsafe::{
     AdvancedFailsafeArbiter, FailsafeDecision, FailsafeInputs, FailsafePolicy, FailsafeSource,
 };
-pub use terrain::{TerrainFollower, TerrainGrid, TerrainQuery, TERRAIN_GRID_CELLS};
-pub use avoidance::{AvoidanceDecision, ObstacleAvoidance, AVOIDANCE_SECTORS};
-pub use precision_land::{LandingCommand, LandingTargetObservation, PrecisionLandingController};
 pub use parachute::{ParachuteConfig, ParachuteController, ParachuteInputs, ParachuteState};
-pub use adsb::{AdsbThreat, AdsbTracker, TrafficTarget, ADSB_TRACKS};
-pub use camera::{CameraTriggerScheduler, GimbalTarget};
+pub use precision_land::{LandingCommand, LandingTargetObservation, PrecisionLandingController};
+pub use terrain::{TerrainFollower, TerrainGrid, TerrainQuery, TERRAIN_GRID_CELLS};
 
 pub use mission::{
     point_in_polygon, FenceBreach, GeoFenceChecker, GeoFenceConfig, MissionItem, MissionStore,
@@ -96,10 +98,21 @@ pub struct PreArmChecks {
 
 impl Default for PreArmChecks {
     fn default() -> Self {
-        Self { safety_switch_disengaged: true, emergency_stop: false, gyro_calibrated: true,
-            accel_calibrated: true, imu_healthy: true, imu_agreeing: true, baro_healthy: true,
-            compass_healthy: true, board_5v: 5.0, rc_present: true, rc_calibrated: true,
-            position_required: false, arming_check: u32::MAX }
+        Self {
+            safety_switch_disengaged: true,
+            emergency_stop: false,
+            gyro_calibrated: true,
+            accel_calibrated: true,
+            imu_healthy: true,
+            imu_agreeing: true,
+            baro_healthy: true,
+            compass_healthy: true,
+            board_5v: 5.0,
+            rc_present: true,
+            rc_calibrated: true,
+            position_required: false,
+            arming_check: u32::MAX,
+        }
     }
 }
 
@@ -107,7 +120,9 @@ impl Default for PreArmChecks {
 pub struct PreArmFailure(pub &'static str);
 
 impl PreArmFailure {
-    pub const fn reason(self) -> &'static str { self.0 }
+    pub const fn reason(self) -> &'static str {
+        self.0
+    }
 }
 
 pub mod prearm_bits {
@@ -141,7 +156,9 @@ pub struct SafetyOutputStage<State> {
 
 impl SafetyOutputStage<Disarmed> {
     pub const fn new_disarmed() -> Self {
-        Self { _state: PhantomData }
+        Self {
+            _state: PhantomData,
+        }
     }
 
     /// 未解锁状态下只允许产出安全关断/中立帧（API 层面杜绝误出力）
@@ -166,13 +183,16 @@ impl SafetyOutputStage<Disarmed> {
         let flags = PreArmFlags {
             attitude_unhealthy: !state.attitude_healthy,
             battery_too_low: params.batt_monitor != 0
-                && (!battery.healthy || battery.voltage_v < params.batt_arm_volt.max(params.batt_low_volt)),
+                && (!battery.healthy
+                    || battery.voltage_v < params.batt_arm_volt.max(params.batt_low_volt)),
             rc_failsafe: rc.failsafe,
             throttle_not_low: rc.throttle > 0.08,
             emergency_killed,
         };
         if flags.all_ok() {
-            Ok(SafetyOutputStage { _state: PhantomData })
+            Ok(SafetyOutputStage {
+                _state: PhantomData,
+            })
         } else {
             Err((self, flags))
         }
@@ -187,28 +207,65 @@ impl SafetyOutputStage<Disarmed> {
         params: &CoreParams,
         checks: &PreArmChecks,
     ) -> Result<SafetyOutputStage<Armed>, (Self, PreArmFailure)> {
-        let enabled = |bit: u32| checks.arming_check != 0 &&
-            (checks.arming_check & prearm_bits::ALL != 0 || checks.arming_check & bit != 0);
+        let enabled = |bit: u32| {
+            checks.arming_check != 0
+                && (checks.arming_check & prearm_bits::ALL != 0 || checks.arming_check & bit != 0)
+        };
         let fail = |s| Err((self, PreArmFailure(s)));
-        if enabled(prearm_bits::SAFETY) && !checks.safety_switch_disengaged { return fail("PreArm: safety switch engaged"); }
-        if checks.emergency_stop { return fail("PreArm: emergency stop active"); }
+        if enabled(prearm_bits::SAFETY) && !checks.safety_switch_disengaged {
+            return fail("PreArm: safety switch engaged");
+        }
+        if checks.emergency_stop {
+            return fail("PreArm: emergency stop active");
+        }
         if enabled(prearm_bits::INS) {
-            if !checks.gyro_calibrated || !checks.accel_calibrated || !checks.imu_healthy || !checks.imu_agreeing || !state.attitude_healthy { return fail("PreArm: IMU calibration or health failure"); }
+            if !checks.gyro_calibrated
+                || !checks.accel_calibrated
+                || !checks.imu_healthy
+                || !checks.imu_agreeing
+                || !state.attitude_healthy
+            {
+                return fail("PreArm: IMU calibration or health failure");
+            }
             let rpy = state.att_b2n.to_euler();
             let max_tilt = 20.0_f32.to_radians();
-            if rpy.roll.abs() > max_tilt || rpy.pitch.abs() > max_tilt { return fail("PreArm: vehicle leaning"); }
+            if rpy.roll.abs() > max_tilt || rpy.pitch.abs() > max_tilt {
+                return fail("PreArm: vehicle leaning");
+            }
         }
-        if enabled(prearm_bits::BARO) && !checks.baro_healthy { return fail("PreArm: barometer unhealthy"); }
-        if enabled(prearm_bits::COMPASS) && params.compass_enable && !checks.compass_healthy { return fail("PreArm: compass unhealthy"); }
-        if enabled(prearm_bits::VOLTAGE) && !(4.3..=5.5).contains(&checks.board_5v) { return fail("PreArm: board 5V rail out of range"); }
-        if enabled(prearm_bits::VOLTAGE) && params.batt_monitor != 0 && (!battery.healthy || battery.voltage_v < params.batt_arm_volt.max(params.batt_low_volt)) { return fail("PreArm: battery unhealthy or voltage low"); }
+        if enabled(prearm_bits::BARO) && !checks.baro_healthy {
+            return fail("PreArm: barometer unhealthy");
+        }
+        if enabled(prearm_bits::COMPASS) && params.compass_enable && !checks.compass_healthy {
+            return fail("PreArm: compass unhealthy");
+        }
+        if enabled(prearm_bits::VOLTAGE) && !(4.3..=5.5).contains(&checks.board_5v) {
+            return fail("PreArm: board 5V rail out of range");
+        }
+        if enabled(prearm_bits::VOLTAGE)
+            && params.batt_monitor != 0
+            && (!battery.healthy
+                || battery.voltage_v < params.batt_arm_volt.max(params.batt_low_volt))
+        {
+            return fail("PreArm: battery unhealthy or voltage low");
+        }
         if enabled(prearm_bits::RC) {
-            if !checks.rc_present || rc.failsafe { return fail("PreArm: RC not found"); }
-            if rc.throttle >= 0.08 { return fail("PreArm: Throttle not low"); }
-            if !checks.rc_calibrated { return fail("PreArm: RC not calibrated"); }
+            if !checks.rc_present || rc.failsafe {
+                return fail("PreArm: RC not found");
+            }
+            if rc.throttle >= 0.08 {
+                return fail("PreArm: Throttle not low");
+            }
+            if !checks.rc_calibrated {
+                return fail("PreArm: RC not calibrated");
+            }
         }
-        if checks.position_required && !state.position_healthy { return fail("PreArm: position estimate unhealthy"); }
-        Ok(SafetyOutputStage { _state: PhantomData })
+        if checks.position_required && !state.position_healthy {
+            return fail("PreArm: position estimate unhealthy");
+        }
+        Ok(SafetyOutputStage {
+            _state: PhantomData,
+        })
     }
 }
 
@@ -242,7 +299,9 @@ impl SafetyOutputStage<Armed> {
     }
 
     pub fn disarm(self) -> SafetyOutputStage<Disarmed> {
-        SafetyOutputStage { _state: PhantomData }
+        SafetyOutputStage {
+            _state: PhantomData,
+        }
     }
 }
 
@@ -299,11 +358,7 @@ impl FailsafeArbiter {
     }
 
     /// 使用 ArduPilot 风格的多来源、带去抖和恢复滞回的失控仲裁。
-    pub fn evaluate_extended(
-        &mut self,
-        dt_s: f32,
-        input: FailsafeInputs,
-    ) -> FailsafeDecision {
+    pub fn evaluate_extended(&mut self, dt_s: f32, input: FailsafeInputs) -> FailsafeDecision {
         let decision = self.advanced.evaluate(dt_s, input);
         self.active_action = Some(decision.action);
         decision
@@ -333,7 +388,9 @@ mod tests {
         };
         let params = CoreParams::default();
 
-        let err = stage.try_arm(&state, &battery, &rc, &params, false).unwrap_err();
+        let err = stage
+            .try_arm(&state, &battery, &rc, &params, false)
+            .unwrap_err();
         assert!(err.1.battery_too_low);
         assert!(err.1.throttle_not_low);
         assert!(!err.1.attitude_unhealthy);
@@ -372,26 +429,65 @@ mod tests {
 
     #[test]
     fn checked_prearm_rejects_lean_and_unhealthy_battery() {
-        let state = VehicleState { attitude_healthy: true, att_b2n: Quat::from_euler(EulerRpy { roll: 25.0_f32.to_radians(), pitch: 0.0, yaw: 0.0 }), ..Default::default() };
-        let battery = BatteryStatus { voltage_v: 24.0, healthy: true, ..Default::default() };
+        let state = VehicleState {
+            attitude_healthy: true,
+            att_b2n: Quat::from_euler(EulerRpy {
+                roll: 25.0_f32.to_radians(),
+                pitch: 0.0,
+                yaw: 0.0,
+            }),
+            ..Default::default()
+        };
+        let battery = BatteryStatus {
+            voltage_v: 24.0,
+            healthy: true,
+            ..Default::default()
+        };
         let rc = RcInput::default();
         let params = CoreParams::default();
         let checks = PreArmChecks::default();
-        let err = SafetyOutputStage::new_disarmed().try_arm_checked(&state, &battery, &rc, &params, &checks).unwrap_err();
+        let err = SafetyOutputStage::new_disarmed()
+            .try_arm_checked(&state, &battery, &rc, &params, &checks)
+            .unwrap_err();
         assert_eq!(err.1.reason(), "PreArm: vehicle leaning");
 
-        let level = VehicleState { attitude_healthy: true, ..Default::default() };
-        let bad_battery = BatteryStatus { voltage_v: 24.0, healthy: false, ..Default::default() };
-        let err = SafetyOutputStage::new_disarmed().try_arm_checked(&level, &bad_battery, &rc, &params, &checks).unwrap_err();
+        let level = VehicleState {
+            attitude_healthy: true,
+            ..Default::default()
+        };
+        let bad_battery = BatteryStatus {
+            voltage_v: 24.0,
+            healthy: false,
+            ..Default::default()
+        };
+        let err = SafetyOutputStage::new_disarmed()
+            .try_arm_checked(&level, &bad_battery, &rc, &params, &checks)
+            .unwrap_err();
         assert_eq!(err.1.reason(), "PreArm: battery unhealthy or voltage low");
     }
 
     #[test]
     fn checked_prearm_arming_check_zero_allows_bench_battery_bypass() {
-        let state = VehicleState { attitude_healthy: true, ..Default::default() };
-        let battery = BatteryStatus { voltage_v: 0.0, healthy: false, ..Default::default() };
-        let rc = RcInput { throttle: 0.5, failsafe: true, ..Default::default() };
-        let checks = PreArmChecks { arming_check: 0, ..PreArmChecks::default() };
-        assert!(SafetyOutputStage::new_disarmed().try_arm_checked(&state, &battery, &rc, &CoreParams::default(), &checks).is_ok());
+        let state = VehicleState {
+            attitude_healthy: true,
+            ..Default::default()
+        };
+        let battery = BatteryStatus {
+            voltage_v: 0.0,
+            healthy: false,
+            ..Default::default()
+        };
+        let rc = RcInput {
+            throttle: 0.5,
+            failsafe: true,
+            ..Default::default()
+        };
+        let checks = PreArmChecks {
+            arming_check: 0,
+            ..PreArmChecks::default()
+        };
+        assert!(SafetyOutputStage::new_disarmed()
+            .try_arm_checked(&state, &battery, &rc, &CoreParams::default(), &checks)
+            .is_ok());
     }
 }
