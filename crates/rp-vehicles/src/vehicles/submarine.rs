@@ -27,6 +27,8 @@ pub(super) const fn to_custom_mode(mode: FlightMode) -> u32 {
         FlightMode::Guided => 4,
         FlightMode::Manual => 19,
         FlightMode::GuidedNoGps => 4,
+        FlightMode::Circle => 7,
+        FlightMode::PosHold => 16,
         _ => 0,
     }
 }
@@ -39,6 +41,8 @@ pub(super) const fn from_custom_mode(custom_mode: u32) -> Option<FlightMode> {
         3 => Some(FlightMode::Auto),
         4 => Some(FlightMode::Guided),
         19 => Some(FlightMode::Manual),
+        7 => Some(FlightMode::Circle),
+        16 => Some(FlightMode::PosHold),
         _ => None,
     }
 }

@@ -413,3 +413,5 @@ pub fn decode_mavlink_v2_command(frame: &[u8]) -> Option<InboundMavCommand> {
 
 #[cfg(test)]
 mod tests;
+
+pub mod mavlink_signing;

@@ -61,3 +61,5 @@ mod tests {
         assert_eq!(&f.data[0..4], &15_500i32.to_be_bytes());
     }
 }
+
+pub mod serial_mgr;

@@ -22,6 +22,7 @@ pub(super) const fn to_custom_mode(mode: FlightMode) -> u32 {
     match mode {
         FlightMode::Manual => 0,
         FlightMode::Auto => 10,
+        FlightMode::PosHold => 16,
         _ => 0,
     }
 }
@@ -30,6 +31,7 @@ pub(super) const fn from_custom_mode(custom_mode: u32) -> Option<FlightMode> {
     match custom_mode {
         0 => Some(FlightMode::Manual),
         10 => Some(FlightMode::Auto),
+        16 => Some(FlightMode::PosHold),
         _ => None,
     }
 }

@@ -59,7 +59,7 @@ const COPTER: &[(u32, FlightMode)] = &[
     (5, M::Loiter),
     (6, M::Rtl),
     (7, M::Circle),
-    (8, M::Drift),
+    (11, M::Drift),
     (9, M::Land),
     (13, M::Sport),
     (15, M::AutoTune),
@@ -83,6 +83,7 @@ const PLANE: &[(u32, FlightMode)] = &[
     (3, M::Drift),
     (4, M::Acro),
     (5, M::Fbwa),
+    (6, M::AltHold),
     (7, M::Cruise),
     (8, M::AutoTune),
     (10, M::Auto),
@@ -102,8 +103,6 @@ const PLANE: &[(u32, FlightMode)] = &[
 /// 只有正向映射、反向会落到别的模式上的项
 const PLANE_ALIASES: &[(u32, FlightMode)] = &[
     (4, M::Sport),
-    (6, M::Throw),
-    (6, M::Follow),
     (10, M::ZigZag),
     (10, M::SystemId),
     (11, M::SmartRtl),
@@ -115,12 +114,13 @@ const PLANE_ALIASES: &[(u32, FlightMode)] = &[
 const ROVER: &[(u32, FlightMode)] = &[
     (0, M::Manual),
     (1, M::Acro),
+    (5, M::Loiter),
     (6, M::Follow),
     (10, M::Auto),
     (11, M::Rtl),
     (15, M::Guided),
     (17, M::Brake),
-    (21, M::SmartRtl),
+    (12, M::SmartRtl),
 ];
 
 const SUB: &[(u32, FlightMode)] = &[
@@ -129,10 +129,12 @@ const SUB: &[(u32, FlightMode)] = &[
     (2, M::AltHold),
     (3, M::Auto),
     (4, M::Guided),
+    (7, M::Circle),
+    (16, M::PosHold),
     (19, M::Manual),
 ];
 
-const TRACKER: &[(u32, FlightMode)] = &[(0, M::Manual), (10, M::Auto)];
+const TRACKER: &[(u32, FlightMode)] = &[(0, M::Manual), (10, M::Auto), (16, M::PosHold)];
 
 fn assert_table(
     class: VehicleClass,
