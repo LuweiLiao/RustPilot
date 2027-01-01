@@ -154,7 +154,13 @@ impl V2Journal {
         let mut magic = [0u8; 4];
         s.read(self.bank_a_offset, &mut magic)
             .map_err(JournalError::Storage)?;
-        if magic != super::SLOT_MAGIC {
+        let mut found = magic == super::SLOT_MAGIC;
+        if !found {
+            s.read(self.bank_b_offset, &mut magic)
+                .map_err(JournalError::Storage)?;
+            found = magic == super::SLOT_MAGIC;
+        }
+        if !found {
             return Ok(false);
         }
         let legacy =
@@ -202,6 +208,11 @@ impl V2Journal {
             let target = 1 - b;
             let newseq = seq.wrapping_add(1);
             self.compact_into(s, target, newseq, b)?;
+            let compacted = self.active(s)?.ok_or(JournalError::NoValidSlot)?;
+            let capacity = self.bank_size.saturating_sub(V2_HEADER_LEN) / V2_RECORD_LEN;
+            if compacted.record_count >= capacity {
+                return Err(JournalError::SlotTooSmall);
+            }
             return self.append(s, key_hash, value_bits, flags, group_id);
         }
         let mut r = [0u8; 16];
@@ -219,6 +230,16 @@ impl V2Journal {
             record_count: count + 1,
         })
     }
+    fn invalidate_header<S: ByteStorage>(
+        &self,
+        s: &mut S,
+        bank: u8,
+    ) -> Result<(), JournalError<S::Error>> {
+        // Clearing the magic first makes the destination unselectable during a power cut.
+        s.write(self.offset(bank), &[0u8; 4])
+            .map_err(JournalError::Storage)
+    }
+
     fn compact_into<S: ByteStorage>(
         &self,
         s: &mut S,
@@ -226,18 +247,62 @@ impl V2Journal {
         seq: u32,
         source: u8,
     ) -> Result<(), JournalError<S::Error>> {
-        let mut pos = 0;
-        let mut r = [0u8; 16];
         let src_count = self.scan_count(s, source)?;
-        while pos < src_count {
-            s.read(self.offset(source) + 16 + pos * 16, &mut r)
-                .map_err(JournalError::Storage)?;
-            s.write(self.offset(target) + 16 + pos * 16, &r)
-                .map_err(JournalError::Storage)?;
-            pos += 1;
+        self.invalidate_header(s, target)?;
+        let blank = [0u8; V2_RECORD_LEN];
+        let capacity = self.bank_size.saturating_sub(V2_HEADER_LEN) / V2_RECORD_LEN;
+        let mut cleared = 0usize;
+        while cleared < capacity {
+            s.write(
+                self.offset(target) + V2_HEADER_LEN + cleared * V2_RECORD_LEN,
+                &blank,
+            )
+            .map_err(JournalError::Storage)?;
+            cleared += 1;
         }
-        self.write_header(s, target, seq, 0)?;
-        Ok(())
+        let mut out_count = 0usize;
+        let mut i = 0usize;
+        let mut current = [0u8; V2_RECORD_LEN];
+        let mut newer = [0u8; V2_RECORD_LEN];
+        while i < src_count {
+            s.read(
+                self.offset(source) + V2_HEADER_LEN + i * V2_RECORD_LEN,
+                &mut current,
+            )
+            .map_err(JournalError::Storage)?;
+            let key = u32::from_le_bytes([current[0], current[1], current[2], current[3]]);
+            // Keep only the newest record for each key. This bounds the compacted bank
+            // and makes repeated updates converge instead of recursing forever.
+            let mut latest = true;
+            let mut j = i + 1;
+            while j < src_count {
+                s.read(
+                    self.offset(source) + V2_HEADER_LEN + j * V2_RECORD_LEN,
+                    &mut newer,
+                )
+                .map_err(JournalError::Storage)?;
+                if u32::from_le_bytes([newer[0], newer[1], newer[2], newer[3]]) == key {
+                    latest = false;
+                    break;
+                }
+                j += 1;
+            }
+            let flags = u16::from_le_bytes([current[8], current[9]]);
+            if latest && flags & V2_TOMBSTONE == 0 && flags & V2_VALID != 0 {
+                if V2_HEADER_LEN + (out_count + 1) * V2_RECORD_LEN > self.bank_size {
+                    return Err(JournalError::SlotTooSmall);
+                }
+                s.write(
+                    self.offset(target) + V2_HEADER_LEN + out_count * V2_RECORD_LEN,
+                    &current,
+                )
+                .map_err(JournalError::Storage)?;
+                out_count += 1;
+            }
+            i += 1;
+        }
+        // The header is the commit point. Until this write verifies, source remains active.
+        self.write_header(s, target, seq, 0)
     }
     pub fn for_each<S: ByteStorage, F: FnMut(V2Record)>(
         &self,
@@ -288,5 +353,27 @@ mod tests {
         let mut n = 0;
         j.for_each(&mut m, |_| n += 1).unwrap();
         assert_eq!(n, 1);
+    }
+    #[test]
+    fn compaction_deduplicates_and_drops_tombstones() {
+        let mut m = M([0xff; 128]);
+        let j = V2Journal::new(0, 64, 64);
+        j.append(&mut m, 1, 10, V2_VALID, 0).unwrap();
+        j.append(&mut m, 2, 20, V2_VALID, 0).unwrap();
+        j.append(&mut m, 1, 30, V2_VALID, 0).unwrap();
+        j.append(&mut m, 2, 0, V2_TOMBSTONE, 0).unwrap();
+        j.append(&mut m, 3, 40, V2_VALID, 0).unwrap();
+        let mut seen = [(0u32, 0u32); 3];
+        let mut n = 0;
+        j.for_each(&mut m, |r| {
+            if n < seen.len() {
+                seen[n] = (r.key_hash, r.value_bits);
+            }
+            n += 1;
+        })
+        .unwrap();
+        assert_eq!(n, 2);
+        assert!(seen[..n].contains(&(1, 30)));
+        assert!(seen[..n].contains(&(3, 40)));
     }
 }
