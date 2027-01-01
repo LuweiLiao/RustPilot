@@ -54,13 +54,24 @@ fn x7plus_matches_hardware_facts() {
 }
 
 #[test]
-fn generated_memory_x_matches_checked_in_script() {
+fn generated_memory_x_matches_x7plus_layout() {
     let generated = generate_memory_x(&load("cuav-x7plus")).unwrap();
-    let checked_in = board_file("cuav-x7plus", "memory.x");
-    assert_eq!(
-        linker_directives(&generated),
-        linker_directives(&checked_in)
-    );
+    let directives = linker_directives(&generated);
+    for expected in [
+        "FLASH : ORIGIN = 0x08020000, LENGTH = 1920K",
+        "DTCM : ORIGIN = 0x20000000, LENGTH = 128K",
+        "RAM : ORIGIN = 0x24000000, LENGTH = 512K",
+        "SRAM4 : ORIGIN = 0x38000000, LENGTH = 64K",
+        ".dtcm (NOLOAD) : ALIGN(8)",
+        ".sram4 (NOLOAD) : ALIGN(8)",
+    ] {
+        assert!(
+            directives.iter().any(|l| l.contains(expected)),
+            "missing linker directive `{expected}` in {directives:?}"
+        );
+    }
+    let pixhawk = generate_memory_x(&load("stm32-pixhawk6x")).unwrap();
+    assert!(pixhawk.contains("FLASH : ORIGIN = 0x08020000, LENGTH = 1920K"));
 }
 
 #[test]

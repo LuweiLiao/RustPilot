@@ -881,7 +881,6 @@ dependencies = [
  "embassy-time",
  "heapless 0.8.0",
  "rp-bus",
- "rp-drivers",
  "rp-logger",
  "rp-pal",
  "rp-params",

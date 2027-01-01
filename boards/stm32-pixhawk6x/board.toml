@@ -6,7 +6,7 @@ name = "stm32-pixhawk6x"
 display_name = "Pixhawk-6X"
 arch = "stm32h753"
 topology = "single-core"
-board_id = 1053
+board_id = 53
 hse_hz = 16_000_000
 
 [flash]
