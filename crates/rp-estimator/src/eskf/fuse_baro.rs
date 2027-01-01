@@ -2,6 +2,7 @@
 
 use rp_math::clamp_f32;
 
+use super::delay_buffer::DelayedStateSnapshot;
 use super::{EskfCore, FusionStatus, IDX_POS, IDX_VEL, STATE_DIM};
 
 impl EskfCore {
@@ -9,6 +10,26 @@ impl EskfCore {
     ///
     /// 自动通过交叉协方差同步更新垂直位置 `p_z`、垂直速度 `v_z` 与加计 Z 轴零偏 `ba_z`。
     pub fn fuse_baro(&mut self, alt_m: f32, r_var: f32) -> FusionStatus {
+        let reference = self.current_snapshot();
+        self.fuse_baro_with_reference(&reference, alt_m, r_var)
+    }
+
+    /// 以参考名义状态 `reference`（当前或观测时刻插值）计算新息的气压融合内核
+    pub(super) fn fuse_baro_with_reference(
+        &mut self,
+        reference: &DelayedStateSnapshot,
+        alt_m: f32,
+        r_var: f32,
+    ) -> FusionStatus {
+        let before = self.current_snapshot();
+        let status = self.fuse_baro_inner(reference.pos_ned.z(), alt_m, r_var);
+        if status.is_accepted() {
+            self.commit_history_correction(&before);
+        }
+        status
+    }
+
+    fn fuse_baro_inner(&mut self, ref_pos_z: f32, alt_m: f32, r_var: f32) -> FusionStatus {
         if !alt_m.is_finite() || !r_var.is_finite() || r_var <= 1e-6 {
             self.stats.baro_rejected = self.stats.baro_rejected.saturating_add(1);
             return FusionStatus::RejectedInvalid;
@@ -19,12 +40,12 @@ impl EskfCore {
 
         // 若 GNSS 正在活跃融合，慢速跟踪气压与 GNSS 的零点漂移，避免两者拉锯
         if self.gnss_active && self.baro_initialized {
-            let target_offset = alt_m - (-self.pos_ned.z());
+            let target_offset = alt_m - (-ref_pos_z);
             let alpha = clamp_f32(0.02 / self.config.baro_bias_tau_s.max(1.0), 0.0005, 0.05);
             self.baro_alt_offset_m += alpha * (target_offset - self.baro_alt_offset_m);
         }
 
-        let predicted_alt = -self.pos_ned.z() + self.baro_alt_offset_m;
+        let predicted_alt = -ref_pos_z + self.baro_alt_offset_m;
         let y = alt_m - predicted_alt;
         let gate_sq = self.config.baro_gate_sigma * self.config.baro_gate_sigma;
 
@@ -56,7 +77,7 @@ impl EskfCore {
 
                 // 连续一致新息超过阈值时，适度膨胀垂直位置/速度协方差以平滑重锁定
                 if self.baro_reject_streak >= self.config.max_consecutive_baro_rejects {
-                    let dz = alt_m - (-self.pos_ned.z() + self.baro_alt_offset_m);
+                    let dz = alt_m - (-ref_pos_z + self.baro_alt_offset_m);
                     let inflate = (dz * dz).clamp(25.0, 2500.0);
                     let pz_idx = (IDX_POS + 2) * STATE_DIM + (IDX_POS + 2);
                     let vz_idx = (IDX_VEL + 2) * STATE_DIM + (IDX_VEL + 2);

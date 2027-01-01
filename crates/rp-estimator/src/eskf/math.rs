@@ -3,7 +3,7 @@
 use rp_math::Quat;
 
 #[inline]
-pub(super) fn quat_to_dcm<From, To>(q: &Quat<From, To>) -> [[f32; 3]; 3] {
+pub(crate) fn quat_to_dcm<From, To>(q: &Quat<From, To>) -> [[f32; 3]; 3] {
     let [w, x, y, z] = q.wxyz;
     let xx = x * x;
     let yy = y * y;
@@ -23,12 +23,12 @@ pub(super) fn quat_to_dcm<From, To>(q: &Quat<From, To>) -> [[f32; 3]; 3] {
 }
 
 #[inline(always)]
-pub(super) fn skew3(v: [f32; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn skew3(v: [f32; 3]) -> [[f32; 3]; 3] {
     [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
 }
 
 #[inline(always)]
-pub(super) fn mat3_mul_vec3(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn mat3_mul_vec3(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
@@ -37,7 +37,7 @@ pub(super) fn mat3_mul_vec3(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-pub(super) fn mat3_mul(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn mat3_mul(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let mut c = [[0.0f32; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -49,7 +49,7 @@ pub(super) fn mat3_mul(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
 
 /// 罗德里格斯公式：SO(3) 指数映射 $\exp([\boldsymbol{\phi}]_\times)$
 #[inline]
-pub(super) fn exp_so3(phi: [f32; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn exp_so3(phi: [f32; 3]) -> [[f32; 3]; 3] {
     let theta_sq = phi[0] * phi[0] + phi[1] * phi[1] + phi[2] * phi[2];
     let k = skew3(phi);
     let k2 = mat3_mul(&k, &k);

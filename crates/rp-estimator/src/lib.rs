@@ -5,13 +5,20 @@
 //!
 //! - [`ImuFrontend`] 与 [`ComplementaryEstimator`]：向后兼容的轻量化前端滤波与互补姿态估计器；
 //! - [`voter::MultiImuVoter`]：三冗余 IMU 故障检测、TMR 投票隔离与无扰切换；
-//! - [`eskf::EskfCore`]：纯 `no_std` 零堆分配 15 态误差状态卡尔曼滤波器（含延迟观测环与 Joseph 稳定更新）。
+//! - [`eskf::EskfCore`]：纯 `no_std` 零堆分配 15 态误差状态卡尔曼滤波器（含时间对齐延迟融合、输出预测器与 Joseph 稳定更新）；
+//! - [`eskf3::Eskf3Core`]：24 态全耦合 EKF3（风速、地磁、机体磁场、地形与空速/测距/光流融合）；
+//! - [`multi_lane`]：每 IMU 一条通道的多通道估计器与带滞回的主通道选择。
+
+#[cfg(test)]
+extern crate std;
 
 pub mod calibration;
 pub mod eskf;
 pub mod eskf3;
-pub mod lane_manager;
+pub mod multi_lane;
 pub mod rangefinder;
+#[cfg(test)]
+pub(crate) mod test_sim;
 pub mod voter;
 pub mod wheel_encoder;
 
@@ -22,10 +29,18 @@ pub use calibration::{
 };
 pub use eskf::{
     DelayBuffer, DelayedStateSnapshot, EskfConfig, EskfCore, EskfFusionStats, FusionStatus,
-    STATE_DIM,
+    OutputPredictor, StateCorrection, STATE_DIM,
 };
-pub use eskf3::{Ekf3ExtendedState, Eskf3Core, MultiLaneEskf3, EKF3_COV_LEN, EKF3_STATE_DIM};
-pub use lane_manager::MultiLaneEskf;
+pub use eskf3::{
+    Ekf3AuxStats, Ekf3ExtConfig, Ekf3ExtendedState, Eskf3Core, MultiLaneEskf3, EKF3_COV_LEN,
+    EKF3_STATE_DIM,
+};
+pub use multi_lane::{LaneResetEvent, LaneScore, LaneSwitchConfig, MultiLaneEskf};
+
+/// 旧模块路径兼容（`rp_estimator::lane_manager::MultiLaneEskf`）
+pub mod lane_manager {
+    pub use crate::multi_lane::MultiLaneEskf;
+}
 pub use rangefinder::{RangefinderFilter, RangefinderMeasurement, RangefinderOutput};
 pub use voter::{ImuSlotHealth, MultiImuVoter, VoterConfig, VoterMode, VoterOutput, MAX_IMUS};
 pub use wheel_encoder::{WheelEncoderFilter, WheelEncoderMeasurement, WheelEncoderOutput};
