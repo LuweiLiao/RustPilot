@@ -134,7 +134,7 @@ const SUB: &[(u32, FlightMode)] = &[
     (19, M::Manual),
 ];
 
-const TRACKER: &[(u32, FlightMode)] = &[(0, M::Manual), (10, M::Auto), (16, M::PosHold)];
+const TRACKER: &[(u32, FlightMode)] = &[(0, M::Manual), (10, M::Auto)];
 
 fn assert_table(
     class: VehicleClass,

@@ -27,15 +27,13 @@ pub enum VerifyResult {
 #[derive(Debug)]
 pub struct MavlinkSigner<const MAX_LINKS: usize = 8> {
     pub config: MavlinkSigningConfig,
-    last_ts: [u64; MAX_LINKS],
-    seen: [bool; MAX_LINKS],
+    links: [(u8, u64, bool); MAX_LINKS],
 }
 impl<const N: usize> MavlinkSigner<N> {
     pub const fn new(config: MavlinkSigningConfig) -> Self {
         Self {
             config,
-            last_ts: [0; N],
-            seen: [false; N],
+            links: [(0, 0, false); N],
         }
     }
     pub fn sign_v2_frame(
@@ -79,10 +77,12 @@ impl<const N: usize> MavlinkSigner<N> {
         }
         let len = frame[1] as usize;
         let signed = frame[2] & 1 != 0;
-        let critical = is_critical(frame);
         if !signed {
-            if !self.config.enabled
-                || matches!(self.config.accept_unsigned_policy, UnsignedPolicy::AllowAll)
+            if frame.len() != 12 + len {
+                return VerifyResult::InvalidLength;
+            }
+            let critical = is_critical(frame);
+            if matches!(self.config.accept_unsigned_policy, UnsignedPolicy::AllowAll)
                 || (matches!(
                     self.config.accept_unsigned_policy,
                     UnsignedPolicy::AllowNonCritical
@@ -96,19 +96,13 @@ impl<const N: usize> MavlinkSigner<N> {
             return VerifyResult::InvalidLength;
         }
         let base = 12 + len;
-        let link = frame[base] as usize;
-        if link >= N {
-            return VerifyResult::InvalidSignature;
-        }
+        let link_id = frame[base];
         let mut ts = 0u64;
         for i in 0..6 {
             ts |= (frame[base + 1 + i] as u64) << (8 * i);
         }
-        if ts > now || now - ts > 6_000_000 {
+        if ts.abs_diff(now) > 6_000_000 {
             return VerifyResult::TimestampSkew;
-        }
-        if self.seen[link] && ts <= self.last_ts[link] {
-            return VerifyResult::Replay;
         }
         let mut h = Sha256::new();
         h.update(&self.config.secret_key);
@@ -122,8 +116,29 @@ impl<const N: usize> MavlinkSigner<N> {
         if diff != 0 {
             return VerifyResult::InvalidSignature;
         }
-        self.last_ts[link] = ts;
-        self.seen[link] = true;
+        if let Some(slot) = self
+            .links
+            .iter()
+            .position(|&(id, _, seen)| seen && id == link_id)
+        {
+            if ts <= self.links[slot].1 {
+                return VerifyResult::Replay;
+            }
+            self.links[slot] = (link_id, ts, true);
+            return VerifyResult::Valid;
+        }
+        if let Some(slot) = self.links.iter().position(|&(_, _, seen)| !seen) {
+            self.links[slot] = (link_id, ts, true);
+        } else if let Some((slot, _)) = self
+            .links
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.1)
+        {
+            self.links[slot] = (link_id, ts, true);
+        } else {
+            return VerifyResult::InvalidSignature;
+        }
         VerifyResult::Valid
     }
 }
@@ -146,11 +161,10 @@ fn is_critical(f: &[u8]) -> bool {
         return true;
     }
     let id = (f[7] as u32) | ((f[8] as u32) << 8) | ((f[9] as u32) << 16);
-    match id {
-        23 | 39..=43 | 44 | 45 | 46 | 47 | 76 | 11 => true,
-        75 => f.len() >= 14 && matches!(u16::from_le_bytes([f[10], f[11]]), 400 | 246 | 176),
-        _ => false,
-    }
+    matches!(
+        id,
+        11 | 23 | 39..=47 | 70 | 73 | 75 | 76 | 82 | 84 | 86 | 110
+    )
 }
 #[cfg(test)]
 mod tests;

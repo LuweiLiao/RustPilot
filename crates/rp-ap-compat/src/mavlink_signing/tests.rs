@@ -73,11 +73,66 @@ fn tamper_and_unsigned_policy() {
     let n = s.sign_v2_frame(&mut f, 1, 0, 0, 10).unwrap();
     f[12] ^= 1;
     assert_eq!(s.verify_frame(&f[..n], 10), VerifyResult::InvalidSignature);
-    let mut u = [0u8; 13];
+    let mut u = [0u8; 12];
     u[0] = 0xfd;
-    u[1] = 3;
+    u[1] = 0;
     u[7] = 75;
     u[10] = 0x90;
     u[11] = 1;
     assert_eq!(s.verify_frame(&u, 10), VerifyResult::UnsignedRejected);
+}
+
+fn config(key: [u8; 32], policy: UnsignedPolicy) -> MavlinkSigningConfig {
+    MavlinkSigningConfig {
+        enabled: true,
+        secret_key: key,
+        accept_unsigned_policy: policy,
+    }
+}
+fn signed_frame(key: [u8; 32], link: u8, ts: u64, msg_id: u8) -> ([u8; 64], usize) {
+    let mut s = MavlinkSigner::<1>::new(config(key, UnsignedPolicy::RejectAll));
+    let mut f = [0u8; 64];
+    f[0] = 0xfd;
+    f[1] = 0;
+    f[7] = msg_id;
+    let n = s.sign_v2_frame(&mut f, 0, 0, link, ts).unwrap();
+    (f, n)
+}
+#[test]
+fn arbitrary_link_id_and_symmetric_clock_skew() {
+    let key = [3u8; 32];
+    let (f, n) = signed_frame(key, 200, 1_000_500, 0);
+    let mut s = MavlinkSigner::<1>::new(config(key, UnsignedPolicy::RejectAll));
+    assert_eq!(s.verify_frame(&f[..n], 1_000_000), VerifyResult::Valid);
+    let (future, n2) = signed_frame(key, 201, 7_000_500, 0);
+    assert_eq!(
+        s.verify_frame(&future[..n2], 0),
+        VerifyResult::TimestampSkew
+    );
+}
+#[test]
+fn wrong_key_does_not_consume_timestamp() {
+    let key = [4u8; 32];
+    let (f, n) = signed_frame(key, 200, 500, 0);
+    let mut wrong = MavlinkSigner::<1>::new(config([5u8; 32], UnsignedPolicy::RejectAll));
+    assert_eq!(
+        wrong.verify_frame(&f[..n], 500),
+        VerifyResult::InvalidSignature
+    );
+    let mut right = MavlinkSigner::<1>::new(config(key, UnsignedPolicy::RejectAll));
+    assert_eq!(right.verify_frame(&f[..n], 500), VerifyResult::Valid);
+}
+#[test]
+fn unsigned_policy_critical_control_messages() {
+    let key = [6u8; 32];
+    let mut s = MavlinkSigner::<2>::new(config(key, UnsignedPolicy::AllowNonCritical));
+    let mut heartbeat = [0u8; 12];
+    heartbeat[0] = 0xfd;
+    assert_eq!(s.verify_frame(&heartbeat, 0), VerifyResult::UnsignedAllowed);
+    for id in [75u8, 70u8] {
+        let mut frame = [0u8; 12];
+        frame[0] = 0xfd;
+        frame[7] = id;
+        assert_eq!(s.verify_frame(&frame, 0), VerifyResult::UnsignedRejected);
+    }
 }
