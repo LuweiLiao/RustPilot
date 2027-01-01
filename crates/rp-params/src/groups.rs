@@ -79,7 +79,7 @@ impl ParamGroupId {
             Self::Ahrs
         } else if eq(group, "EK3") {
             Self::Ek3
-        } else if eq(group, "RC") {
+        } else if starts_with_bytes(group, b"RC") {
             Self::Rc
         } else if eq(group, "GPS") {
             Self::Gps
@@ -99,7 +99,7 @@ impl ParamGroupId {
             Self::SysId
         } else if eq(group, "BRD") || eq(group, "BOARD") {
             Self::Board
-        } else if eq(group, "SERVO") {
+        } else if starts_with_bytes(group, b"SERVO") {
             Self::Servo
         } else if eq(group, "SERIAL") {
             Self::Serial
@@ -111,6 +111,21 @@ impl ParamGroupId {
         self as usize
     }
 }
+const fn starts_with_bytes(value: &str, prefix: &[u8]) -> bool {
+    let bytes = value.as_bytes();
+    if prefix.len() > bytes.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 const fn eq(a: &str, b: &str) -> bool {
     let x = a.as_bytes();
     let y = b.as_bytes();
@@ -204,5 +219,8 @@ mod tests {
         assert!(g.changed_since(ParamGroupId::Atc, &mut a));
         let mut w = 0;
         assert!(!g.changed_since(ParamGroupId::Wpnav, &mut w));
+        assert_eq!(ParamGroupId::from_group_str("RC1"), ParamGroupId::Rc);
+        assert_eq!(ParamGroupId::from_group_str("RCMAP"), ParamGroupId::Rc);
+        assert_eq!(ParamGroupId::from_group_str("SERVO8"), ParamGroupId::Servo);
     }
 }

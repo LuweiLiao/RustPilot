@@ -154,29 +154,55 @@ impl V2Journal {
         let mut magic = [0u8; 4];
         s.read(self.bank_a_offset, &mut magic)
             .map_err(JournalError::Storage)?;
-        let mut found = magic == super::SLOT_MAGIC;
-        if !found {
+        let (source, found) = if magic == super::SLOT_MAGIC {
+            (0u8, true)
+        } else {
             s.read(self.bank_b_offset, &mut magic)
                 .map_err(JournalError::Storage)?;
-            found = magic == super::SLOT_MAGIC;
-        }
+            (1u8, magic == super::SLOT_MAGIC)
+        };
         if !found {
             return Ok(false);
         }
         let legacy =
             super::ParamStorage::new(self.bank_a_offset, self.bank_b_offset, self.bank_size);
         legacy.load(s, params)?;
+        let target = 1u8 - source;
+        self.invalidate_header(s, target)?;
+        let blank = [0u8; V2_RECORD_LEN];
+        let capacity = self.bank_size.saturating_sub(V2_HEADER_LEN) / V2_RECORD_LEN;
+        let mut slot = 0usize;
+        while slot < capacity {
+            s.write(
+                self.offset(target) + V2_HEADER_LEN + slot * V2_RECORD_LEN,
+                &blank,
+            )
+            .map_err(JournalError::Storage)?;
+            slot += 1;
+        }
+        let mut count = 0usize;
         for idx in 0..crate::CoreParams::param_count() {
             if let Some((meta, value)) = params.get_ap_by_index(idx) {
-                self.append(
-                    s,
-                    fnv1a_32(meta.ap_name),
-                    value.to_bits(),
-                    V2_VALID,
-                    meta.group_id() as u16,
-                )?;
+                if count >= capacity {
+                    return Err(JournalError::SlotTooSmall);
+                }
+                let mut record = [0u8; V2_RECORD_LEN];
+                record[..4].copy_from_slice(&fnv1a_32(meta.ap_name).to_le_bytes());
+                record[4..8].copy_from_slice(&value.to_bits().to_le_bytes());
+                record[8..10].copy_from_slice(&V2_VALID.to_le_bytes());
+                record[10..12].copy_from_slice(&(meta.group_id() as u16).to_le_bytes());
+                let crc = crc32_ieee(&record[..12]);
+                record[12..].copy_from_slice(&crc.to_le_bytes());
+                s.write(
+                    self.offset(target) + V2_HEADER_LEN + count * V2_RECORD_LEN,
+                    &record,
+                )
+                .map_err(JournalError::Storage)?;
+                count += 1;
             }
         }
+        // Commit only after every migrated record is durable. The RPP1 source stays intact.
+        self.write_header(s, target, 1, 0)?;
         Ok(true)
     }
     pub fn append<S: ByteStorage>(
@@ -303,6 +329,29 @@ impl V2Journal {
         }
         // The header is the commit point. Until this write verifies, source remains active.
         self.write_header(s, target, seq, 0)
+    }
+    pub fn load_core_params<S: ByteStorage>(
+        &self,
+        s: &mut S,
+        params: &mut crate::CoreParams,
+    ) -> Result<usize, JournalError<S::Error>> {
+        let mut applied = 0usize;
+        self.for_each(s, |record| {
+            if record.flags & V2_VALID == 0 || record.flags & V2_TOMBSTONE != 0 {
+                return;
+            }
+            for meta in crate::PARAM_TABLE.iter() {
+                if fnv1a_32(meta.ap_name) == record.key_hash
+                    && params
+                        .set_ap_by_name(meta.ap_name, f32::from_bits(record.value_bits))
+                        .is_ok()
+                {
+                    applied += 1;
+                    break;
+                }
+            }
+        })?;
+        Ok(applied)
     }
     pub fn for_each<S: ByteStorage, F: FnMut(V2Record)>(
         &self,
