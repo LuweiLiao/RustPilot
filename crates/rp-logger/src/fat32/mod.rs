@@ -5,6 +5,7 @@
 //! - 支持 8.3 短文件名目录遍历与创建（自动生成 `.` 与 `..` 目录项）
 //! - 支持 ArduPilot 目录结构 `/APM/LOGS/00000001.BIN` 顺序编号与按 512 字节扇区流式追加（自动跨簇分配并刷新目录项 `file_size`）
 //! - 支持多簇文件覆写与读取（例如 `/APM/SCRIPTS/MAIN.WSM`）
+//! - 支持日志目录枚举与任意偏移分块读取（MAVLink 日志下载）
 //! - 内置 [`format_minimal_fat32`]，可在内存虚拟盘或空白 SD 卡上生成标准兼容 FAT32 卷
 //!
 //! 本文件单一职责：门面层，定义共享常量、块设备 trait、`Fat32Error` 与 `Fat32Volume`，并重导出公共 API。
@@ -17,13 +18,17 @@ mod file;
 mod format;
 mod log_seq;
 mod name;
+mod reader;
 mod subdir;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_reader;
 
 pub use file::Fat32FileHandle;
 pub use format::{format_minimal_fat32, format_minimal_fat32_at};
 pub use name::{format_83_name, format_log_filename_83, parse_log_filename_83, FatName83};
+pub use reader::LogFileEntry;
 
 const SECTOR_SIZE: usize = 512;
 const DIR_ENTRY_SIZE: usize = 32;

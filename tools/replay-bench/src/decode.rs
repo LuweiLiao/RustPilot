@@ -139,10 +139,39 @@ fn decode_field(payload: &[u8], offset: usize, fmt: char) -> Option<(FieldValue,
             if rem.len() < 64 {
                 return None;
             }
-            Some((FieldValue::Text(String::new()), 64))
+            let samples = rem[..64]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Some((FieldValue::Array(samples), 64))
         }
         _ => None,
     }
+}
+
+/// 一条记录的 `(列名, 格式字符, 值)`
+pub(crate) type Fields = [(String, char, FieldValue)];
+
+pub(crate) fn find_f64_and_fmt(fields: &Fields, name: &str) -> Option<(f64, char)> {
+    fields
+        .iter()
+        .find(|(c, _, _)| c == name)
+        .and_then(|(_, ch, v)| match *v {
+            FieldValue::U64(x) => Some((x as f64, *ch)),
+            FieldValue::I64(x) => Some((x as f64, *ch)),
+            FieldValue::F64(x) => Some((x, *ch)),
+            _ => None,
+        })
+}
+
+pub(crate) fn find_array<'a>(fields: &'a Fields, name: &str) -> Option<&'a [i16]> {
+    fields
+        .iter()
+        .find(|(c, _, _)| c == name)
+        .and_then(|(_, _, v)| match v {
+            FieldValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        })
 }
 
 pub(crate) fn decode_record_fields(

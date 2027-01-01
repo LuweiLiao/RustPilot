@@ -6,6 +6,7 @@ use crate::decode::{
     decode_record_fields, find_f32, find_f32_and_fmt, find_str, find_u64, trim_nul_ascii,
 };
 use crate::log::{FormatDef, LogEvent, ParsedLog};
+use crate::reader_ext;
 
 /// 解析完整的 ArduPilot DataFlash `.bin` 二进制流
 pub fn parse_dataflash_bin(bytes: &[u8]) -> ParsedLog {
@@ -74,6 +75,7 @@ pub fn parse_dataflash_bin(bytes: &[u8]) -> ParsedLog {
         pos += def.msg_len;
 
         let Some(fields) = decode_record_fields(&def, payload) else {
+            parsed.counts.decode_errors += 1;
             continue;
         };
 
@@ -223,9 +225,10 @@ pub fn parse_dataflash_bin(bytes: &[u8]) -> ParsedLog {
                     });
                 }
             }
-            _ => {}
+            other => reader_ext::parse_extended(&mut parsed, other, time_us, &fields),
         }
     }
 
+    reader_ext::finish(&mut parsed);
     parsed
 }

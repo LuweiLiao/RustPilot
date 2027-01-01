@@ -2,6 +2,7 @@
 
 use rp_estimator::EskfFusionStats;
 
+use crate::eskf3::Eskf3Report;
 use crate::log::ParsedLog;
 use crate::metrics::AccuracyMetrics;
 use crate::RAD2DEG;
@@ -85,4 +86,28 @@ pub(crate) fn print_report(path: &str, log: &ParsedLog, rep: &ReplayReport) {
         println!("No ATT or XKF1 reference records found in log; replay completed without RMSE.");
     }
     println!("================================================================");
+}
+
+pub(crate) fn print_eskf3_report(path: &str, log: &ParsedLog, rep: &Eskf3Report) {
+    let c = &log.counts;
+    println!("File        : {path}");
+    println!(
+        "Records     : IMU={} BARO={} MAG={} GPS={} ATT={} ISBH={} ISBD={} RPKI={} RPKO={}",
+        c.imu, c.baro, c.mag, c.gps, c.att, c.isbh, c.isbd, c.rpki, c.rpko
+    );
+    println!(
+        "Decode      : errors={} skipped={} B unknown_inputs={}",
+        c.decode_errors, c.skipped_bytes, rep.unknown_inputs
+    );
+    let source = if rep.from_rpki {
+        "RPKI"
+    } else {
+        "sensor records"
+    };
+    println!("Replay      : {} steps from {source}", rep.steps);
+    println!(
+        "RPKO check  : {} compared, {} mismatched",
+        rep.outputs_checked, rep.outputs_mismatched
+    );
+    println!("SHA-256     : {}", rep.digest);
 }
