@@ -4,16 +4,17 @@ use core::sync::atomic::Ordering;
 
 use rp_ap_compat::mavlink_ext::MAV_SEVERITY_INFO;
 use rp_bus::{RcInput, TimestampUs};
-use rp_params::{CoreParams, ExtendedParams};
+use rp_flight_core::AuthoritySource;
+use rp_params::{CoreParams, ExtendedParams, ParamGroupId};
 
 #[cfg(not(feature = "renode-sim"))]
 use crate::am32_esc;
 use crate::board_state::*;
 use crate::{periph, power_adc, rt_loop, safety_buzzer, sdlog};
 
-/// 参数变更的统一收尾：通知实时环并排队写 FRAM。
-fn commit_core_params(params: CoreParams) {
-    rt_loop::notify_param_update(params);
+/// 参数变更的统一收尾：递增 `group` 的代号（`None` = 全部分组）、通知实时环并排队写 FRAM。
+fn commit_core_params(params: CoreParams, group: Option<ParamGroupId>) {
+    rt_loop::notify_param_update_group(params, group);
     STORAGE.fram_save.signal(params);
 }
 
@@ -76,7 +77,7 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     fn cpu_load_permille(&self) -> u16 {
-        120
+        rt_loop::p1_cpu_load_permille()
     }
 
     fn free_mem_bytes(&self) -> u32 {
@@ -116,7 +117,8 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
             let idx = p.set_ap_by_name(name, value).ok()?;
             (idx, *p)
         };
-        commit_core_params(params);
+        // 查不到分组的参数按全部分组处理，宁可多重建也不能漏掉。
+        commit_core_params(params, CoreParams::group_for_name(name));
         Some((idx, params))
     }
 
@@ -133,7 +135,7 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
             p.reset_preserving_hw_ids();
             *p
         };
-        commit_core_params(params);
+        commit_core_params(params, None);
     }
 
     async fn save_params_to_nv(&mut self) {
@@ -188,7 +190,7 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     fn request_mode_switch(&mut self, mode: rp_vehicles::FlightMode) {
-        rt_loop::request_mode_switch(mode)
+        rt_loop::request_mode_switch_from(AuthoritySource::GcsCommand, mode)
     }
 
     async fn log_mode_change(&mut self, custom_mode: u8, reason: u8) {
@@ -201,13 +203,15 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
     }
 
     /// 地面站给位置目标即表示进入 Guided（起飞与两种 `SET_POSITION_TARGET_*` 都走这里）。
+    /// P2 以 `GcsCommand` 身份仲裁：飞手摇杆、失效保护、安全开关或急停在场时一律拒绝。
     fn request_guided_target_ned(&mut self, target_ned: [f32; 3]) {
-        rt_loop::request_guided_target_ned(target_ned);
-        rt_loop::request_mode_switch(rp_vehicles::FlightMode::Guided);
+        rt_loop::request_guided_target_ned_from(AuthoritySource::GcsCommand, target_ned);
     }
 
+    /// `SET_ATTITUDE_TARGET` 来自机载计算机：以 `CompanionOffboard`（500 ms 租约）身份仲裁，
+    /// 只能在飞手 / 地面站已选定的 Guided 类模式里接管，不能把手动模式改成 GuidedNoGps。
     fn request_guided_attitude(&mut self, cmd: rp_runtime::state::GuidedAttitudeCommand) {
-        rt_loop::request_guided_attitude(cmd)
+        rt_loop::request_guided_attitude_from(AuthoritySource::CompanionOffboard, cmd)
     }
 
     fn request_obstacle_sector(&mut self, sector: usize, distance_m: f32) {
@@ -355,5 +359,19 @@ impl rp_runtime::gcs::GcsHost for X7GcsHost {
 
     fn notify_wasm_hot_reload(&mut self, rev: u32) {
         periph::notify_wasm_hot_reload(rev)
+    }
+
+    /// 签名未配置时返回 `Disabled`；配置后按滚动签名时钟验签（GCS 时间戳以 2015 纪元计，
+    /// 板上时钟从开机计，不能做对称比较）。
+    fn verify_inbound_signature(
+        &mut self,
+        raw_frame: &[u8],
+    ) -> rp_ap_compat::mavlink_signing::VerifyResult {
+        let local_10us = self.now_us() / 10;
+        SIGNING.lock(|g| {
+            g.borrow_mut()
+                .signer
+                .verify_frame_rolling(raw_frame, local_10us)
+        })
     }
 }

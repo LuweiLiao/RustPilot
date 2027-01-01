@@ -26,6 +26,7 @@ pub(super) struct MockGcsHost {
     pub(super) mode: Option<FlightMode>,
     pub(super) home: Option<(i32, i32, f32)>,
     pub(super) guided: Option<[f32; 3]>,
+    pub(super) attitude_cmds: u32,
     pub(super) landing: Option<LandingTargetObservation>,
     pub(super) adsb: Option<TrafficTarget>,
     pub(super) mission: GcsMissionState,
@@ -47,6 +48,7 @@ impl MockGcsHost {
             mode: None,
             home: None,
             guided: None,
+            attitude_cmds: 0,
             landing: None,
             adsb: None,
             mission: GcsMissionState::new(),
@@ -169,7 +171,9 @@ impl GcsHost for MockGcsHost {
     fn request_guided_target_ned(&mut self, p: [f32; 3]) {
         self.guided = Some(p)
     }
-    fn request_guided_attitude(&mut self, _: GuidedAttitudeCommand) {}
+    fn request_guided_attitude(&mut self, _: GuidedAttitudeCommand) {
+        self.attitude_cmds += 1;
+    }
     fn request_obstacle_sector(&mut self, _: usize, _: f32) {}
     fn request_landing_target(&mut self, o: LandingTargetObservation) {
         self.landing = Some(o)

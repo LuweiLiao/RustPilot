@@ -4,11 +4,11 @@ use core::sync::atomic::Ordering;
 
 use embassy_time::Timer;
 use rp_bus::{TimestampUs, VehicleState};
+use rp_flight_core::AuthoritySource;
 use rp_scripting::{
     samples::WASM_GIMBAL_STABILIZE, RustPilotWasmVm, ScriptCommand, ScriptEngine,
     ScriptReadSnapshot, ScriptStepOutcome,
 };
-use rp_vehicles::FlightMode;
 
 use super::WASM;
 use crate::board_state::copy_uploaded_wasm_script;
@@ -75,7 +75,13 @@ pub async fn script_sandbox_task() {
                 attitude_healthy: snap.attitude_healthy,
                 position_healthy: snap.baro_ok,
             },
-            battery: pwr.to_battery_status(params.batt_low_volt, params.batt_low_volt + 3.6),
+            battery: {
+                let (empty, full) = rp_runtime::state::battery_voltage_range(
+                    params.batt_low_volt,
+                    params.batt_crt_volt,
+                );
+                pwr.to_battery_status(empty, full)
+            },
             armed: snap.armed,
             wind_ne_mps: [0.0; 2],
             rangefinder_m: 0.0,
@@ -99,8 +105,9 @@ pub async fn script_sandbox_task() {
                     WASM.servo_mille
                         .store((normalized * 1000.0) as i32, Ordering::Relaxed);
                 }
+                // 脚本的一切请求都以 `WasmScript`（最低优先级、需租约）身份仲裁。
                 ScriptCommand::RequestModeSwitch(mode) => {
-                    rt_loop::request_mode_switch(mode);
+                    rt_loop::request_mode_switch_from(AuthoritySource::WasmScript, mode);
                 }
                 ScriptCommand::SendStatusText { .. } => {}
                 ScriptCommand::SetNavTargetNed {
@@ -108,17 +115,20 @@ pub async fn script_sandbox_task() {
                     east_m,
                     down_m,
                 } => {
-                    rt_loop::request_guided_target_ned([north_m, east_m, down_m]);
-                    rt_loop::request_mode_switch(FlightMode::Guided);
+                    rt_loop::request_guided_target_ned_from(
+                        AuthoritySource::WasmScript,
+                        [north_m, east_m, down_m],
+                    );
                 }
                 ScriptCommand::SetAttitudeQuat { q_wxyz, thrust } => {
-                    rt_loop::request_guided_attitude(rt_loop::GuidedAttitudeCommand {
+                    let cmd = rt_loop::GuidedAttitudeCommand {
                         target_att: rp_math::Quat::from_wxyz_normalized(
                             q_wxyz[0], q_wxyz[1], q_wxyz[2], q_wxyz[3],
                         ),
                         collective_thrust: thrust,
                         attitude_mode: rp_control::AttitudeControlMode::GeometricSo3,
-                    });
+                    };
+                    rt_loop::request_guided_attitude_from(AuthoritySource::WasmScript, cmd);
                 }
                 ScriptCommand::SetGimbalQuat { .. } => {}
                 ScriptCommand::CameraTrigger => {}

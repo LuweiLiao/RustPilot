@@ -58,6 +58,8 @@ pub struct EskfToP1Anchor {
     pub baro_ok: bool,
     pub mag_ok: bool,
     pub mode: FlightMode,
+    /// EKF3 lane whose state this anchor carries.
+    pub active_ekf_lane: u8,
 }
 impl EskfToP1Anchor {
     pub const fn initial() -> Self {
@@ -75,6 +77,7 @@ impl EskfToP1Anchor {
             baro_ok: false,
             mag_ok: false,
             mode: FlightMode::Stabilize,
+            active_ekf_lane: 0,
         }
     }
 }

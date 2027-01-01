@@ -161,6 +161,31 @@ impl SlowLoopKernel {
         Ok(())
     }
 
+    /// Guided setpoint from `source` together with the mode it needs, both arbitrated.
+    ///
+    /// A position target needs `Guided`, an attitude target any Guided mode (it enters
+    /// `GuidedNoGps` from elsewhere). The mode is requested as `source`, so a companion or
+    /// script can never leave a mode a pilot or GCS selected unless that mode already hands
+    /// control down (Guided / Auto), and nobody overrides sticks, failsafe, safety or e-stop.
+    /// Nothing is loaded into the mode manager when either step is refused.
+    pub fn request_guided_from(
+        &mut self,
+        source: AuthoritySource,
+        target: OffboardTarget,
+        now_us: u64,
+    ) -> Result<(), ModeRequestError> {
+        let mode = self.mode_mgr.mode();
+        let (ok, want) = match target {
+            OffboardTarget::PositionNed(_) => (mode == FlightMode::Guided, FlightMode::Guided),
+            OffboardTarget::Attitude(_) => (is_guided(mode), FlightMode::GuidedNoGps),
+        };
+        if !ok {
+            self.submit_mode_request_from(source, want, now_us)?;
+        }
+        self.submit_offboard_target_from(source, target, 0, now_us)
+            .map_err(ModeRequestError::Denied)
+    }
+
     /// Untagged board or GCS mode request, arbitrated as `GcsCommand` and applied now.
     /// A request the arbiter or the mode prerequisites refuse is dropped.
     pub fn request_mode_switch(&mut self, m: FlightMode) {

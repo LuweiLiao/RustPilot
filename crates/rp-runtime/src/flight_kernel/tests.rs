@@ -203,3 +203,89 @@ fn slow_kernel_runs_eskf3_and_triggers_failsafe_land_when_armed_without_gps() {
     let estop = k.step(&i);
     assert_eq!(estop.anchor.failsafe_action, FailsafeAction::DisarmKill);
 }
+#[test]
+fn manual_mode_without_gnss_is_not_hijacked_by_gps_failsafe() {
+    let p = CoreParams::default();
+    let mut k = SlowLoopKernel::new(&p, 0.002);
+    let mut i = SlowLoopInput::default();
+    i.pkt.armed = true;
+    i.pkt.imu_healthy = true;
+    i.pkt.dt_s = 0.002;
+    i.pkt.avg_accel = [0.0, 0.0, -9.80665];
+    i.ctrl.rc.failsafe = false;
+    i.ctrl.battery.healthy = true;
+    i.ctrl.battery.voltage_v = 24.0;
+    i.ctrl.battery.remaining_pct = 90;
+    i.position_healthy = false; // indoors, no GNSS
+    let mut o = k.step(&i);
+    for n in 1..1500u64 {
+        i.timestamp_us = n * 2_000;
+        i.pkt.timestamp_us = i.timestamp_us;
+        o = k.step(&i);
+    }
+    assert_eq!(o.anchor.mode, rp_vehicles::FlightMode::Stabilize);
+    assert_eq!(o.anchor.failsafe_action, FailsafeAction::None);
+    // A position mode losing its estimate still lands.
+    k.mode_mgr.set_mode(rp_vehicles::FlightMode::Loiter, &{
+        let mut s = k.eskf().vehicle_state();
+        s.position_healthy = true;
+        s
+    });
+    for n in 1500..2000u64 {
+        i.timestamp_us = n * 2_000;
+        i.pkt.timestamp_us = i.timestamp_us;
+        o = k.step(&i);
+    }
+    assert_eq!(o.anchor.failsafe_action, FailsafeAction::LandImmediately);
+    assert_eq!(o.anchor.mode, rp_vehicles::FlightMode::Land);
+}
+#[test]
+fn default_6s_battery_reaches_low_at_21v6_and_critical_at_20v4() {
+    use crate::state::{battery_voltage_range, PowerReadings};
+    use rp_flight_core::{AdvancedFailsafeArbiter, FailsafeInputs, FailsafeSource};
+    let p = CoreParams::default();
+    let (empty, full) = battery_voltage_range(p.batt_low_volt, p.batt_crt_volt);
+    assert_eq!(empty, p.batt_crt_volt);
+    assert!((full - 25.2).abs() < 1e-3, "{full}");
+    let source_at = |v: f32| {
+        let pwr = PowerReadings {
+            batt_voltage_v: v,
+            batt_healthy: true,
+            timestamp_us: 1,
+            ..PowerReadings::zeroed()
+        };
+        let b = pwr.to_battery_status(empty, full);
+        let mut fs = AdvancedFailsafeArbiter::default();
+        fs.apply_params(&p);
+        let mut d = fs.evaluate(0.002, FailsafeInputs::default());
+        for _ in 0..400 {
+            d = fs.evaluate(
+                0.002,
+                FailsafeInputs {
+                    battery_voltage_v: b.voltage_v,
+                    battery_remaining_pct: b.remaining_pct as f32,
+                    battery_healthy: true,
+                    armed: true,
+                    position_healthy: true,
+                    ..FailsafeInputs::default()
+                },
+            );
+        }
+        (d.source, b.remaining_pct)
+    };
+    assert_eq!(
+        source_at(22.14).0,
+        FailsafeSource::None,
+        "no early low warning"
+    );
+    assert_eq!(
+        source_at(21.6).0,
+        FailsafeSource::BatteryLow,
+        "{:?}",
+        source_at(21.6)
+    );
+    assert_eq!(source_at(21.0).0, FailsafeSource::BatteryLow);
+    assert_eq!(source_at(20.4).0, FailsafeSource::BatteryCritical);
+    assert_eq!(source_at(20.4).1, 0);
+    assert_eq!(source_at(25.2).1, 100);
+}

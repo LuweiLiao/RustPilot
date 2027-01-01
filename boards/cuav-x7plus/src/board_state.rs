@@ -1,13 +1,17 @@
+use core::cell::RefCell;
 use core::sync::atomic::Ordering;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::mutex::Mutex;
 use heapless::String;
 use rp_ap_compat::mavftp::MavFtpServer;
 use rp_ap_compat::mavlink_ext::encode_statustext;
+use rp_ap_compat::mavlink_signing::{MavlinkSigner, MavlinkSigningConfig, UnsignedPolicy};
 use rp_ap_compat::telemetry::{self, TelemetrySnapshotInput};
 use rp_logger::BlackboxStore;
 use rp_params::CoreParams;
+use rp_runtime::gcs::SigningRejectCounters;
 use rp_runtime::state::BoardHwSummary;
 
 pub(crate) use crate::board_flags::*;
@@ -39,6 +43,46 @@ pub(crate) static GCS_MISSION: Mutex<
 > = Mutex::new(None);
 
 pub(crate) use rp_runtime::gcs::MavLinkSink;
+
+/// MAVLink v2 签名：默认关闭（Mission Planner / Renode 照常通信），配置密钥后
+/// `X7GcsHost::verify_inbound_signature` 对 USB 与 TELEM1 的每一帧入站数据验签。
+pub(crate) struct SigningGate {
+    pub(crate) signer: MavlinkSigner<8>,
+    pub(crate) rejects: SigningRejectCounters,
+}
+pub(crate) static SIGNING: BlockingMutex<CriticalSectionRawMutex, RefCell<SigningGate>> =
+    BlockingMutex::new(RefCell::new(SigningGate {
+        signer: MavlinkSigner::new(MavlinkSigningConfig {
+            enabled: false,
+            secret_key: [0; 32],
+            accept_unsigned_policy: UnsignedPolicy::AllowNonCritical,
+        }),
+        rejects: SigningRejectCounters {
+            invalid_length: 0,
+            invalid_signature: 0,
+            replay: 0,
+            timestamp_skew: 0,
+            unsigned_rejected: 0,
+        },
+    }));
+
+/// 启用签名并装入密钥（配置入口，例如 `SETUP_SIGNING` 或 FRAM 中保存的密钥）。
+#[allow(dead_code)]
+pub(crate) fn configure_signing(key: [u8; 32], policy: UnsignedPolicy) {
+    SIGNING.lock(|g| {
+        g.borrow_mut().signer = MavlinkSigner::new(MavlinkSigningConfig {
+            enabled: true,
+            secret_key: key,
+            accept_unsigned_policy: policy,
+        })
+    });
+}
+
+/// 被签名门禁丢弃的入站帧计数。
+#[allow(dead_code)]
+pub(crate) fn signing_rejects() -> SigningRejectCounters {
+    SIGNING.lock(|g| g.borrow().rejects)
+}
 
 /// 启动探测到的板载硬件摘要（供 ArduPilot 标准 `STATUSTEXT` 横幅与 `SCALED_PRESSURE2` 使用）
 pub(crate) type HwSummary = BoardHwSummary;
@@ -129,7 +173,8 @@ pub(crate) fn build_telemetry_input(
     usb_connected: bool,
 ) -> TelemetrySnapshotInput {
     let power = rt_loop::to_runtime_power(rp_hal_stm32::power_adc::read_power_readings());
-    let mut input = snap.to_telemetry_input(&power, usb_connected, snap.rc_rssi, 120, 380_000);
+    let cpu = rt_loop::p1_cpu_load_permille();
+    let mut input = snap.to_telemetry_input(&power, usb_connected, snap.rc_rssi, cpu, 380_000);
     // 周期遥测的剩余电量一直按未知上报。
     input.batt_remaining_pct = -1;
     input

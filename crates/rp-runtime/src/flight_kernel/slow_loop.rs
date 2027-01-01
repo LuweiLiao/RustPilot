@@ -256,6 +256,7 @@ impl SlowLoopKernel {
             baro_ok: self.eskf.baro_initialized(),
             mag_ok: self.eskf.mag_initialized(),
             mode: self.mode_mgr.mode(),
+            active_ekf_lane: state.active_ekf_lane,
         };
         o.snapshot = self.build_snapshot(i, &pkt, &state, &sp, mask);
         if self.p2_count % 10 == 1 {
@@ -313,7 +314,9 @@ impl SlowLoopKernel {
                 crash_detected: i.crash_detected,
                 rc_lost: i.ctrl.rc.failsafe,
                 gcs_lost: i.gcs_lost,
-                gps_unhealthy: !state.position_healthy,
+                // Only a mode that flies on the position estimate loses anything without it;
+                // Stabilize / AltHold / Acro without GNSS is normal manual flight.
+                gps_unhealthy: !state.position_healthy && self.mode_mgr.mode().requires_position(),
                 ekf_unhealthy: !state.attitude_healthy,
                 terrain_unhealthy: false,
                 geofence_breached: self.mode_mgr.last_fence_breach().any(),

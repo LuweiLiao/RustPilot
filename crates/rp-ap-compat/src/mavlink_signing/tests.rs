@@ -136,3 +136,57 @@ fn unsigned_policy_critical_control_messages() {
         assert_eq!(s.verify_frame(&frame, 0), VerifyResult::UnsignedRejected);
     }
 }
+
+/// 2027 in 10 us ticks since 2015-01-01: what Mission Planner / QGC put in the signature.
+const GCS_EPOCH_10US: u64 = 12 * 365 * 86_400 * 100_000;
+#[test]
+fn rolling_clock_accepts_real_gcs_epoch_and_still_rejects_replay_and_stale() {
+    let key = [9u8; 32];
+    let mut s = MavlinkSigner::<2>::new(config(key, UnsignedPolicy::RejectAll));
+    // Boot relative local clock: the symmetric check rejects the GCS epoch outright.
+    let (f, n) = signed_frame(key, 1, GCS_EPOCH_10US, 0);
+    assert_eq!(s.verify_frame(&f[..n], 500), VerifyResult::TimestampSkew);
+    let mut s = MavlinkSigner::<2>::new(config(key, UnsignedPolicy::RejectAll));
+    assert_eq!(s.verify_frame_rolling(&f[..n], 500), VerifyResult::Valid);
+    assert_eq!(s.verify_frame_rolling(&f[..n], 600), VerifyResult::Replay);
+    // A forged future timestamp without the key does not move the clock.
+    let (bad, bn) = signed_frame([1u8; 32], 2, GCS_EPOCH_10US * 2, 0);
+    assert_eq!(
+        s.verify_frame_rolling(&bad[..bn], 700),
+        VerifyResult::InvalidSignature
+    );
+    // Another link 30 s behind the learnt clock is fine, 2 min behind is stale.
+    let (ok, on) = signed_frame(key, 3, GCS_EPOCH_10US - 3_000_000, 0);
+    assert_eq!(s.verify_frame_rolling(&ok[..on], 800), VerifyResult::Valid);
+    let (old, oldn) = signed_frame(key, 4, GCS_EPOCH_10US - 12_000_000, 0);
+    assert_eq!(
+        s.verify_frame_rolling(&old[..oldn], 900),
+        VerifyResult::TimestampSkew
+    );
+    // The clock keeps running with local time after it was learnt.
+    let later = 900 + 20_000_000; // 200 s later
+    let (late, ln) = signed_frame(key, 5, GCS_EPOCH_10US + 100, 0);
+    assert_eq!(
+        s.verify_frame_rolling(&late[..ln], later),
+        VerifyResult::TimestampSkew
+    );
+}
+#[test]
+fn rolling_clock_rejects_short_and_crafted_lengths() {
+    let key = [2u8; 32];
+    let mut s = MavlinkSigner::<1>::new(config(key, UnsignedPolicy::RejectAll));
+    let (mut f, n) = signed_frame(key, 1, GCS_EPOCH_10US, 0);
+    assert_eq!(
+        s.verify_frame_rolling(&f[..5], 0),
+        VerifyResult::InvalidLength
+    );
+    assert_eq!(
+        s.verify_frame_rolling(&f[..n - 1], 0),
+        VerifyResult::InvalidLength
+    );
+    f[1] = 200; // length field larger than the buffer
+    assert_eq!(
+        s.verify_frame_rolling(&f[..n], 0),
+        VerifyResult::InvalidLength
+    );
+}
